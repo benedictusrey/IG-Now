@@ -35,4 +35,15 @@
 
 ---
 
+## 🙌 Community Feedback & Thanks
+
+Thanks to the community members whose reports shaped **v2.5.5**:
+
+<a href="https://github.com/l6889l"><img alt="Issue #10: @l6889l" src="https://img.shields.io/badge/issue%20%2310-%40l6889l-e1306c?style=flat-square&logo=github"/></a> <a href="https://github.com/khewweifeng"><img alt="Issue #11: @khewweifeng" src="https://img.shields.io/badge/issue%20%2311-%40khewweifeng-24C8DB?style=flat-square&logo=github"/></a>
+
+- [@l6889l](https://github.com/l6889l): suggested adding the **Following** feed shortcut in tray **Places** ([issue #10](https://github.com/benedictusrey/IG-Now/issues/10)).
+- [@khewweifeng](https://github.com/khewweifeng): reported the `110%` zoom layout issue and requested keyboard zoom shortcuts ([issue #11](https://github.com/benedictusrey/IG-Now/issues/11)).
+
+---
+
 Crafted with care by [@benedictusrey](https://github.com/benedictusrey).
