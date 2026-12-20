@@ -6,12 +6,12 @@
 
 <p align="center">
   <strong>A high-performance, cross-platform desktop client for <a href="https://instagram.com">Instagram</a></strong><br/>
-  Built with <a href="https://tauri.app">Tauri v2</a> + Rust (Windows &amp; macOS) · <a href="https://www.electronjs.org">Electron</a> (Linux)
+  Built with <a href="https://tauri.app">Tauri v2</a> + Rust (Windows &amp; macOS) · <a href="https://www.electronjs.org">Electron</a> + Rust <code>ig-now-backend</code> (Linux)
 </p>
 
 <p align="center">
   <strong>🎉 v2.5.5 IS NOW LIVE! 🎉</strong><br/>
-  <em>Electron-for-Linux desktop packages (.AppImage, .deb, .rpm) · Instagram Notes music clip waveform selector (issue #8) · Cross-platform H.264+AAC .mp4 &amp; lossless/alpha .png/.jpg normalization · Codec-aware DASH selection · macOS Dock reopen &amp; Cmd shortcut parity</em>
+  <em>Native layout-safe zoom &amp; shortcuts (D/+ in, A/- out, Ctrl/Cmd+0 reset) · Right-click View Image popup viewer · Following shortcut in tray Places · Smart Rust video/image detection · Low-memory tray idle mode · Unified Rust ig-now-backend on Linux</em>
 </p>
 
 <p align="center">
@@ -31,7 +31,7 @@
 ## ✨ Desktop Showcase
 
 ### 1. Native Performance & Centered Desktop Experience
-Powered by **Tauri v2 + Rust** (~7 MB binary on Windows &amp; macOS) and **Electron-for-Linux** (`electron-linux/` with bundled Chromium media codecs on Linux), IG-Now launches in a dark paint-ready frame sized at **`1588 × 1025`** centered on your active monitor work area. Instagram's official feed and original native **Comments** panel stay intact with zero overlapping action icons.
+Powered by **Tauri v2 + Rust** (~7 MB binary on Windows &amp; macOS) and **Electron-for-Linux** (`electron-linux/` backed by the shared Rust `ig-now-backend` RPC engine), IG-Now launches in a dark paint-ready frame sized at **`1588 × 1025`** centered on your active monitor work area. Native layout-safe zoom (`50%–200%`, persisted in `zoom.json`) scales cleanly without clipping Instagram's fixed sidebar or Reels, and Windows hide-to-tray switches WebView2 to low-memory targeting while keeping background DM notifications alive. Instagram's official feed and original native **Comments** panel stay intact with zero overlapping action icons.
 
 <p align="center">
   <img src="docs/assets/IG-Now%20hero.png" alt="IG-Now Desktop Experience Hero Showcase" width="100%"/>
@@ -47,7 +47,7 @@ Every video across Reels, the home feed, and Search hover previews gets native p
 </p>
 
 ### 3. System Tray, OS Audio Session & Smart Background Control
-- **Tray Navigation & Close-to-Tray:** Jump straight to Home, Explore, Reels, Messages, Notifications, or Profile, or launch minimized on startup (`--minimized`). Closing `✕` tucks cleanly into the system tray.
+- **Tray Navigation & Close-to-Tray:** Jump straight to Home, **Following** (`/?variant=following`), Explore, Reels, Messages, Notifications, or Profile from **Places**, adjust zoom from **View → Zoom in / Zoom out / Reset zoom** (`D`/`+`, `A`/`-`, `Ctrl/Cmd + =/+/-/0`), free caches via **Compact memory and cache**, or launch minimized on startup (`--minimized`). Closing `✕` tucks cleanly into the system tray.
 - **Minimize Pause & Grouped `"IG-Now"` Mixer:** Hiding or minimizing pauses all active video and mutes OS audio immediately; on Windows, Core Audio registers a grouped **`IG-Now`** session visible in **Volume mixer** and auto-unmutes foreground playback.
 
 <p align="center">
@@ -55,7 +55,7 @@ Every video across Reels, the home feed, and Search hover previews gets native p
 </p>
 
 ### 4. Built-In Downloader UI & Sidebar Back / Forward Navigation
-- **Downloader Workbench (`765 × 885` Centered):** Open **Downloader** from the sidebar, click the corner circular download button on any photo (including every photo slide in up-to-20 mixed photo+video carousels), click the video bar download icon, or pick any of the **5 right-click context actions**. Auto-inspects links/clipboard, previews carousel thumbnails in a fixed non-scrolling shell (scrollable caption box), and saves H.264+AAC `.mp4`, **`Audio Only (.m4a)`**, or **`Save Full Post`** batches concurrently with `source_username-YYYYMMDD-<8hex>` names (`-slide-01`..`-slide-20` on 10+ slides) plus `caption.txt` and `metadata.json` under `Downloads/IG-Now`.
+- **Downloader Workbench (`765 × 885` Centered) & Image Viewer:** Open **Downloader** from the sidebar, click the corner circular download button on any photo (including every photo slide in up-to-20 mixed photo+video carousels), click the video bar download icon, or open the **right-click context menu** — choose **View Image** on photos (alongside `Ctrl/Cmd + Left-click`) to open the zoomable popup viewer (`D`/`+` in, `A`/`-` out, `Ctrl/Cmd+0` fit), plus 5 save/download/browser actions. Powered by smart Rust video/image detection (`media_detect.rs` rejects AVIF/HEIC `ftyp` spoofing, resolves sparse Reel/video seeds, and shows detected `PNG`/`WEBP`/`GIF`/`JPEG`/`MP4 · AAC` badges). Auto-inspects links/clipboard, previews carousel thumbnails in a fixed non-scrolling shell (scrollable caption box), and saves H.264+AAC `.mp4`, **`Audio Only (.m4a)`**, or **`Save Full Post`** batches concurrently with `source_username-YYYYMMDD-<8hex>` names (`-slide-01`..`-slide-20` on 10+ slides) plus `caption.txt` and `metadata.json` under `Downloads/IG-Now`.
 - **Sidebar Downloader, Forward & Back (`Esc` Return):** Native-styled **Downloader (`↓`)**, **Forward (`→`)**, and **Back (`←`)** buttons sit cleanly above **More** across dark, light, and compact rails — paired with `Esc` returning cleanly to your pre-click view (`Close` or `history.back()`) plus `Alt + Left` / `Alt + Right`.
 
 <p align="center">
@@ -68,12 +68,12 @@ Every video across Reels, the home feed, and Search hover previews gets native p
 
 | Capability | 🟣 IG-Now v2.5.5 | 🌐 Instagram Web |
 |---|---|---|
-| **Tray & Window Lifecycle** | Dedicated centered `1588 × 1025` window, closes to tray, pauses/mutes on minimize | Lost in browser tabs; plays audio in background |
+| **Tray & Window Lifecycle** | Dedicated centered `1588 × 1025` window, **Following** shortcut in **Places**, closes to tray with low-memory idle mode (live DM alerts), pauses/mutes on minimize | Lost in browser tabs; plays audio in background |
 | **OS Audio Mixer & Mute Sync** | Grouped `"IG-Now"` Windows session + two-way mute icon sync | Generic browser tab audio |
 | **Video Controls** | Click/drag seek bar on **all** videos + `-5s`/`+5s` + `⏮`/`⏭` + hover volume slider | Limited controls; locked on many feeds |
-| **Media & Carousel Saving** | `765 × 885` native Downloader (H.264+AAC `.mp4`, `.m4a`, `.png`/`.jpg`/`.gif`, up-to-20 carousels, captions) | Unavailable natively |
-| **Navigation & Comments** | Sidebar **Downloader**, **Forward**, **Back** + `Esc` pre-click return; zoom `D`/`+` (in), `A`/`-` (out), `Ctrl/Cmd+0` (reset); Notes music clip waveform selector; original IG comments | Relies on full browser bar; fixed music clip start |
-| **Footprint & Launch** | ~7–9 MB native Tauri v2 (Windows/macOS) + hardware-ready Electron host (Linux) | Heavy multi-process browser tabs |
+| **Media & Carousel Saving** | `765 × 885` native Downloader with smart Rust video/image detection (H.264+AAC `.mp4`, `.m4a`, `.png`/`.jpg`/`.gif`, up-to-20 carousels, captions) + right-click **View Image** / `Ctrl/Cmd+Click` popup viewer | Unavailable natively |
+| **Navigation & Comments** | Sidebar **Downloader**, **Forward**, **Back** + `Esc` pre-click return; native layout-safe zoom (`D`/`+` in, `A`/`-` out, `Ctrl/Cmd + =/+/-/0` reset); Notes music clip waveform selector; original IG comments | Relies on full browser bar; fixed music clip start |
+| **Footprint & Launch** | ~7 MB native Tauri v2 (Windows/macOS) + Electron-for-Linux backed by shared Rust `ig-now-backend` | Heavy multi-process browser tabs |
 
 ---
 
@@ -84,7 +84,7 @@ Pre-built universal packages and SHA-256 manifests (`checksums.txt`, `SHA256SUMS
 | Platform | Package / Installer | Architecture & Runtime Notes |
 |---|---|---|
 | **Windows 10 / 11** | `IG-Now_2.5.5_x64-setup.exe` / `IG-Now_2.5.5_x64_en-US.msi` | x64 Tauri v2; auto-offers [Edge WebView2 Runtime](https://developer.microsoft.com/en-us/microsoft-edge/webview2/) if missing |
-| **macOS 10.15+** | `IG-Now_2.5.5_universal.dmg` / `.app.tar.gz` | Universal Tauri v2 (`arm64` Apple Silicon + `x86_64` Intel); first run: right-click → **Open** |
+| **macOS 10.15+** | `IG-Now_2.5.5_universal.dmg` / `IG-Now_universal.app.tar.gz` | Universal Tauri v2 (`arm64` Apple Silicon + `x86_64` Intel); first run: right-click → **Open** |
 | **Linux (Universal)** | `IG-Now_2.5.5_amd64.AppImage` | Portable Electron-for-Linux + Rust `ig-now-backend` x64 binary (`chmod +x` then run) |
 | **Linux (Packages)** | `IG-Now_2.5.5_amd64.deb` / `IG-Now-2.5.5-1.x86_64.rpm` | `sudo apt install ./IG-Now_2.5.5_amd64.deb` or `sudo dnf install ./IG-Now-2.5.5-1.x86_64.rpm` |
 
@@ -100,9 +100,9 @@ Pre-built universal packages and SHA-256 manifests (`checksums.txt`, `SHA256SUMS
   npm ci && npm test
   node --check frontend/instagram-tools.js && node --check frontend/direct-messages.js && node --check frontend/downloader.js
   cargo fmt --manifest-path src-tauri/Cargo.toml --all -- --check
-  cargo test --manifest-path src-tauri/Cargo.toml --locked --lib
+  cargo test --manifest-path src-tauri/Cargo.toml --locked --all-targets
   # Windows / macOS:
-  npx tauri build
+  npm run tauri build
   # Linux (Electron-for-Linux):
   cd electron-linux && npm ci && npm test && npm run dist
   ```
