@@ -2753,7 +2753,7 @@ test("Viewer pointermove rAF-coalesces pan transforms, load skips small/nav imag
   }
 });
 
-test("Ctrl/Cmd + =/+/-/0 invokes native adjust_zoom even from inputs, while bare keys do not", async () => {
+test("zoom shortcuts: bare D/+ and A/- work for page and image viewer, never hijack typing/Ctrl+A/D", async () => {
   const f = createFixture("/");
   const calls = [];
   f.win.__TAURI__ = {
@@ -2765,19 +2765,86 @@ test("Ctrl/Cmd + =/+/-/0 invokes native adjust_zoom even from inputs, while bare
     }
   };
   try {
+    // 1. Bare keys on window and range slider trigger page zoom.
+    f.win.dispatchEvent(new f.win.KeyboardEvent("keydown", { key: "d", code: "KeyD", bubbles: true, cancelable: true }));
+    f.win.dispatchEvent(new f.win.KeyboardEvent("keydown", { key: "D", code: "KeyD", shiftKey: true, bubbles: true, cancelable: true }));
+    f.win.dispatchEvent(new f.win.KeyboardEvent("keydown", { key: "+", code: "Equal", shiftKey: true, bubbles: true, cancelable: true }));
+    f.win.dispatchEvent(new f.win.KeyboardEvent("keydown", { key: "=", code: "Equal", bubbles: true, cancelable: true }));
+    f.win.dispatchEvent(new f.win.KeyboardEvent("keydown", { key: "+", code: "NumpadAdd", bubbles: true, cancelable: true }));
+    f.win.dispatchEvent(new f.win.KeyboardEvent("keydown", { key: "a", code: "KeyA", bubbles: true, cancelable: true }));
+    f.win.dispatchEvent(new f.win.KeyboardEvent("keydown", { key: "A", code: "KeyA", shiftKey: true, bubbles: true, cancelable: true }));
+    f.win.dispatchEvent(new f.win.KeyboardEvent("keydown", { key: "-", code: "Minus", bubbles: true, cancelable: true }));
+    const range = f.win.document.createElement("input");
+    range.type = "range";
+    f.win.document.body.appendChild(range);
+    range.dispatchEvent(new f.win.KeyboardEvent("keydown", { key: "-", code: "NumpadSubtract", bubbles: true, cancelable: true }));
+    assert.deepEqual(calls, ["in", "in", "in", "in", "in", "out", "out", "out", "out"]);
+    calls.length = 0;
+
+    // 2. Typing in input, textarea, or nested span inside contenteditable NEVER triggers zoom.
     const input = f.win.document.createElement("input");
-    f.win.document.body.appendChild(input);
-    input.focus();
-    input.dispatchEvent(new f.win.KeyboardEvent("keydown", { key: "+", bubbles: true, cancelable: true }));
-    input.dispatchEvent(new f.win.KeyboardEvent("keydown", { key: "-", bubbles: true, cancelable: true }));
-    input.dispatchEvent(new f.win.KeyboardEvent("keydown", { key: "0", bubbles: true, cancelable: true }));
+    const textarea = f.win.document.createElement("textarea");
+    const editable = f.win.document.createElement("div");
+    editable.setAttribute("contenteditable", "true");
+    const editableChild = f.win.document.createElement("span");
+    editable.appendChild(editableChild);
+    f.win.document.body.append(input, textarea, editable);
+    for (const el of [input, textarea, editableChild]) {
+      for (const key of ["d", "a", "+", "-", "0"]) {
+        el.dispatchEvent(new f.win.KeyboardEvent("keydown", { key, bubbles: true, cancelable: true }));
+      }
+    }
+    // 3. IME composing events NEVER trigger zoom.
+    for (const key of ["d", "a", "+", "-"]) {
+      f.win.dispatchEvent(new f.win.KeyboardEvent("keydown", { key, isComposing: true, bubbles: true, cancelable: true }));
+    }
+    // 4. Ctrl/Cmd+A and Ctrl/Cmd+D NEVER trigger zoom.
+    f.win.dispatchEvent(new f.win.KeyboardEvent("keydown", { key: "a", code: "KeyA", ctrlKey: true, bubbles: true, cancelable: true }));
+    f.win.dispatchEvent(new f.win.KeyboardEvent("keydown", { key: "a", code: "KeyA", metaKey: true, bubbles: true, cancelable: true }));
+    f.win.dispatchEvent(new f.win.KeyboardEvent("keydown", { key: "d", code: "KeyD", ctrlKey: true, bubbles: true, cancelable: true }));
+    f.win.dispatchEvent(new f.win.KeyboardEvent("keydown", { key: "d", code: "KeyD", metaKey: true, bubbles: true, cancelable: true }));
     assert.deepEqual(calls, []);
 
+    // Ctrl/Cmd + =/+/-/0 still invokes adjust_zoom even from input.
     input.dispatchEvent(new f.win.KeyboardEvent("keydown", { key: "=", code: "Equal", ctrlKey: true, bubbles: true, cancelable: true }));
     input.dispatchEvent(new f.win.KeyboardEvent("keydown", { key: "+", code: "NumpadAdd", ctrlKey: true, bubbles: true, cancelable: true }));
     f.win.dispatchEvent(new f.win.KeyboardEvent("keydown", { key: "-", code: "Minus", metaKey: true, bubbles: true, cancelable: true }));
     f.win.dispatchEvent(new f.win.KeyboardEvent("keydown", { key: "0", code: "Digit0", ctrlKey: true, bubbles: true, cancelable: true }));
     assert.deepEqual(calls, ["in", "in", "out", "reset"]);
+    calls.length = 0;
+
+    // 5. Image Zoom Viewer intercepts D/+ and A/- (even on its range slider) and Ctrl+0 resets, without calling adjust_zoom.
+    const img = f.win.document.createElement("img");
+    img.src = "https://scontent.cdninstagram.com/viewer-zoom-test.jpg";
+    Object.defineProperty(img, "complete", { value: true });
+    Object.defineProperty(img, "naturalWidth", { value: 400 });
+    Object.defineProperty(img, "naturalHeight", { value: 400 });
+    img.getBoundingClientRect = () => ({ left: 0, top: 0, width: 400, height: 400, right: 400, bottom: 400 });
+    f.win.document.body.appendChild(img);
+    img.dispatchEvent(new f.win.MouseEvent("click", { ctrlKey: true, bubbles: true, cancelable: true }));
+    const overlay = f.win.document.querySelector(".ignow-media-viewer");
+    assert.ok(overlay, "viewer should open on Ctrl+Click");
+    const enlarged = overlay.querySelector(".ignow-media-viewer__image");
+    const viewport = overlay.querySelector(".ignow-media-viewer__viewport");
+    Object.defineProperty(enlarged, "naturalWidth", { value: 400 });
+    Object.defineProperty(enlarged, "naturalHeight", { value: 400 });
+    Object.defineProperty(viewport, "clientWidth", { value: 432 });
+    Object.defineProperty(viewport, "clientHeight", { value: 432 });
+    const zoomInput = overlay.querySelector(".ignow-media-viewer__zoom");
+    const startPct = Number(zoomInput.value);
+    f.win.dispatchEvent(new f.win.KeyboardEvent("keydown", { key: "d", code: "KeyD", bubbles: true, cancelable: true }));
+    assert.equal(Number(zoomInput.value), startPct + 10);
+    zoomInput.dispatchEvent(new f.win.KeyboardEvent("keydown", { key: "+", code: "Equal", shiftKey: true, bubbles: true, cancelable: true }));
+    assert.equal(Number(zoomInput.value), startPct + 20);
+    f.win.dispatchEvent(new f.win.KeyboardEvent("keydown", { key: "a", code: "KeyA", bubbles: true, cancelable: true }));
+    assert.equal(Number(zoomInput.value), startPct + 10);
+    zoomInput.dispatchEvent(new f.win.KeyboardEvent("keydown", { key: "-", code: "Minus", bubbles: true, cancelable: true }));
+    assert.equal(Number(zoomInput.value), startPct);
+    f.win.dispatchEvent(new f.win.KeyboardEvent("keydown", { key: "d", code: "KeyD", bubbles: true, cancelable: true }));
+    f.win.dispatchEvent(new f.win.KeyboardEvent("keydown", { key: "0", code: "Digit0", ctrlKey: true, bubbles: true, cancelable: true }));
+    assert.equal(Number(zoomInput.value), startPct);
+    assert.deepEqual(calls, [], "page adjust_zoom must not run while image viewer is open");
+    overlay.querySelector(".ignow-media-viewer__close").click();
   } finally {
     f.dom.window.close();
   }

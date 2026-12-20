@@ -500,6 +500,7 @@ function buildTrayMenu() {
       label: "How to IG-Now",
       submenu: [
         { label: "Image zoom: Ctrl + Left-click any photo", enabled: false },
+        { label: "Zoom: D / + (in), A / - (out), Ctrl+0 (reset)", enabled: false },
         { label: "Quick save: Right-click photo or video", enabled: false },
         { label: "Downloader: Sidebar or video bar for MP4, M4A & captions", enabled: false },
         { label: "Seek & Reels: Drag line, -5s/+5s, or arrow keys", enabled: false },
