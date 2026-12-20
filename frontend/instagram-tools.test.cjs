@@ -2917,3 +2917,105 @@ test("non-Linux detached video cleanup, /direct-gated music parsing, 48-entry LR
     win.close();
   }
 });
+
+test("View Image popup regressions: menu click beats overlapping download btn, blocks right-click leak, prevents stacked overlays, avoids tiny scale(0.0009), ignores drag-out backdrop click, and skips opacity:0 images", async () => {
+  const f = createFixture("/");
+  const doc = f.win.document;
+  const downloaderCalls = [];
+  f.win.__TAURI__ = {
+    core: {
+      invoke: async (cmd, args) => {
+        if (cmd === "open_downloader_window") downloaderCalls.push(args);
+        return null;
+      }
+    }
+  };
+  try {
+    const article = doc.createElement("article");
+    const viewport = doc.createElement("div");
+    viewport.setAttribute("role", "presentation");
+    viewport.style.position = "relative";
+    viewport.getBoundingClientRect = () => ({ left: 0, top: 0, width: 500, height: 600, right: 500, bottom: 600 });
+    const hiddenImg = doc.createElement("img");
+    hiddenImg.src = "https://scontent.cdninstagram.com/hidden-slide.jpg";
+    hiddenImg.style.opacity = "0";
+    const visibleImg = doc.createElement("img");
+    visibleImg.src = "https://scontent.cdninstagram.com/visible-slide.jpg";
+    for (const img of [hiddenImg, visibleImg]) {
+      Object.defineProperty(img, "complete", { value: true });
+      Object.defineProperty(img, "naturalWidth", { value: 1080 });
+      Object.defineProperty(img, "naturalHeight", { value: 1350 });
+      img.getBoundingClientRect = () => ({ left: 0, top: 0, width: 500, height: 600, right: 500, bottom: 600 });
+    }
+    viewport.append(hiddenImg, visibleImg);
+    article.appendChild(viewport);
+    doc.body.appendChild(article);
+
+    // Trigger initial mount of corner download button on visibleImg
+    visibleImg.dispatchEvent(new f.win.Event("load"));
+    await new Promise(r => setTimeout(r, 200));
+    const dlBtn = doc.querySelector(".ignow-image-download-btn");
+    assert(dlBtn, "corner download button should mount on image post");
+    dlBtn.getBoundingClientRect = () => ({ left: 200, top: 200, width: 40, height: 40, right: 240, bottom: 240 });
+
+    // Stub elementsFromPoint so BOTH the hidden img and dlBtn sit under the click point
+    let stack = [hiddenImg, visibleImg, dlBtn];
+    doc.elementsFromPoint = () => stack;
+
+    // 1. Right-click at point where opacity:0 image overlaps visible image -> must pick visibleImg
+    doc.dispatchEvent(new f.win.MouseEvent("contextmenu", { bubbles: true, cancelable: true, clientX: 210, clientY: 210 }));
+    const menu = doc.querySelector(".ignow-media-menu");
+    assert(menu, "context menu should open");
+    const viewBtn = Array.from(menu.querySelectorAll("[role='menuitem']")).find(b => b.textContent === "View Image");
+    assert(viewBtn, "View Image item must be present");
+
+    // Simulate overlapping elementsFromPoint while clicking View Image via real pointerdown -> pointerup -> click
+    stack = [viewBtn, dlBtn];
+    viewBtn.dispatchEvent(new f.win.MouseEvent("pointerdown", { bubbles: true, cancelable: true, button: 0, clientX: 210, clientY: 210 }));
+    viewBtn.dispatchEvent(new f.win.MouseEvent("pointerup", { bubbles: true, cancelable: true, button: 0, clientX: 210, clientY: 210 }));
+    viewBtn.dispatchEvent(new f.win.MouseEvent("click", { bubbles: true, cancelable: true, button: 0, clientX: 210, clientY: 210 }));
+    await new Promise(r => setTimeout(r, 20));
+
+    assert.equal(downloaderCalls.length, 0, "overlapping download button must NOT hijack View Image click");
+    const overlay = doc.querySelector(".ignow-media-viewer");
+    assert(overlay, "View Image must open .ignow-media-viewer");
+    const enlarged = overlay.querySelector(".ignow-media-viewer__image");
+    assert.equal(enlarged.getAttribute("src"), visibleImg.getAttribute("src"), "must show visibleImg, not opacity:0 hiddenImg");
+
+    // 2. Right-clicking inside open viewer must NOT open .ignow-media-menu
+    stack = [enlarged, visibleImg];
+    enlarged.dispatchEvent(new f.win.MouseEvent("contextmenu", { bubbles: true, cancelable: true, clientX: 210, clientY: 210 }));
+    assert.equal(doc.querySelector(".ignow-media-menu"), null, "context menu must NOT open over viewer");
+
+    // 3. Opening viewer a second time must NOT leave stacked overlays
+    visibleImg.dispatchEvent(new f.win.MouseEvent("click", { ctrlKey: true, bubbles: true, cancelable: true, clientX: 210, clientY: 210 }));
+    assert.equal(doc.querySelectorAll(".ignow-media-viewer").length, 1, "only one .ignow-media-viewer may exist");
+
+    // 4. Initial clientWidth === 0 must NOT shrink image to scale(0.0009) and must reveal opacity=1 once fitted
+    const overlay2 = doc.querySelector(".ignow-media-viewer");
+    const enlarged2 = overlay2.querySelector(".ignow-media-viewer__image");
+    const viewport2 = overlay2.querySelector(".ignow-media-viewer__viewport");
+    Object.defineProperty(enlarged2, "naturalWidth", { value: 1080, configurable: true });
+    Object.defineProperty(enlarged2, "naturalHeight", { value: 1350, configurable: true });
+    Object.defineProperty(viewport2, "clientWidth", { value: 0, configurable: true });
+    Object.defineProperty(viewport2, "clientHeight", { value: 0, configurable: true });
+    enlarged2.dispatchEvent(new f.win.Event("load"));
+    await new Promise(r => setTimeout(r, 30));
+    const scaleMatch = enlarged2.style.transform.match(/scale\(([^)]+)\)/);
+    const scaleVal = scaleMatch ? Number(scaleMatch[1]) : 0;
+    assert(scaleVal >= 0.1, `viewer scale must never collapse below 0.1, got ${scaleVal}`);
+    assert.equal(enlarged2.style.opacity, "1", "image must become visible once fitted");
+
+    // 5. Dragging from viewport and releasing on backdrop must NOT close viewer; clean backdrop press+click MUST close
+    viewport2.dispatchEvent(new f.win.MouseEvent("pointerdown", { bubbles: true, cancelable: true, button: 0, clientX: 100, clientY: 100 }));
+    overlay2.dispatchEvent(new f.win.MouseEvent("pointerup", { bubbles: true, cancelable: true, button: 0, clientX: 10, clientY: 10 }));
+    overlay2.dispatchEvent(new f.win.MouseEvent("click", { bubbles: true, cancelable: true, button: 0, clientX: 10, clientY: 10 }));
+    assert(doc.querySelector(".ignow-media-viewer"), "drag-out releasing on backdrop must NOT close viewer");
+
+    overlay2.dispatchEvent(new f.win.MouseEvent("pointerdown", { bubbles: true, cancelable: true, button: 0, clientX: 10, clientY: 10 }));
+    overlay2.dispatchEvent(new f.win.MouseEvent("click", { bubbles: true, cancelable: true, button: 0, clientX: 10, clientY: 10 }));
+    assert.equal(doc.querySelector(".ignow-media-viewer"), null, "clean backdrop click must close viewer");
+  } finally {
+    f.dom.window.close();
+  }
+});

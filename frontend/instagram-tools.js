@@ -29,6 +29,13 @@
 
   const style = document.createElement("style");
   style.textContent = `
+    .ignow-media-viewer,
+    .ignow-media-viewer *,
+    .ignow-media-menu,
+    .ignow-media-menu * {
+      box-sizing: border-box;
+    }
+
     .ignow-media-viewer {
       position: fixed;
       inset: 0;
@@ -125,9 +132,20 @@
       position: absolute;
       top: 50%;
       left: 50%;
+      display: block;
+      width: auto;
+      height: auto;
+      min-width: 0;
+      min-height: 0;
       max-width: none;
       max-height: none;
+      margin: 0;
+      padding: 0;
+      border: 0;
+      object-fit: contain;
+      opacity: 0;
       transform-origin: center center;
+      will-change: transform;
       user-select: none;
       pointer-events: none;
     }
@@ -1023,7 +1041,16 @@
     video.dataset.ignowAudioUserActivated = "1";
   }
 
+  function isOverlayBlockingControls(target) {
+    return Boolean(
+      state.viewer
+      || state.menu
+      || elementFromTarget(target)?.closest?.(".ignow-media-menu, .ignow-media-viewer, .ignow-note-clip-modal")
+    );
+  }
+
   function controlButtonFromTarget(target, x, y) {
+    if (isOverlayBlockingControls(target)) return null;
     const selector = ".ignow-video-controls button, .ignow-image-download-btn";
     const direct = elementFromTarget(target)?.closest?.(selector) || null;
     if (direct && controlActions.has(direct)) return direct;
@@ -1097,6 +1124,7 @@
   // paths own them — never isolate their events here or the window-capture
   // delegation below dies).
   function progressBarFromPoint(x, y) {
+    if (state.viewer || state.menu) return null;
     if (typeof x === "number" && typeof y === "number" && document.elementsFromPoint) {
       for (const element of document.elementsFromPoint(x, y)) {
         const input = element?.closest?.(".ignow-video-controls__progress");
@@ -1107,6 +1135,7 @@
   }
 
   function volumeSliderFromPoint(x, y) {
+    if (state.viewer || state.menu) return null;
     if (typeof x === "number" && typeof y === "number" && document.elementsFromPoint) {
       for (const element of document.elementsFromPoint(x, y)) {
         const input = element?.closest?.(".ignow-video-controls__volume-slider");
@@ -1139,6 +1168,7 @@
   }
 
   window.addEventListener("pointerdown", event => {
+    if (isOverlayBlockingControls(event.target)) return;
     // Seek and volume-slider paths own presses on their inputs — never
     // isolate them (a stopImmediatePropagation here would kill the
     // delegation below; the seek line taught us this in Round 2).
@@ -1224,12 +1254,13 @@
     if (suppressedClick) {
       const stale = Date.now() - suppressedClick.at > CLICK_SWALLOW_WINDOW_MS;
       suppressedClick = null; // exactly one swallow per handled press
-      if (!stale) {
+      if (!stale && !isOverlayBlockingControls(event.target)) {
         event.preventDefault();
         event.stopImmediatePropagation();
         return;
       }
     }
+    if (isOverlayBlockingControls(event.target)) return;
     if (!elementFromTarget(event.target)?.closest?.(".ignow-video-controls, .ignow-image-download-btn")) return;
     event.preventDefault();
     event.stopImmediatePropagation();
@@ -1259,6 +1290,7 @@
   const lastPointerSeekByPointerId = new Map();
 
   function seekInputFromTarget(target, x, y) {
+    if (isOverlayBlockingControls(target)) return null;
     // Matches BOTH delegated inputs: the seek line and the volume level
     // slider share this window-capture pointer path (v2.1.0).
     const direct = elementFromTarget(target)?.closest?.(
@@ -1403,7 +1435,10 @@
     const elements = document.elementsFromPoint?.(x, y) || [];
     for (const element of elements) {
       const media = mediaFromTarget(element);
-      if (media) return media;
+      if (!media) continue;
+      const cs = getComputedStyle(media);
+      if (cs.opacity === "0" || cs.visibility === "hidden" || cs.display === "none") continue;
+      return media;
     }
 
     const container = elements
@@ -1519,6 +1554,7 @@
   }, true);
 
   window.addEventListener("pointerdown", event => {
+    if (isOverlayBlockingControls(event.target)) return;
     if (markNativeAudioInteraction(event)) return;
     const targetEl = elementFromTarget(event.target);
     if (targetEl?.closest?.(".ignow-video-controls, button, [role='button'], a, input, textarea, [contenteditable='true']")) return;
@@ -3645,11 +3681,11 @@
     showToast(`IG-Now could not resolve the exact ${isVideo ? "video " : ""}post link.`);
   }
 
-  function closeMenu() {
+  function closeMenu(restoreFocus = true) {
     const prev = state.menu;
     if (!prev) return;
     const returnFocus = prev.__ignowPrevFocus;
-    const shouldRestore = document.activeElement && prev.contains(document.activeElement);
+    const shouldRestore = restoreFocus && document.activeElement && prev.contains(document.activeElement);
     prev.remove();
     state.menu = null;
     if (shouldRestore && returnFocus && typeof returnFocus.focus === "function" && returnFocus.isConnected) {
@@ -3661,11 +3697,18 @@
 
   function showMenu(items, x, y) {
     const prevFocus = document.activeElement;
-    closeMenu();
+    closeMenu(false);
     const menu = document.createElement("div");
     menu.className = "ignow-media-menu";
     menu.setAttribute("role", "menu");
     menu.__ignowPrevFocus = prevFocus;
+    ["pointerdown", "mousedown", "mouseup", "pointerup", "dblclick"].forEach(type => {
+      menu.addEventListener(type, event => event.stopPropagation());
+    });
+    menu.addEventListener("contextmenu", event => {
+      event.preventDefault();
+      event.stopPropagation();
+    });
     items.forEach(({ label, action, divider }) => {
       if (divider) {
         const sep = document.createElement("div");
@@ -3679,12 +3722,19 @@
       button.addEventListener("click", async event => {
         event.preventDefault();
         event.stopPropagation();
-        closeMenu();
+        event.stopImmediatePropagation();
+        const menuPrevFocus = state.menu?.__ignowPrevFocus || null;
+        closeMenu(false);
         try {
-          await action();
+          await action(menuPrevFocus);
         } catch (err) {
           console.warn("IG-Now context menu action failed:", err);
           showToast(err?.message || "IG-Now menu action failed.");
+        }
+        if (!state.viewer && !state.menu && menuPrevFocus && typeof menuPrevFocus.focus === "function" && menuPrevFocus.isConnected) {
+          try { menuPrevFocus.focus({ preventScroll: true }); } catch {
+            try { menuPrevFocus.focus(); } catch {}
+          }
         }
       });
       menu.appendChild(button);
@@ -3736,17 +3786,34 @@
 
   function fitViewer() {
     if (!state.viewer || !state.viewer.image.naturalWidth || !state.viewer.image.naturalHeight) return;
-    const availableWidth = Math.max(1, state.viewer.viewport.clientWidth - 32);
-    const availableHeight = Math.max(1, state.viewer.viewport.clientHeight - 32);
-    const fitScale = Math.min(
-      4,
-      availableWidth / state.viewer.image.naturalWidth,
-      availableHeight / state.viewer.image.naturalHeight
-    );
+    const vw = state.viewer.viewport.clientWidth;
+    const vh = state.viewer.viewport.clientHeight;
+    if ((vw <= 32 || vh <= 32) && !state.viewer.fitRetried) {
+      state.viewer.fitRetried = true;
+      const schedule = typeof window.requestAnimationFrame === "function"
+        ? window.requestAnimationFrame.bind(window)
+        : fn => window.setTimeout(fn, 16);
+      const viewerRef = state.viewer;
+      schedule(() => {
+        if (state.viewer === viewerRef) fitViewer();
+      });
+      return;
+    }
+    const fitScale = (vw <= 32 || vh <= 32)
+      ? 1
+      : Math.max(
+        0.1,
+        Math.min(
+          4,
+          Math.max(1, vw - 32) / state.viewer.image.naturalWidth,
+          Math.max(1, vh - 32) / state.viewer.image.naturalHeight
+        )
+      );
     state.viewer.fitScale = fitScale;
     state.viewer.scale = fitScale;
     state.viewer.offsetX = 0;
     state.viewer.offsetY = 0;
+    state.viewer.image.style.opacity = "1";
     updateViewerTransform();
   }
 
@@ -3769,9 +3836,10 @@
     installSidebarBackButton(true);
   });
 
-  function showViewer(image) {
-    closeMenu();
-    const previousFocus = document.activeElement;
+  function showViewer(image, restoreFocusTarget) {
+    closeViewer();
+    closeMenu(false);
+    const previousFocus = restoreFocusTarget || document.activeElement;
     const overlay = document.createElement("div");
     overlay.className = "ignow-media-viewer";
     overlay.setAttribute("role", "dialog");
@@ -3835,7 +3903,21 @@
     viewport.className = "ignow-media-viewer__viewport";
     const enlarged = document.createElement("img");
     enlarged.className = "ignow-media-viewer__image";
-    enlarged.src = sourceUrl(image);
+    if (image.referrerPolicy) enlarged.referrerPolicy = image.referrerPolicy;
+    if (image.crossOrigin) enlarged.crossOrigin = image.crossOrigin;
+    let triedFallbackSrc = false;
+    enlarged.addEventListener("error", () => {
+      if (state.viewer?.image !== enlarged) return;
+      const fallbackSrc = image.currentSrc || image.getAttribute("src") || "";
+      if (!triedFallbackSrc && fallbackSrc && fallbackSrc !== enlarged.src) {
+        triedFallbackSrc = true;
+        enlarged.src = fallbackSrc;
+        return;
+      }
+      enlarged.style.opacity = "1";
+      showToast("Could not load full image.");
+    });
+    enlarged.src = sourceUrl(image) || image.currentSrc || image.src || "";
     enlarged.alt = image.alt || "Instagram image";
     enlarged.draggable = false;
     viewport.appendChild(enlarged);
@@ -3852,20 +3934,52 @@
       previousFocus,
       scale: 1,
       fitScale: 1,
+      fitRetried: false,
       offsetX: 0,
       offsetY: 0,
       lastZoomPct: "",
       cancelPan: null
     };
     updateViewerTransform();
-    enlarged.addEventListener("load", fitViewer, { once: true });
-    if (enlarged.complete) fitViewer();
+    enlarged.addEventListener("load", () => {
+      if (state.viewer?.image === enlarged) fitViewer();
+    }, { once: true });
+    if (enlarged.complete && enlarged.naturalWidth > 0) {
+      fitViewer();
+    } else if (typeof enlarged.decode === "function") {
+      enlarged.decode().then(() => {
+        if (state.viewer?.image === enlarged) fitViewer();
+      }).catch(() => {});
+    }
 
+    let sawPointerDown = false;
+    let backdropPointerDown = false;
+    overlay.addEventListener("pointerdown", event => {
+      sawPointerDown = true;
+      backdropPointerDown = event.target === overlay;
+      event.stopPropagation();
+    });
+    ["mousedown", "mouseup", "pointerup", "dblclick"].forEach(type => {
+      overlay.addEventListener(type, event => event.stopPropagation());
+    });
+    overlay.addEventListener("contextmenu", event => {
+      event.preventDefault();
+      event.stopPropagation();
+    });
+    overlay.addEventListener("wheel", event => {
+      event.preventDefault();
+      event.stopPropagation();
+    }, { passive: false });
     overlay.addEventListener("click", event => {
-      if (event.target === overlay) closeViewer();
+      event.stopPropagation();
+      const shouldClose = event.target === overlay && (!sawPointerDown || backdropPointerDown);
+      sawPointerDown = false;
+      backdropPointerDown = false;
+      if (shouldClose) closeViewer();
     });
     viewport.addEventListener("wheel", event => {
       event.preventDefault();
+      event.stopPropagation();
       setViewerScale((state.viewer?.scale || 1) + (event.deltaY < 0 ? 0.1 : -0.1));
     }, { passive: false });
 
@@ -4315,8 +4429,9 @@
   }, true);
 
   document.addEventListener("contextmenu", event => {
-    if (elementFromTarget(event.target)?.closest?.(".ignow-video-controls")) {
+    if (elementFromTarget(event.target)?.closest?.(".ignow-video-controls, .ignow-media-viewer, .ignow-media-menu, .ignow-note-clip-modal")) {
       event.preventDefault();
+      event.stopImmediatePropagation();
       return;
     }
     const media = mediaFromTarget(event.target) || mediaAtPoint(event.clientX, event.clientY);
@@ -4353,7 +4468,7 @@
         }
       ];
       if (kind === "image") {
-        items.unshift({ label: "View Image", action: () => showViewer(media) });
+        items.unshift({ label: "View Image", action: prevFocus => showViewer(media, prevFocus) });
       }
       showMenu(items, event.clientX, event.clientY);
     } else {
