@@ -111,9 +111,15 @@ const MENU_LAYOUT: &[MenuRow] = &[
         "How to IG-Now",
         &[
             #[cfg(target_os = "macos")]
-            MenuRow::Hint("usage_zoom", "Image zoom: Cmd + Left-click any photo"),
+            MenuRow::Hint(
+                "usage_zoom",
+                "Image zoom: Cmd+Click or right-click > View Image",
+            ),
             #[cfg(not(target_os = "macos"))]
-            MenuRow::Hint("usage_zoom", "Image zoom: Ctrl + Left-click any photo"),
+            MenuRow::Hint(
+                "usage_zoom",
+                "Image zoom: Ctrl+Click or right-click > View Image",
+            ),
             #[cfg(target_os = "macos")]
             MenuRow::Hint(
                 "usage_page_zoom",

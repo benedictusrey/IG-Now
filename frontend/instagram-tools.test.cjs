@@ -985,29 +985,40 @@ test("20-slide mixed photo+video carousel enables photo button on every photo sl
     assert.equal(dlOpen.url, "https://www.instagram.com/p/D20MixPost/");
     assert.equal(dlOpen.slideIndex, 11);
 
-    // 4. Right-click Slide 12 -> test all 5 menu items
+    // 4. Right-click Slide 12 -> test all 6 image menu items (5 on videos, no View Image)
     const slide12Img = slideNodes[11];
     const openContextMenuOn = el => {
       el.dispatchEvent(new f.win.MouseEvent("contextmenu", { bubbles: true, cancelable: true, clientX: 250, clientY: 250 }));
       const items = Array.from(doc.querySelectorAll(".ignow-media-menu [role='menuitem']"));
-      assert.equal(items.length, 5, "context menu must have 5 actions");
+      const expectedCount = el instanceof f.win.HTMLVideoElement ? 5 : 6;
+      assert.equal(items.length, expectedCount, `context menu must have ${expectedCount} actions`);
       return items;
     };
 
-    // 4a. Item 1: Save image -> downloads Slide 12 URL with zero-padded -slide-12 stem (NOT Slide 1)
+    // 4a. Item 0 (images only): View Image -> opens popup viewer matching slide 12 src
     let menuItems = openContextMenuOn(slide12Img);
-    assert.equal(menuItems[0].textContent, "Save image to Downloads/IG-Now");
+    assert.equal(menuItems[0].textContent, "View Image");
     menuItems[0].click();
+    await new Promise(r => setTimeout(r, 20));
+    const viewerOverlay = doc.querySelector(".ignow-media-viewer");
+    assert(viewerOverlay, "View Image must open the .ignow-media-viewer popup");
+    assert.equal(viewerOverlay.querySelector(".ignow-media-viewer__image")?.getAttribute("src"), slide12Img.getAttribute("src"));
+    viewerOverlay.querySelector(".ignow-media-viewer__close").click();
+
+    // 4b. Item 1: Save image -> downloads Slide 12 URL with zero-padded -slide-12 stem (NOT Slide 1)
+    menuItems = openContextMenuOn(slide12Img);
+    assert.equal(menuItems[1].textContent, "Save image to Downloads/IG-Now");
+    menuItems[1].click();
     await new Promise(r => setTimeout(r, 30));
     const singleDl = f.calls.filter(c => c.command === "download_media").pop();
     assert.equal(singleDl.args.url, "https://cdn.instagram.com/v/mix-12-full.jpg");
     assert(singleDl.args.fileStem.endsWith("-slide-12"), `expected -slide-12 stem, got ${singleDl.args.fileStem}`);
 
-    // 4b. Item 2: Download post (media + caption) -> downloads all 20 items + caption.txt + metadata.json
+    // 4c. Item 2: Download post (media + caption) -> downloads all 20 items + caption.txt + metadata.json
     const callsBeforeBundle = f.calls.length;
     menuItems = openContextMenuOn(slide12Img);
-    assert.equal(menuItems[1].textContent, "Download post (media + caption)");
-    menuItems[1].click();
+    assert.equal(menuItems[2].textContent, "Download post (media + caption)");
+    menuItems[2].click();
     await new Promise(r => setTimeout(r, 60));
     const bundleCalls = f.calls.slice(callsBeforeBundle).filter(c => c.command === "download_media");
     assert.equal(bundleCalls.length, 20, "bundle download must save all 20 mixed carousel items");
@@ -1016,26 +1027,26 @@ test("20-slide mixed photo+video carousel enables photo button on every photo sl
     assert(f.calls.slice(callsBeforeBundle).some(c => c.command === "save_media_bytes" && c.args.fileStem === "caption"));
     assert(f.calls.slice(callsBeforeBundle).some(c => c.command === "save_media_bytes" && c.args.fileStem === "metadata"));
 
-    // 4c. Item 3: Copy caption text -> uses execCommand fallback when clipboard API throws
+    // 4d. Item 3: Copy caption text -> uses execCommand fallback when clipboard API throws
     menuItems = openContextMenuOn(slide12Img);
-    assert.equal(menuItems[2].textContent, "Copy caption text");
-    menuItems[2].click();
+    assert.equal(menuItems[3].textContent, "Copy caption text");
+    menuItems[3].click();
     await new Promise(r => setTimeout(r, 30));
     assert.equal(execCopiedText, "Twenty slide autumn gallery");
 
-    // 4d. Item 4: Open IG-Now Downloader... -> passes postUrl + 20-item payload + slideIndex 11
+    // 4e. Item 4: Open IG-Now Downloader... -> passes postUrl + 20-item payload + slideIndex 11
     menuItems = openContextMenuOn(slide12Img);
-    assert.equal(menuItems[3].textContent, "Open IG-Now Downloader...");
-    menuItems[3].click();
+    assert.equal(menuItems[4].textContent, "Open IG-Now Downloader...");
+    menuItems[4].click();
     await new Promise(r => setTimeout(r, 20));
     const menuOpenDl = openedDownloader[openedDownloader.length - 1];
     assert.equal(menuOpenDl.url, "https://www.instagram.com/p/D20MixPost/");
     assert.equal(menuOpenDl.slideIndex, 11);
 
-    // 4e. Item 5 on Slide 12 (image) AND Slide 5 (blob video with no DOM link) -> opens exact HTTP post URL!
+    // 4f. Item 5 on Slide 12 (image) AND Slide 5 (blob video with no DOM link, no View Image) -> opens exact HTTP post URL!
     menuItems = openContextMenuOn(slide12Img);
-    assert.equal(menuItems[4].textContent, "Open post in default browser");
-    menuItems[4].click();
+    assert.equal(menuItems[5].textContent, "Open post in default browser");
+    menuItems[5].click();
     await new Promise(r => setTimeout(r, 20));
     assert.equal(f.openedUrls[f.openedUrls.length - 1], "https://www.instagram.com/p/D20MixPost/");
 
@@ -1043,6 +1054,7 @@ test("20-slide mixed photo+video carousel enables photo button on every photo sl
     await new Promise(r => setTimeout(r, 20));
     menuItems = openContextMenuOn(slideNodes[4]);
     assert.equal(menuItems[0].textContent, "Save video to Downloads/IG-Now");
+    assert(!menuItems.some(item => item.textContent === "View Image"), "video menu must not include View Image");
     assert.equal(menuItems[4].textContent, "Open video post in default browser");
     menuItems[4].click();
     await new Promise(r => setTimeout(r, 20));
@@ -1129,8 +1141,8 @@ test("extractFromReactFiber skips cross-origin Window proxies without throwing S
     // Also test right-click "Download post (media + caption)" -> must save 2 slides + caption, NOT SecurityError toast!
     img.dispatchEvent(new f.win.MouseEvent("contextmenu", { bubbles: true, cancelable: true, clientX: 250, clientY: 250 }));
     const items = Array.from(doc.querySelectorAll(".ignow-media-menu [role='menuitem']"));
-    assert.equal(items.length, 5);
-    items[1].click();
+    assert.equal(items.length, 6);
+    items[2].click();
     await new Promise(r => setTimeout(r, 50));
 
     const dlCalls = f.calls.filter(c => c.command === "download_media");
