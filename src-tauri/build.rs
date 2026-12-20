@@ -19,6 +19,7 @@ fn main() {
             "download_post_selection",
             "save_caption_file",
             "open_downloads_folder",
+            "adjust_zoom",
         ]),
     ))
     .expect("failed to run tauri-build");

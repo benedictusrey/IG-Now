@@ -18,6 +18,7 @@
     "allow-prepare-download-folder",
     "allow-report-dm-unread",
     "allow-open-downloader-window",
-    "allow-submit-downloader-probe"
+    "allow-submit-downloader-probe",
+    "allow-adjust-zoom"
   ]
 }

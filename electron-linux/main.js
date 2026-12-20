@@ -21,7 +21,7 @@ const { pathToFileURL } = require("node:url");
 const backend = require("./backend");
 const pkg = require("./package.json");
 
-const APP_VERSION = pkg.version || "2.5.3";
+const APP_VERSION = pkg.version || "2.5.5";
 const { frontendDir: FRONTEND_DIR, iconsDir: ICONS_DIR } = backend.resolveAssetDirs(
   __dirname,
   process.resourcesPath
@@ -47,6 +47,7 @@ const REMOTE_COMMANDS = new Set([
   "report_dm_unread",
   "open_downloader_window",
   "submit_downloader_probe",
+  "adjust_zoom",
 ]);
 
 const DOWNLOADER_COMMANDS = new Set([
@@ -58,6 +59,7 @@ const DOWNLOADER_COMMANDS = new Set([
   "open_downloads_folder",
   "open_external_url",
   "prepare_download_folder",
+  "adjust_zoom",
 ]);
 
 const startedAtMs = Date.now();
@@ -183,7 +185,13 @@ async function prepareDownloadFolder() {
 
 async function mediaTargetPath(mediaType, subfolder, fileStem) {
   const baseDir = getDownloadsBaseDir();
-  const target = backend.buildTargetPath(baseDir, mediaType, subfolder || null, fileStem || null);
+  const target = await backend.rpc("build_target_path", {
+    baseDir,
+    mediaType,
+    subfolder: subfolder || null,
+    fileStem: fileStem || null,
+    timestampMs: Date.now(),
+  });
   await fsp.mkdir(path.dirname(target), { recursive: true });
   return target;
 }
@@ -262,6 +270,68 @@ function getAutostartExecCommand() {
   return backend.buildAutostartExecCommand(app.isPackaged, process.execPath, __dirname, process.env);
 }
 
+let instagramZoomFactor = 1;
+let downloaderZoomFactor = 1;
+
+function clampZoomFactor(val) {
+  const n = Number(val);
+  if (!Number.isFinite(n)) return 1;
+  return Math.round(Math.min(2, Math.max(0.5, n)) * 100) / 100;
+}
+
+function getZoomConfigPath() {
+  return path.join(app.getPath("userData"), "zoom.json");
+}
+
+function loadSavedZoomFactor() {
+  try {
+    const parsed = JSON.parse(fs.readFileSync(getZoomConfigPath(), "utf8"));
+    return clampZoomFactor(parsed?.zoom);
+  } catch {
+    return 1;
+  }
+}
+
+function saveZoomFactor(factor) {
+  try {
+    fs.mkdirSync(app.getPath("userData"), { recursive: true });
+    fs.writeFileSync(getZoomConfigPath(), JSON.stringify({ zoom: clampZoomFactor(factor) }), "utf8");
+  } catch {
+    // Non-fatal preference write failure.
+  }
+}
+
+function stepZoomFactor(current, action) {
+  const base = clampZoomFactor(current);
+  switch (String(action || "").trim().toLowerCase()) {
+    case "in": return clampZoomFactor(base + 0.1);
+    case "out": return clampZoomFactor(base - 0.1);
+    case "reset": return 1;
+    case "get": return base;
+    default: throw new Error(`Unsupported zoom action: ${action}`);
+  }
+}
+
+function applyNativeZoom(win, action, persistKey = null, showToast = true) {
+  if (!win || win.isDestroyed()) return 1;
+  const isIg = persistKey === "instagram";
+  const current = isIg ? instagramZoomFactor : downloaderZoomFactor;
+  const next = stepZoomFactor(current, action);
+  if (isIg) {
+    instagramZoomFactor = next;
+    if (String(action).toLowerCase() !== "get") saveZoomFactor(next);
+  } else {
+    downloaderZoomFactor = next;
+  }
+  win.webContents.executeJavaScript("if(document.body&&document.body.style.zoom)document.body.style.zoom='';", false).catch(() => {});
+  win.webContents.setZoomFactor(next);
+  if (showToast && String(action).toLowerCase() !== "get") {
+    const pct = Math.round(next * 100);
+    win.webContents.executeJavaScript(`if(window.showToast)window.showToast('Zoom: ${pct}%');`, false).catch(() => {});
+  }
+  return next;
+}
+
 function buildTrayMenu() {
   const autostartOn = backend.isAutostartEnabled();
   const alwaysOnTop = Boolean(instagramWin && !instagramWin.isDestroyed() && instagramWin.isAlwaysOnTop());
@@ -273,6 +343,7 @@ function buildTrayMenu() {
       label: "Places",
       submenu: [
         { label: "Home feed", click: () => navigateInstagram("/") },
+        { label: "Following", click: () => navigateInstagram("/?variant=following") },
         { label: "Explore", click: () => navigateInstagram("/explore/") },
         { label: "Reels", click: () => navigateInstagram("/reels/") },
         { label: "Direct messages", click: () => navigateInstagram("/direct/inbox/") },
@@ -293,29 +364,22 @@ function buildTrayMenu() {
         {
           label: "Zoom in (+10%)",
           click: () => {
-            if (openInstagramWindow()) {
-              evalInInstagram(
-                backend.setZoomJs("Math.min(2,(parseFloat(document.body.style.zoom)||base)+0.1).toFixed(2)")
-              );
-            }
+            const win = openInstagramWindow();
+            if (win) applyNativeZoom(win, "in", "instagram", true);
           },
         },
         {
           label: "Zoom out (-10%)",
           click: () => {
-            if (openInstagramWindow()) {
-              evalInInstagram(
-                backend.setZoomJs("Math.max(0.5,(parseFloat(document.body.style.zoom)||base)-0.1).toFixed(2)")
-              );
-            }
+            const win = openInstagramWindow();
+            if (win) applyNativeZoom(win, "out", "instagram", true);
           },
         },
         {
           label: "Reset zoom (100%)",
           click: () => {
-            if (openInstagramWindow()) {
-              evalInInstagram(backend.setZoomJs("base>0.25&&Math.abs(base-1)>0.001?base:1"));
-            }
+            const win = openInstagramWindow();
+            if (win) applyNativeZoom(win, "reset", "instagram", true);
           },
         },
         { type: "separator" },
@@ -379,10 +443,10 @@ function buildTrayMenu() {
           label: "Compact memory and cache",
           click: async () => {
             if (instagramWin && !instagramWin.isDestroyed()) {
-              await instagramWin.webContents.session.clearCache().catch(() => {});
               evalInInstagram(
-                "if (window.caches) caches.keys().then(function(keys){keys.forEach(function(k){caches.delete(k);});}); if (window.showToast) window.showToast('Cleared cached page data');"
+                "if (window.__ignowCompactMemory) window.__ignowCompactMemory(); if (window.caches) caches.keys().then(function(keys){keys.forEach(function(k){caches.delete(k);});}); if (window.showToast) window.showToast('Compacted memory and cache');"
               );
+              await instagramWin.webContents.session.clearCache().catch(() => {});
             }
           },
         },
@@ -659,8 +723,13 @@ function createInstagramWindow(startMinimized = false) {
   });
 
   instagramWin.webContents.on("did-finish-load", () => {
-    if (instagramWin && !instagramWin.isDestroyed() && instagramWin.isVisible() && !instagramWin.isMinimized()) {
-      evalInInstagram("if (window.__ignowEnsureForegroundAudio) window.__ignowEnsureForegroundAudio();");
+    if (instagramWin && !instagramWin.isDestroyed()) {
+      if (Math.abs(instagramZoomFactor - 1) > 0.001) {
+        instagramWin.webContents.setZoomFactor(instagramZoomFactor);
+      }
+      if (instagramWin.isVisible() && !instagramWin.isMinimized()) {
+        evalInInstagram("if (window.__ignowEnsureForegroundAudio) window.__ignowEnsureForegroundAudio();");
+      }
     }
   });
 
@@ -852,16 +921,31 @@ function probePostViaInstagramWindow(cleanInput, shortcode, hasFfmpeg) {
       resolve(null);
     }, 15000);
 
-    pendingProbes.set(requestId, (rawPayload) => {
+    pendingProbes.set(requestId, async (rawPayload) => {
       clearTimeout(timer);
       if (!rawPayload) {
         resolve(null);
         return;
       }
-      const post =
-        backend.extractPostFromJsonText(rawPayload, shortcode, hasFfmpeg) ||
-        backend.extractPostFromHtml(rawPayload, shortcode, hasFfmpeg);
-      resolve(post);
+      try {
+        const fromJson = await backend.rpc("extract_post_from_json", {
+          text: rawPayload,
+          shortcode,
+          hasFfmpeg,
+        });
+        if (fromJson) {
+          resolve(fromJson);
+          return;
+        }
+        const fromHtml = await backend.rpc("extract_post_from_html", {
+          html: rawPayload,
+          shortcode,
+          hasFfmpeg,
+        });
+        resolve(fromHtml || null);
+      } catch {
+        resolve(null);
+      }
     });
 
     const script = `if (window.__ignowTools && window.__ignowTools.probePostForDownloader) window.__ignowTools.probePostForDownloader(${JSON.stringify(
@@ -882,66 +966,38 @@ async function saveMediaBytesCmd({ data, mediaType, subfolder, fileStem }) {
   }
   const kind = String(mediaType || "");
   const kindLower = kind.toLowerCase();
-  const ffmpeg = backend.findFfmpegBinary();
-
-  if (kindLower === "video") {
-    if (!backend.isValidDownloadVideoHeader(buf, Boolean(ffmpeg))) {
-      throw new Error("The downloaded video was only a media fragment, not a complete MP4.");
-    }
-    const targetPath = await mediaTargetPath(kind, subfolder, fileStem);
-    const tmp = backend.uniqueTempMediaPath(
-      "bytes",
-      backend.isValidWebmHeader(buf) ? "webm" : "mp4"
-    );
-    try {
-      await fsp.writeFile(tmp, buf);
-      if (ffmpeg) {
-        await backend.normalizeVideoMp4(ffmpeg, tmp, null, targetPath);
-      } else {
-        await backend.replaceFileAtomically(tmp, targetPath);
-      }
-      await backend.validateOrRemoveMp4(targetPath);
-      const stat = await fsp.stat(targetPath).catch(() => null);
-      if (!stat || stat.size === 0) {
-        await fsp.rm(targetPath, { force: true }).catch(() => {});
-        throw new Error("The saved media file was empty.");
-      }
-      return targetPath;
-    } finally {
-      await fsp.rm(tmp, { force: true }).catch(() => {});
-    }
-  }
-
-  if (kindLower === "image") {
-    if (!backend.isValidImageHeader(buf)) {
-      throw new Error("Instagram returned a non-image response (expired link or login page).");
-    }
-    const targetPath = await mediaTargetPath(kind, subfolder, fileStem);
-    const tmp = backend.uniqueTempMediaPath("bytes", "img");
-    try {
-      await fsp.writeFile(tmp, buf);
-      const finalPath = await backend.normalizeImageFile(ffmpeg, tmp, targetPath);
-      const stat = await fsp.stat(finalPath).catch(() => null);
-      if (!stat || stat.size === 0) {
-        await fsp.rm(finalPath, { force: true }).catch(() => {});
-        throw new Error("The saved media file was empty.");
-      }
-      return finalPath;
-    } finally {
-      await fsp.rm(tmp, { force: true }).catch(() => {});
-    }
-  }
-
   const targetPath = await mediaTargetPath(kind, subfolder, fileStem);
-  const tmp = backend.uniqueTempMediaPath("bytes", backend.mediaExtension(kind));
-  await fsp.writeFile(tmp, buf);
-  await backend.replaceFileAtomically(tmp, targetPath);
-  const stat = await fsp.stat(targetPath).catch(() => null);
-  if (!stat || stat.size === 0) {
-    await fsp.rm(targetPath, { force: true }).catch(() => {});
-    throw new Error("The saved media file was empty.");
+  const tmp = backend.uniqueTempPath("bytes", "tmp");
+  try {
+    await fsp.writeFile(tmp, buf);
+    const detected = await backend.rpc("classify_media_file", { path: tmp });
+    if (kindLower === "video") {
+      if (detected?.kind !== "video") {
+        throw new Error(
+          detected?.kind === "image"
+            ? `Instagram returned a ${String(detected.ext || "image").toUpperCase()} image instead of a video stream.`
+            : "The downloaded video was only a media fragment, not a complete MP4."
+        );
+      }
+      await backend.replaceFileAtomically(tmp, targetPath);
+      return targetPath;
+    }
+    if (kindLower === "image") {
+      if (detected?.kind !== "image") {
+        throw new Error(
+          detected?.kind === "video"
+            ? "Instagram returned a video stream instead of an image."
+            : "Instagram returned a non-image response (expired link or login page)."
+        );
+      }
+      const res = await backend.rpc("normalize_image", { inputPath: tmp, targetPath });
+      return res.path;
+    }
+    await backend.replaceFileAtomically(tmp, targetPath);
+    return targetPath;
+  } finally {
+    await fsp.rm(tmp, { force: true }).catch(() => {});
   }
-  return targetPath;
 }
 
 async function saveCaptionFileCmd({ post, customCaption, subfolder, fileStem }) {
@@ -949,8 +1005,12 @@ async function saveCaptionFileCmd({ post, customCaption, subfolder, fileStem }) 
   if (typeof customCaption === "string") finalPost.caption = customCaption;
   const stem =
     fileStem ||
-    backend.buildSourceFilenameStem(finalPost.username, finalPost.takenAt, finalPost.shortcode);
-  const doc = backend.formatCaptionDocument(finalPost);
+    (await backend.rpc("build_filename_stem", {
+      username: finalPost.username || "",
+      takenAt: finalPost.takenAt || "",
+      shortcode: finalPost.shortcode || "",
+    }));
+  const doc = await backend.rpc("format_caption", { post: finalPost });
   return saveMediaBytesCmd({
     data: Buffer.from(doc, "utf8"),
     mediaType: "text",
@@ -967,26 +1027,56 @@ function collectItemFallbackCandidates(item, primaryUrl) {
 
 async function inspectInstagramPostCmd({ url, seedPayloadJson }) {
   const cleanInput = String(url || "").trim();
-  const shortcode = backend.shortcodeFromUrl(cleanInput);
-  const hasFfmpeg = Boolean(backend.findFfmpegBinary());
-
+  const shortcode = await backend.rpc("shortcode_from_url", { url: cleanInput });
+  const hasFfmpeg = Boolean(await backend.rpc("find_ffmpeg"));
   let seedPost = null;
   if (typeof seedPayloadJson === "string" && seedPayloadJson.trim()) {
-    seedPost = backend.extractPostFromJsonText(seedPayloadJson, shortcode, hasFfmpeg);
-    if (seedPost && backend.isCompleteSeedPost(seedPayloadJson, seedPost, shortcode)) {
+    seedPost = await backend.rpc("extract_post_from_json", {
+      text: seedPayloadJson,
+      shortcode,
+      hasFfmpeg,
+    });
+    if (
+      seedPost &&
+      (await backend.rpc("is_complete_seed", {
+        seedJson: seedPayloadJson,
+        post: seedPost,
+        shortcode,
+        urlHint: cleanInput,
+      }))
+    ) {
       return seedPost;
     }
   }
-
   const { cookieHeader, csrfToken } = await getInstagramAuthHeaders();
-  const httpPromise = backend.inspectViaHttpCascade(cleanInput, cookieHeader, csrfToken);
+  const httpPromise = backend
+    .rpc("inspect_post", {
+      url: cleanInput,
+      seedPayloadJson: seedPayloadJson || null,
+      cookieHeader,
+      csrfToken,
+    })
+    .then((post) => ({ ok: true, post }), (err) => ({ ok: false, err }));
   const probePromise = probePostViaInstagramWindow(cleanInput, shortcode, hasFfmpeg);
-  return backend.inspectWithWindowRace({
-    shortcode,
-    seedPost,
-    httpPromise,
-    probePromise,
-  });
+  const httpRes = await httpPromise;
+  if (httpRes.ok && httpRes.post) {
+    let best = seedPost
+      ? await backend.rpc("pick_richer_post", { httpPost: httpRes.post, seedPost })
+      : httpRes.post;
+    if (!best.username && (best.items?.length || 0) <= 1) {
+      const probed = await probePromise;
+      if (probed) best = await backend.rpc("pick_richer_post", { httpPost: best, seedPost: probed });
+    }
+    return best;
+  }
+  const probed = await probePromise;
+  if (probed) {
+    return seedPost
+      ? await backend.rpc("pick_richer_post", { httpPost: probed, seedPost })
+      : probed;
+  }
+  if (seedPost) return seedPost;
+  throw httpRes.err || new Error("Instagram did not return playable media.");
 }
 
 async function downloadPostSelectionCmd({ post, itemIndex, formatId, mode, customCaption }) {
@@ -1025,15 +1115,22 @@ async function downloadPostSelectionCmd({ post, itemIndex, formatId, mode, custo
     const chosen = (formatId && item.formats.find((f) => f.id === formatId)) || item.formats[0];
     if (!chosen) throw new Error("No downloadable audio source found for this video.");
     const audioCandidate = chosen.audioUrl || item.formats.find((f) => f.audioUrl)?.audioUrl || null;
-    const stem = backend.singleSelectionFileStem(
-      finalPost.username,
-      finalPost.takenAt,
-      finalPost.shortcode,
-      item.index,
-      items.length
-    );
+    const stem = await backend.rpc("single_selection_file_stem", {
+      username: finalPost.username || "",
+      takenAt: finalPost.takenAt || "",
+      shortcode: finalPost.shortcode || "",
+      itemIndex: item.index,
+      itemCount: items.length,
+    });
     const targetPath = await mediaTargetPath("audio", null, stem);
-    await backend.fetchAudioOnlyToPath(chosen.videoUrl, audioCandidate, referer, ua, cookieHeader, targetPath);
+    await backend.rpc("download_audio", {
+      videoUrl: chosen.videoUrl,
+      audioUrl: audioCandidate,
+      referer,
+      userAgent: ua,
+      cookieHeader,
+      targetPath,
+    });
     return {
       savedPaths: [targetPath],
       captionPath: null,
@@ -1047,27 +1144,27 @@ async function downloadPostSelectionCmd({ post, itemIndex, formatId, mode, custo
     const item = items[idx] || items[0];
     const chosen = (formatId && item?.formats?.find((f) => f.id === formatId)) || item?.formats?.[0];
     if (!chosen) throw new Error("No downloadable format available for this item.");
-    const stem = backend.singleSelectionFileStem(
-      finalPost.username,
-      finalPost.takenAt,
-      finalPost.shortcode,
-      item.index,
-      items.length
-    );
+    const stem = await backend.rpc("single_selection_file_stem", {
+      username: finalPost.username || "",
+      takenAt: finalPost.takenAt || "",
+      shortcode: finalPost.shortcode || "",
+      itemIndex: item.index,
+      itemCount: items.length,
+    });
     const targetPath = await mediaTargetPath(item.kind, null, stem);
     const fallbackAudio =
       item.formats.map((f) => f.audioUrl).find((a) => a && a !== chosen.audioUrl) || null;
-    const result = await backend.fetchMediaWithFallbacks(
-      chosen.videoUrl,
-      collectItemFallbackCandidates(item, chosen.videoUrl),
-      item.kind,
-      chosen.audioUrl || null,
-      fallbackAudio,
+    const result = await backend.rpc("download_media", {
+      url: chosen.videoUrl,
+      fallbackCandidates: collectItemFallbackCandidates(item, chosen.videoUrl),
+      mediaType: item.kind,
+      audioUrl: chosen.audioUrl || null,
+      fallbackAudioUrl: fallbackAudio,
       referer,
-      ua,
+      userAgent: ua,
       cookieHeader,
-      targetPath
-    );
+      targetPath,
+    });
     return {
       savedPaths: [result.path],
       captionPath: null,
@@ -1077,11 +1174,11 @@ async function downloadPostSelectionCmd({ post, itemIndex, formatId, mode, custo
     };
   }
 
-  const postStem = backend.buildSourceFilenameStem(
-    finalPost.username,
-    finalPost.takenAt,
-    finalPost.shortcode
-  );
+  const postStem = await backend.rpc("build_filename_stem", {
+    username: finalPost.username || "",
+    takenAt: finalPost.takenAt || "",
+    shortcode: finalPost.shortcode || "",
+  });
   const subfolder = postStem;
   const total = items.length;
   let completed = 0;
@@ -1098,22 +1195,26 @@ async function downloadPostSelectionCmd({ post, itemIndex, formatId, mode, custo
         : item.formats[0];
     if (!chosen) return null;
     return async () => {
-      const stem = backend.carouselSlideStem(postStem, i, total);
+      const stem = await backend.rpc("carousel_slide_stem", {
+        base: postStem,
+        itemIndex: i,
+        itemCount: total,
+      });
       const targetPath = await mediaTargetPath(item.kind, subfolder, stem);
       const fallbackAudio =
         item.formats.map((f) => f.audioUrl).find((a) => a && a !== chosen.audioUrl) || null;
       try {
-        const result = await backend.fetchMediaWithFallbacks(
-          chosen.videoUrl,
-          collectItemFallbackCandidates(item, chosen.videoUrl),
-          item.kind,
-          chosen.audioUrl || null,
-          fallbackAudio,
+        const result = await backend.rpc("download_media", {
+          url: chosen.videoUrl,
+          fallbackCandidates: collectItemFallbackCandidates(item, chosen.videoUrl),
+          mediaType: item.kind,
+          audioUrl: chosen.audioUrl || null,
+          fallbackAudioUrl: fallbackAudio,
           referer,
-          ua,
+          userAgent: ua,
           cookieHeader,
-          targetPath
-        );
+          targetPath,
+        });
         return { idx: i, targetPath: result.path, ok: true, warn: result.warning || null };
       } catch (err) {
         return { idx: i, targetPath, ok: false, error: err.message || String(err) };
@@ -1167,7 +1268,7 @@ async function downloadPostSelectionCmd({ post, itemIndex, formatId, mode, custo
 
   let metadataPath = null;
   try {
-    const metaJson = backend.buildMetadataJson(finalPost);
+    const metaJson = await backend.rpc("build_metadata_json", { post: finalPost });
     metadataPath = await saveMediaBytesCmd({
       data: Buffer.from(metaJson, "utf8"),
       mediaType: "json",
@@ -1248,16 +1349,17 @@ async function handleIpcCommand(event, command, args = {}) {
       const referer = backend.isSafeHttpUrl(args.referer) ? args.referer : "https://www.instagram.com/";
       const ua = backend.sanitizeHeaderValue(args.userAgent || "").trim() || backend.DEFAULT_UA;
       const { cookieHeader } = await getInstagramAuthHeaders(args.cookies || null);
-      const result = await backend.fetchMediaToPath(
+      const result = await backend.rpc("download_media", {
         url,
         mediaType,
-        args.audioUrl || null,
-        null,
+        audioUrl: args.audioUrl || null,
+        fallbackAudioUrl: null,
+        fallbackCandidates: [],
         referer,
-        ua,
+        userAgent: ua,
         cookieHeader,
-        targetPath
-      );
+        targetPath,
+      });
       return result.path;
     }
     case "save_media_bytes":
@@ -1283,6 +1385,13 @@ async function handleIpcCommand(event, command, args = {}) {
       return saveCaptionFileCmd(args);
     case "download_post_selection":
       return downloadPostSelectionCmd(args);
+    case "adjust_zoom":
+      return applyNativeZoom(
+        fromIg ? instagramWin : downloaderWin,
+        args.action,
+        fromIg ? "instagram" : "downloader",
+        true
+      );
     default:
       throw new Error(`Unknown command: ${command}`);
   }
@@ -1349,6 +1458,7 @@ if (!app.requestSingleInstanceLock()) {
 
   app.on("before-quit", () => {
     isQuitting = true;
+    backend.shutdown();
   });
 
   app.on("window-all-closed", () => {
@@ -1356,6 +1466,7 @@ if (!app.requestSingleInstanceLock()) {
   });
 
   app.whenReady().then(() => {
+    instagramZoomFactor = loadSavedZoomFactor();
     warmStartupAssets();
     preconnectInstagramSession();
     registerIpcHandlers();

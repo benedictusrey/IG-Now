@@ -9,6 +9,7 @@
   window.__ignowMediaToolsInstalled = true;
 
   const invoke = window.__TAURI__?.core?.invoke;
+  const mediaCacheMap = new Map();
   const state = {
     menu: null,
     toast: null,
@@ -20,8 +21,8 @@
     volumeGuardSuppressed: false,
     navHistory: [window.location.href],
     navIndex: 0,
-    mediaCache: new Map(),
-    rawNodeCache: new Map()
+    mediaCache: mediaCacheMap,
+    rawNodeCache: mediaCacheMap
   };
   const controlActions = new WeakMap();
   const videoControllers = new WeakMap();
@@ -2304,28 +2305,36 @@
     };
   }
 
+  function extractCompactSeedObject(node) {
+    const pk = String(node.pk || node.id || "").split("_")[0].replace(/\D+/g, "");
+    const code = node.code || node.shortcode || mediaIdToShortcode(pk) || "";
+    return {
+      pk: node.pk || node.id || "",
+      code: code || undefined,
+      media_type: node.media_type,
+      is_video: node.is_video,
+      product_type: node.product_type,
+      __typename: node.__typename,
+      taken_at: node.taken_at || node.taken_at_timestamp || 0,
+      user: node.user?.username ? { username: node.user.username } : undefined,
+      owner: node.owner?.username ? { username: node.owner.username } : undefined,
+      coauthor_producers: Array.isArray(node.coauthor_producers) ? node.coauthor_producers : undefined,
+      caption: node.caption?.text ? { text: node.caption.text } : node.caption,
+      edge_media_to_caption: node.edge_media_to_caption,
+      video_versions: Array.isArray(node.video_versions) ? node.video_versions : undefined,
+      video_url: node.video_url,
+      video_dash_manifest: typeof node.video_dash_manifest === "string" ? node.video_dash_manifest : undefined,
+      image_versions2: node.image_versions2,
+      display_url: node.display_url,
+      display_resources: Array.isArray(node.display_resources) ? node.display_resources : undefined,
+      carousel_media: Array.isArray(node.carousel_media) ? node.carousel_media : undefined,
+      edge_sidecar_to_children: node.edge_sidecar_to_children
+    };
+  }
+
   function serializeRawMediaNode(node) {
     try {
-      const pk = String(node.pk || node.id || "").split("_")[0].replace(/\D+/g, "");
-      const code = node.code || node.shortcode || mediaIdToShortcode(pk) || "";
-      const raw = JSON.stringify({
-        pk: node.pk || node.id || "",
-        code: code || undefined,
-        taken_at: node.taken_at || node.taken_at_timestamp || 0,
-        user: node.user?.username ? { username: node.user.username } : undefined,
-        owner: node.owner?.username ? { username: node.owner.username } : undefined,
-        coauthor_producers: Array.isArray(node.coauthor_producers) ? node.coauthor_producers : undefined,
-        caption: node.caption?.text ? { text: node.caption.text } : node.caption,
-        edge_media_to_caption: node.edge_media_to_caption,
-        video_versions: Array.isArray(node.video_versions) ? node.video_versions : undefined,
-        video_url: node.video_url,
-        video_dash_manifest: typeof node.video_dash_manifest === "string" ? node.video_dash_manifest : undefined,
-        image_versions2: node.image_versions2,
-        display_url: node.display_url,
-        display_resources: Array.isArray(node.display_resources) ? node.display_resources : undefined,
-        carousel_media: Array.isArray(node.carousel_media) ? node.carousel_media : undefined,
-        edge_sidecar_to_children: node.edge_sidecar_to_children
-      });
+      const raw = JSON.stringify(extractCompactSeedObject(node));
       return raw.length <= 2 * 1024 * 1024 ? raw : "";
     } catch {
       return "";
@@ -2395,12 +2404,23 @@
     const takenAt = Number.isFinite(takenEpoch) && takenEpoch > 0
       ? new Date(takenEpoch * 1000).toISOString()
       : "";
+    // Capture ONLY compact seed fields immediately so the raw GraphQL/React node
+    // tree (with parent edges/fibers) can be garbage-collected right away.
+    let compactSeed = extractCompactSeedObject(node);
     let cachedRawNodeJson = null;
     const bundle = { items, caption, username, shortcode, pk, takenAt };
     Object.defineProperty(bundle, "rawNodeJson", {
       enumerable: true,
       get() {
-        if (cachedRawNodeJson === null) cachedRawNodeJson = serializeRawMediaNode(node);
+        if (cachedRawNodeJson === null) {
+          try {
+            const raw = JSON.stringify(compactSeed);
+            cachedRawNodeJson = raw.length <= 2 * 1024 * 1024 ? raw : "";
+          } catch {
+            cachedRawNodeJson = "";
+          }
+          compactSeed = null;
+        }
         return cachedRawNodeJson;
       }
     });
@@ -2448,19 +2468,15 @@
       map.delete(key);
       map.set(key, val);
     };
+    const MAX_MEDIA_CACHE_ENTRIES = 48;
     if (bundle.shortcode && shouldReplace(bundle.shortcode)) {
       putLru(state.mediaCache, bundle.shortcode, bundle);
-      putLru(state.rawNodeCache, bundle.shortcode, bundle);
     }
     if (bundle.pk && shouldReplace(`pk:${bundle.pk}`)) {
       putLru(state.mediaCache, `pk:${bundle.pk}`, bundle);
-      putLru(state.rawNodeCache, `pk:${bundle.pk}`, bundle);
     }
-    while (state.mediaCache.size > 120) {
+    while (state.mediaCache.size > MAX_MEDIA_CACHE_ENTRIES) {
       state.mediaCache.delete(state.mediaCache.keys().next().value);
-    }
-    while (state.rawNodeCache.size > 120) {
-      state.rawNodeCache.delete(state.rawNodeCache.keys().next().value);
     }
   }
 
@@ -2621,7 +2637,7 @@
   }
 
   function queueNetworkPayload(type, data) {
-    if (pendingNetworkPayloads.length >= 10) pendingNetworkPayloads.shift();
+    if (pendingNetworkPayloads.length >= 4) pendingNetworkPayloads.shift();
     pendingNetworkPayloads.push({ type, data });
   }
 
@@ -4344,6 +4360,26 @@
   }, true);
 
   window.addEventListener("keydown", event => {
+    if ((event.ctrlKey || event.metaKey) && !event.altKey && !state.viewer) {
+      let zoomAction = "";
+      if (event.key === "+" || event.key === "=" || event.code === "Equal" || event.code === "NumpadAdd") {
+        zoomAction = "in";
+      } else if (event.key === "-" || event.key === "_" || event.code === "Minus" || event.code === "NumpadSubtract") {
+        zoomAction = "out";
+      } else if (event.key === "0" || event.code === "Digit0" || event.code === "Numpad0") {
+        zoomAction = "reset";
+      }
+      if (zoomAction) {
+        const invoke = getInvoke();
+        if (invoke) {
+          event.preventDefault();
+          event.stopImmediatePropagation();
+          invoke("adjust_zoom", { action: zoomAction }).catch(() => {});
+          return;
+        }
+      }
+    }
+
     if (event.altKey && !event.ctrlKey && !event.metaKey && !event.shiftKey) {
       if (event.key === "ArrowLeft") {
         event.preventDefault();
@@ -6369,12 +6405,14 @@
           if (!shouldInspectUrl(url)) return;
           const contentType = String(response.headers?.get?.("content-type") || "");
           if (contentType && !/json|text|javascript/i.test(contentType)) return;
-          if (Number(response.headers?.get?.("content-length")) > 2 * 1024 * 1024) return;
+          if (Number(response.headers?.get?.("content-length")) > 1536 * 1024) return;
+          const onDirectRoute = String(window.location?.pathname || "").startsWith("/direct");
           response.clone?.().text?.().then(text => {
-            if (text && text.length <= 2 * 1024 * 1024) {
+            if (!text || text.length > 1536 * 1024) return;
+            if (text.includes("video_") || text.includes("image_versions2") || text.includes("display_url") || text.includes("carousel_media")) {
               queueNetworkPayload("text", text);
-              cacheMusicTracksFromText(text);
             }
+            if (onDirectRoute) cacheMusicTracksFromText(text);
           }).catch(() => {});
         }).catch(() => {});
         return pending;
@@ -6390,14 +6428,20 @@
             const reqUrl = String(xhrUrls.get(this) || "");
             if (!shouldInspectUrl(reqUrl)) return;
             try {
+              const onDirectRoute = String(window.location?.pathname || "").startsWith("/direct");
               if (this.responseType === "json") {
                 if (this.response && typeof this.response === "object") {
                   queueNetworkPayload("obj", this.response);
-                  cacheMusicTracksFromObject(this.response);
+                  if (onDirectRoute) cacheMusicTracksFromObject(this.response);
                 }
               } else {
-                queueNetworkPayload("text", this.responseText);
-                cacheMusicTracksFromText(this.responseText);
+                const text = this.responseText;
+                if (text && text.length <= 1536 * 1024) {
+                  if (text.includes("video_") || text.includes("image_versions2") || text.includes("display_url") || text.includes("carousel_media")) {
+                    queueNetworkPayload("text", text);
+                  }
+                  if (onDirectRoute) cacheMusicTracksFromText(text);
+                }
               }
             } catch {
               // Ignore non-JSON responses.
@@ -6452,7 +6496,7 @@
   let detachedVideoCleanupTimer = null;
 
   function queueDetachedVideosInNode(node) {
-    if (!isLinuxWebKitRuntime() || !(node instanceof Element)) return;
+    if (!(node instanceof Element)) return;
     if (node instanceof HTMLVideoElement) {
       detachedVideosPending.add(node);
     } else {
@@ -6773,6 +6817,22 @@
         _ignowMutedByHide = false;
       }
       return unmutedCount ? `unmuted:${unmutedCount}` : "ok";
+    } catch {
+      return "error";
+    }
+  };
+
+  window.__ignowCompactMemory = function () {
+    try {
+      state.mediaCache.clear();
+      pendingNetworkPayloads.length = 0;
+      if (!String(window.location?.pathname || "").startsWith("/direct")) {
+        noteMusicState.tracksById.clear();
+        noteMusicState.tracksByTitle.clear();
+        noteMusicState.lastTrack = null;
+      }
+      capOffscreenVideos(state.activeVideo);
+      return "compacted";
     } catch {
       return "error";
     }

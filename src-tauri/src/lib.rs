@@ -6,9 +6,12 @@
 mod about_logo;
 #[cfg(windows)]
 mod audio;
-mod downloader;
-mod notifications;
+pub mod downloader;
+pub mod media_detect;
+pub mod memory;
+pub mod notifications;
 mod tray;
+pub mod zoom;
 
 use std::{
     fs,
@@ -43,8 +46,8 @@ const DOWNLOADER_WINDOW_HEIGHT: f64 = 885.0;
 const DOWNLOADER_MIN_WIDTH: f64 = 580.0;
 const DOWNLOADER_MIN_HEIGHT: f64 = 620.0;
 
-#[derive(Debug, Clone, Copy, PartialEq)]
-struct WorkAreaFrame {
+#[derive(Debug, Clone, Copy, PartialEq, serde::Serialize)]
+pub struct WorkAreaFrame {
     target_width: f64,
     target_height: f64,
     outer_x: i32,
@@ -52,7 +55,7 @@ struct WorkAreaFrame {
 }
 
 #[allow(clippy::too_many_arguments)]
-fn compute_centered_work_area_frame(
+pub fn compute_centered_work_area_frame(
     work_x: i32,
     work_y: i32,
     work_width: u32,
@@ -424,7 +427,7 @@ fn instagram_data_directory(app: &AppHandle) -> Result<PathBuf, String> {
         .map_err(|error| error.to_string())
 }
 
-fn is_safe_http_url(url: &str) -> bool {
+pub fn is_safe_http_url(url: &str) -> bool {
     downloader::is_safe_http_url(url)
 }
 
@@ -497,11 +500,13 @@ fn pause_media_for_hidden(w: &tauri::WebviewWindow) {
     } else {
         eprintln!("[IG-Now] Watchdog: no audio session found to mute");
     }
+    memory::set_webview_low_memory_mode(w, true);
 }
 
 /// Resume playback when the window becomes visible again.
 #[cfg(not(target_os = "linux"))]
 fn resume_media_for_visible(w: &tauri::WebviewWindow) {
+    memory::set_webview_low_memory_mode(w, false);
     let _ = w.eval("if (window.__resumeIfNeeded) window.__resumeIfNeeded();");
     let _ = w.eval_with_callback(REPORT_JS, |report| {
         eprintln!("[IG-Now] Watchdog visible report: {}", report);
@@ -643,7 +648,17 @@ pub fn launch_instagram_internal(app: &AppHandle, start_minimized: bool) -> Resu
         "https://www.instagram.com/"
     };
 
+    let saved_zoom = app
+        .path()
+        .app_data_dir()
+        .map(|dir| zoom::load_saved_zoom(&dir))
+        .unwrap_or(zoom::DEFAULT_ZOOM);
+    if let Some(zoom_state) = app.try_state::<zoom::ZoomState>() {
+        zoom_state.set(INSTAGRAM_WINDOW_LABEL, saved_zoom);
+    }
+
     let browser_app = app.clone();
+    let page_load_app = app.clone();
     let window = WebviewWindowBuilder::new(
         app,
         INSTAGRAM_WINDOW_LABEL,
@@ -654,6 +669,7 @@ pub fn launch_instagram_internal(app: &AppHandle, start_minimized: bool) -> Resu
     .min_inner_size(MIN_WINDOW_WIDTH, MIN_WINDOW_HEIGHT)
     .resizable(true)
     .center()
+    .zoom_hotkeys_enabled(false)
     // Anti-flash: the webview paints Instagram's near-black from the first
     // frame instead of white, and on Windows/macOS the window is only shown
     // once the page finishes loading (on_page_load below).
@@ -667,6 +683,12 @@ pub fn launch_instagram_internal(app: &AppHandle, start_minimized: bool) -> Resu
             && !start_minimized
             && matches!(payload.url().scheme(), "http" | "https")
         {
+            if let Some(zoom_state) = page_load_app.try_state::<zoom::ZoomState>() {
+                let current_zoom = zoom_state.get(INSTAGRAM_WINDOW_LABEL);
+                if (current_zoom - zoom::DEFAULT_ZOOM).abs() > 0.001 {
+                    let _ = zoom::apply_window_zoom(&window, current_zoom, false);
+                }
+            }
             if !INITIAL_GEOMETRY_APPLIED.swap(true, Ordering::Relaxed) {
                 fit_window_to_work_area(&window);
             }
@@ -714,6 +736,9 @@ pub fn launch_instagram_internal(app: &AppHandle, start_minimized: bool) -> Resu
     // top system bar and the bottom taskbar (also applied for the
     // autostart-hidden case so restoring shows the right geometry).
     fit_window_to_work_area(&window);
+    if (saved_zoom - zoom::DEFAULT_ZOOM).abs() > 0.001 {
+        let _ = zoom::apply_window_zoom(&window, saved_zoom, false);
+    }
 
     #[cfg(target_os = "linux")]
     {
@@ -771,6 +796,40 @@ pub fn launch_instagram_internal(app: &AppHandle, start_minimized: bool) -> Resu
     }
 
     Ok(())
+}
+
+pub(crate) fn apply_instagram_zoom(app: &AppHandle, action: zoom::ZoomAction) {
+    if let Some(window) = app.get_webview_window(INSTAGRAM_WINDOW_LABEL) {
+        let next = if let Some(state) = app.try_state::<zoom::ZoomState>() {
+            state.apply_action(INSTAGRAM_WINDOW_LABEL, action)
+        } else {
+            zoom::step_zoom(zoom::DEFAULT_ZOOM, action)
+        };
+        if action != zoom::ZoomAction::Get {
+            if let Ok(dir) = app.path().app_data_dir() {
+                zoom::save_zoom(&dir, next);
+            }
+        }
+        let _ = zoom::apply_window_zoom(&window, next, action != zoom::ZoomAction::Get);
+    }
+}
+
+#[tauri::command]
+fn adjust_zoom(
+    app: AppHandle,
+    window: tauri::WebviewWindow,
+    zoom_state: tauri::State<'_, zoom::ZoomState>,
+    action: String,
+) -> Result<f64, String> {
+    let parsed = zoom::parse_action(&action)?;
+    let label = window.label().to_string();
+    let next = zoom_state.apply_action(&label, parsed);
+    if parsed != zoom::ZoomAction::Get && label == INSTAGRAM_WINDOW_LABEL {
+        if let Ok(dir) = app.path().app_data_dir() {
+            zoom::save_zoom(&dir, next);
+        }
+    }
+    zoom::apply_window_zoom(&window, next, parsed != zoom::ZoomAction::Get)
 }
 
 #[tauri::command]
@@ -865,6 +924,7 @@ pub fn open_downloader_window_internal(
     .inner_size(DOWNLOADER_WINDOW_WIDTH, DOWNLOADER_WINDOW_HEIGHT)
     .min_inner_size(DOWNLOADER_MIN_WIDTH, DOWNLOADER_MIN_HEIGHT)
     .resizable(true)
+    .zoom_hotkeys_enabled(false)
     .visible(dl_visible_now)
     .background_color(Color(17, 19, 24, 255))
     .build()
@@ -943,7 +1003,7 @@ fn instagram_auth_headers(
     merge_cookie_fallback(pairs, fallback_cookie)
 }
 
-fn sanitize_path_segment(raw: &str) -> String {
+pub fn sanitize_path_segment(raw: &str) -> String {
     let cleaned: String = raw
         .chars()
         .map(|c| {
@@ -962,7 +1022,7 @@ fn sanitize_path_segment(raw: &str) -> String {
     }
 }
 
-fn media_extension(media_type: &str) -> &'static str {
+pub fn media_extension(media_type: &str) -> &'static str {
     if media_type.eq_ignore_ascii_case("video") {
         "mp4"
     } else if media_type.eq_ignore_ascii_case("audio")
@@ -982,13 +1042,13 @@ fn media_extension(media_type: &str) -> &'static str {
     }
 }
 
-fn sanitize_header_value(raw: &str) -> String {
+pub fn sanitize_header_value(raw: &str) -> String {
     raw.chars()
         .filter(|&c| c != '\r' && c != '\n' && c != '\0')
         .collect()
 }
 
-fn build_target_path(
+pub fn build_target_path(
     base_dir: PathBuf,
     media_type: &str,
     subfolder: Option<&str>,
@@ -1034,14 +1094,24 @@ fn media_target_path(
 
 fn validate_video_file(path: &Path, allow_webm: bool) -> Result<(), String> {
     let mut file = fs::File::open(path).map_err(|error| error.to_string())?;
-    let mut header = [0_u8; 16];
+    let mut header = [0_u8; 64];
     let n = file.read(&mut header).unwrap_or(0);
-    if !downloader::is_valid_download_video_header(&header[..n], allow_webm) {
-        return Err(
+    let slice = &header[..n];
+    match media_detect::classify_media_bytes(slice) {
+        media_detect::DetectedMediaKind::VideoMp4 => Ok(()),
+        media_detect::DetectedMediaKind::VideoWebm if allow_webm => Ok(()),
+        media_detect::DetectedMediaKind::Image(img) => Err(format!(
+            "Instagram returned a {} image instead of a video stream.",
+            img.ext.to_ascii_uppercase()
+        )),
+        media_detect::DetectedMediaKind::HtmlOrText => Err(
+            "Instagram returned an HTML or JSON page instead of a video stream (expired link or login required)."
+                .to_string(),
+        ),
+        _ => Err(
             "The downloaded video was only a media fragment, not a complete MP4.".to_string(),
-        );
+        ),
     }
-    Ok(())
 }
 
 #[cfg(test)]
@@ -1125,16 +1195,20 @@ fn validate_or_remove_image(path: &Path) -> Result<(), String> {
     };
     let mut header = [0_u8; 64];
     let n = file.read(&mut header).unwrap_or(0);
-    if !downloader::is_valid_image_header(&header[..n]) {
-        let _ = fs::remove_file(path);
-        return Err(
-            "Instagram returned a non-image response (expired link or login page).".to_string(),
-        );
+    match media_detect::classify_media_bytes(&header[..n]) {
+        media_detect::DetectedMediaKind::Image(_) => Ok(()),
+        media_detect::DetectedMediaKind::VideoMp4 | media_detect::DetectedMediaKind::VideoWebm => {
+            let _ = fs::remove_file(path);
+            Err("Instagram returned a video stream instead of an image.".to_string())
+        }
+        _ => {
+            let _ = fs::remove_file(path);
+            Err("Instagram returned a non-image response (expired link or login page).".to_string())
+        }
     }
-    Ok(())
 }
 
-fn collect_item_fallback_candidates(
+pub fn collect_item_fallback_candidates(
     item: &downloader::MediaItemSpec,
     primary_url: &str,
 ) -> Vec<(String, Option<String>)> {
@@ -1146,7 +1220,7 @@ fn collect_item_fallback_candidates(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn fetch_media_with_fallbacks(
+pub fn fetch_media_with_fallbacks(
     primary_url: &str,
     fallback_candidates: &[(String, Option<String>)],
     media_type: &str,
@@ -1189,7 +1263,7 @@ fn fetch_media_with_fallbacks(
     primary
 }
 
-fn carousel_slide_stem(base: &str, item_index: usize, item_count: usize) -> String {
+pub fn carousel_slide_stem(base: &str, item_index: usize, item_count: usize) -> String {
     if item_count >= 10 {
         format!("{base}-slide-{:02}", item_index + 1)
     } else if item_count > 1 {
@@ -1199,7 +1273,7 @@ fn carousel_slide_stem(base: &str, item_index: usize, item_count: usize) -> Stri
     }
 }
 
-fn single_selection_file_stem(
+pub fn single_selection_file_stem(
     username: &str,
     taken_at: &str,
     shortcode: &str,
@@ -1211,7 +1285,7 @@ fn single_selection_file_stem(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn fetch_media_to_path(
+pub fn fetch_media_to_path(
     url: &str,
     media_type: &str,
     audio_url: Option<&str>,
@@ -1332,7 +1406,7 @@ fn fetch_media_to_path(
     Ok((target_path.to_path_buf(), None))
 }
 
-fn fetch_audio_only_to_path(
+pub fn fetch_audio_only_to_path(
     video_url: &str,
     audio_url: Option<&str>,
     referer: &str,
@@ -1459,7 +1533,7 @@ fn is_complete_inspected_post(
     })
 }
 
-fn select_fallback_audio(
+pub fn select_fallback_audio(
     formats: &[downloader::VideoFormat],
     chosen_audio: Option<&str>,
 ) -> Option<String> {
@@ -1527,7 +1601,12 @@ async fn inspect_instagram_post(
         });
 
     if let Some((seed_raw, post)) = &seed_post {
-        if downloader::is_complete_seed_post(seed_raw, post, shortcode.as_deref()) {
+        if downloader::is_complete_seed_post_for_url(
+            seed_raw,
+            post,
+            shortcode.as_deref(),
+            Some(&clean_input),
+        ) {
             return Ok(post.clone());
         }
     }
@@ -1999,6 +2078,7 @@ pub fn run() {
         .plugin(tauri_plugin_notification::init())
         .manage(notifications::MessageNotifications::default())
         .manage(downloader::DownloaderProbeState::default())
+        .manage(zoom::ZoomState::default())
         .plugin(tauri_plugin_shell::init())
         // Launch-on-startup support; the app reads the `--minimized` argument
         // itself and starts hidden to the tray (autostart never pops a window).
@@ -2019,7 +2099,8 @@ pub fn run() {
             inspect_instagram_post,
             submit_downloader_probe,
             download_post_selection,
-            save_caption_file
+            save_caption_file,
+            adjust_zoom
         ])
         .setup(|app| {
             if let Err(error) = tray::setup_tray(app.handle()) {
@@ -2047,6 +2128,7 @@ pub fn run() {
                     api.prevent_close();
                     if let Some(win) = window.get_webview_window(INSTAGRAM_WINDOW_LABEL) {
                         let _ = win.eval("if (window.__onWindowHidden) window.__onWindowHidden();");
+                        memory::set_webview_low_memory_mode(&win, true);
                         let _ = win.hide();
                     }
                 }
@@ -2070,6 +2152,7 @@ pub fn run() {
                     #[cfg(windows)]
                     let _ = audio::ensure_foreground_audio_ready();
                     if let Some(win) = window.get_webview_window(INSTAGRAM_WINDOW_LABEL) {
+                        memory::set_webview_low_memory_mode(&win, false);
                         #[cfg(target_os = "linux")]
                         let _ = win.eval(
                             "if (window.__resumeIfNeeded) window.__resumeIfNeeded(); if (window.__ignowEnsureForegroundAudio) window.__ignowEnsureForegroundAudio();",

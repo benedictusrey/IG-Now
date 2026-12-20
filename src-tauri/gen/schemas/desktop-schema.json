@@ -387,6 +387,12 @@
       "description": "Permission identifier",
       "oneOf": [
         {
+          "description": "Enables the adjust_zoom command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-adjust-zoom",
+          "markdownDescription": "Enables the adjust_zoom command without any pre-configured scope."
+        },
+        {
           "description": "Enables the download_media command without any pre-configured scope.",
           "type": "string",
           "const": "allow-download-media",
@@ -463,6 +469,12 @@
           "type": "string",
           "const": "allow-test-message-notification",
           "markdownDescription": "Enables the test_message_notification command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the adjust_zoom command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-adjust-zoom",
+          "markdownDescription": "Denies the adjust_zoom command without any pre-configured scope."
         },
         {
           "description": "Denies the download_media command without any pre-configured scope.",

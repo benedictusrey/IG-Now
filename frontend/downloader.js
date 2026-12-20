@@ -196,7 +196,7 @@
       } else {
         setBundleButtonLabel("Save Image + Caption");
         if (actionsNote) {
-          actionsNote.textContent = "Save Image + Caption exports the full-resolution .jpg alongside caption.txt and metadata.json into one dated folder.";
+          actionsNote.textContent = "Save Image + Caption exports the full-resolution image alongside caption.txt and metadata.json into one dated folder.";
         }
       }
     } else if (items.length > 1) {
@@ -241,7 +241,9 @@
       return;
     }
 
-    const ext = item.kind === "video" ? "MP4 \u00b7 AAC" : "JPEG";
+    const rawImgExt = String(item.formats?.[0]?.ext || "jpg").replace(/^\./, "").toUpperCase();
+    const imgBadge = rawImgExt === "JPG" ? "JPEG" : rawImgExt;
+    const ext = item.kind === "video" ? "MP4 \u00b7 AAC" : imgBadge;
     previewTag.textContent = (currentPost?.items?.length || 0) > 1
       ? `${slideIndex + 1}/${currentPost.items.length} \u00b7 ${ext}`
       : ext;
@@ -615,6 +617,21 @@
   });
 
   window.addEventListener("keydown", event => {
+    if ((event.ctrlKey || event.metaKey) && !event.altKey) {
+      let zoomAction = "";
+      if (event.key === "+" || event.key === "=" || event.code === "Equal" || event.code === "NumpadAdd") {
+        zoomAction = "in";
+      } else if (event.key === "-" || event.key === "_" || event.code === "Minus" || event.code === "NumpadSubtract") {
+        zoomAction = "out";
+      } else if (event.key === "0" || event.code === "Digit0" || event.code === "Numpad0") {
+        zoomAction = "reset";
+      }
+      if (zoomAction && typeof invoke === "function") {
+        event.preventDefault();
+        invoke("adjust_zoom", { action: zoomAction }).catch(() => {});
+        return;
+      }
+    }
     if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === "l") {
       event.preventDefault();
       urlInput.focus();

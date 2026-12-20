@@ -4,6 +4,17 @@ All notable changes to **IG-Now** are documented here. The format follows [Keep 
 
 ---
 
+## [2.5.5] — 2026-12-20
+
+### Added
+- **Following Shortcut in Tray `Places` Menu ([issue #10](https://github.com/benedictusrey/IG-Now/issues/10), `src-tauri/src/tray.rs`, `electron-linux/main.js`):** Added **Following** directly below **Home feed** to navigate straight to `https://www.instagram.com/?variant=following`.
+- **Native Layout-Safe Zoom & Keyboard Shortcuts ([issue #11](https://github.com/benedictusrey/IG-Now/issues/11), `src-tauri/src/zoom.rs`, `frontend/instagram-tools.js`, `frontend/downloader.js`, `electron-linux/main.js`):** Replaced CSS `body.style.zoom` with native `WebviewWindow::set_zoom` (Tauri) and `webContents.setZoomFactor` (Electron) clamped `50%–200%` with persistence (`zoom.json`), added `Ctrl/Cmd + = / + / - / 0` (including Numpad) shortcuts with `Zoom: N%` toast feedback, and added a shortcut hint in **How to IG-Now**.
+- **Shared Rust Backend Engine (`src-tauri/src/bin/ig-now-backend.rs`, `electron-linux/backend.js`, `electron-linux/scripts/build-backend.js`):** Replaced ~1,800 lines of duplicated JS Downloader/FFmpeg/DASH/media-validation logic in `electron-linux/backend.js` with a persistent, auto-respawning NDJSON RPC client backed by the shared Rust `ig_now_lib` engine.
+
+### Fixed & Optimized
+- **Smart Downloader Video vs. Image Detection (`src-tauri/src/media_detect.rs`, `src-tauri/src/downloader.rs`, `src-tauri/src/lib.rs`, `frontend/downloader.js`):** Fixed `is_valid_mp4_header()` to reject ISO-BMFF AVIF/HEIC/MIF1 images starting with `ftyp`, added unified `classify_media_bytes()` + `infer_node_media_kind()` + `seed_has_unresolved_video()` checks so sparse video seeds (`media_type: 2`, `is_video: true`, or `/reel/` URLs without `video_versions`) never short-circuit as poster JPEGs, improved download validation error messages on media-type mismatch, and updated Downloader preview badges to display detected `PNG`/`WEBP`/`GIF`/`JPEG` formats.
+- **Lower Idle RAM & Faster Scroll Hot Paths (`src-tauri/src/memory.rs`, `frontend/instagram-tools.js`, `src-tauri/src/tray.rs`, `electron-linux/main.js`):** Added Windows WebView2 `ICoreWebView2_19::SetMemoryUsageTargetLevel(LOW)` on hide-to-tray (keeping background DM notifications alive without `TrySuspend`), wired `window.__ignowCompactMemory()` into **Compact memory and cache**, gated Notes music track JSON parsing strictly to `/direct` routes, unified `mediaCache`/`rawNodeCache` into a single 48-entry LRU capturing compact seed fields instead of raw GraphQL/React node closures, capped `pendingNetworkPayloads` at 4, and enabled detached `<video>` cleanup across Windows, macOS, and Linux.
+
 ## [2.5.3] — 2026-11-27
 
 ### Added

@@ -37,6 +37,7 @@ IG-Now_v*.md
 
 # Local per-platform codebase snapshots & development truths (excluded from releases)
 /codebases/
+/electron-linux/bin/
 
 # Windows/macOS metadata
 Thumbs.db

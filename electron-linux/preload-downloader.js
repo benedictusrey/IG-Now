@@ -11,6 +11,7 @@ const ALLOWED_COMMANDS = new Set([
   "open_downloads_folder",
   "open_external_url",
   "prepare_download_folder",
+  "adjust_zoom",
 ]);
 
 async function invoke(command, args = {}) {

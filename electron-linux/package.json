@@ -1,6 +1,6 @@
 {
   "name": "ig-now-electron-linux",
-  "version": "2.5.3",
+  "version": "2.5.5",
   "description": "IG-Now Electron-for-Linux desktop client reusing ../frontend/",
   "private": true,
   "main": "main.js",
@@ -9,9 +9,10 @@
   "homepage": "https://github.com/benedictusrey/IG-Now",
   "license": "SEE LICENSE IN ../LICENSE",
   "scripts": {
-    "start": "electron .",
-    "test": "node --test test.cjs",
-    "dist": "electron-builder --linux"
+    "build:backend": "node scripts/build-backend.js",
+    "start": "node scripts/build-backend.js && electron .",
+    "test": "node scripts/build-backend.js && node --test test.cjs",
+    "dist": "node scripts/build-backend.js && electron-builder --linux"
   },
   "devDependencies": {
     "electron": "^45.5.0",
@@ -38,6 +39,13 @@
         "filter": [
           "**/*",
           "!**/*.test.*"
+        ]
+      },
+      {
+        "from": "bin",
+        "to": "bin",
+        "filter": [
+          "ig-now-backend*"
         ]
       },
       {

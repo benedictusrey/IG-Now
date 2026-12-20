@@ -1705,7 +1705,7 @@ dependencies = [
 
 [[package]]
 name = "ig-now"
-version = "2.5.3"
+version = "2.5.5"
 dependencies = [
  "serde",
  "serde_json",
@@ -1716,6 +1716,7 @@ dependencies = [
  "tauri-plugin-shell",
  "tokio",
  "webkit2gtk",
+ "webview2-com",
  "windows 0.61.3",
  "x11-dl",
 ]

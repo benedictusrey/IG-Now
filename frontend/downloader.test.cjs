@@ -775,3 +775,75 @@ test("uses Cmd hints on macOS and avoids hardcoded .jpg in single-image in-fligh
     win.close();
   }
 });
+
+test("Downloader handles Ctrl/Cmd + =/+/-/0 zoom shortcuts and ignores bare keys in inputs", async () => {
+  const html = fs.readFileSync(path.join(__dirname, "downloader.html"), "utf8");
+  const script = fs.readFileSync(path.join(__dirname, "downloader.js"), "utf8");
+  const dom = new JSDOM(html, { runScripts: "outside-only", url: "file:///downloader.html" });
+  const win = dom.window;
+  const actions = [];
+  win.__TAURI__ = {
+    core: {
+      invoke: async (command, args) => {
+        if (command === "adjust_zoom") actions.push(args.action);
+        return 1;
+      }
+    }
+  };
+  try {
+    win.eval(script);
+    const urlInput = win.document.getElementById("url-input");
+    urlInput.focus();
+    urlInput.dispatchEvent(new win.KeyboardEvent("keydown", { key: "+", bubbles: true, cancelable: true }));
+    urlInput.dispatchEvent(new win.KeyboardEvent("keydown", { key: "-", bubbles: true, cancelable: true }));
+    urlInput.dispatchEvent(new win.KeyboardEvent("keydown", { key: "0", bubbles: true, cancelable: true }));
+    assert.deepEqual(actions, [], "bare +/-/0 must never trigger zoom");
+
+    urlInput.dispatchEvent(new win.KeyboardEvent("keydown", { key: "=", code: "Equal", ctrlKey: true, bubbles: true, cancelable: true }));
+    win.dispatchEvent(new win.KeyboardEvent("keydown", { key: "+", code: "Equal", ctrlKey: true, shiftKey: true, bubbles: true, cancelable: true }));
+    win.dispatchEvent(new win.KeyboardEvent("keydown", { key: "+", code: "NumpadAdd", metaKey: true, bubbles: true, cancelable: true }));
+    win.dispatchEvent(new win.KeyboardEvent("keydown", { key: "-", code: "Minus", ctrlKey: true, bubbles: true, cancelable: true }));
+    win.dispatchEvent(new win.KeyboardEvent("keydown", { key: "0", code: "Digit0", ctrlKey: true, bubbles: true, cancelable: true }));
+    assert.deepEqual(actions, ["in", "in", "in", "out", "reset"]);
+  } finally {
+    win.close();
+  }
+});
+
+test("Downloader preview badge reflects detected PNG/WEBP/GIF image extensions", async () => {
+  const html = fs.readFileSync(path.join(__dirname, "downloader.html"), "utf8");
+  const script = fs.readFileSync(path.join(__dirname, "downloader.js"), "utf8");
+  const dom = new JSDOM(html, { runScripts: "outside-only", url: "file:///downloader.html" });
+  const win = dom.window;
+  const pngPost = {
+    shortcode: "C9xPng01",
+    pk: "1",
+    username: "artist",
+    postUrl: "https://www.instagram.com/p/C9xPng01/",
+    takenAt: "2026-12-20T00:00:00Z",
+    caption: "",
+    ffmpegAvailable: true,
+    items: [{
+      index: 0,
+      kind: "image",
+      thumbnailUrl: "https://cdn.instagram.com/v/art.png",
+      formats: [{ id: "img-0", label: "1080x1080 PNG", width: 1080, height: 1080, bandwidth: 1, ext: "png", requiresMux: false, videoUrl: "https://cdn.instagram.com/v/art.png", audioUrl: null }]
+    }]
+  };
+  win.__TAURI__ = {
+    core: {
+      invoke: async (command) => {
+        if (command === "take_pending_downloader_context") return { url: pngPost.postUrl, payloadJson: JSON.stringify(pngPost) };
+        if (command === "inspect_instagram_post") return pngPost;
+        return null;
+      }
+    }
+  };
+  try {
+    win.eval(script);
+    await new Promise(r => setTimeout(r, 40));
+    assert.equal(win.document.getElementById("preview-tag").textContent, "PNG");
+  } finally {
+    win.close();
+  }
+});
