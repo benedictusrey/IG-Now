@@ -1,13 +1,31 @@
 {
   "product": "IG-Now",
   "repository": "https://github.com/benedictusrey/IG-Now",
-  "latest": "2.5.3",
+  "latest": "2.5.5",
   "versions": [
+    {
+      "version": "2.5.5",
+      "tag": "v2.5.5",
+      "date": "2026-12-20",
+      "status": "current",
+      "releaseUrl": "https://github.com/benedictusrey/IG-Now/releases/tag/v2.5.5",
+      "highlights": [
+        "Tray Places Following shortcut (issue #10) navigating to https://www.instagram.com/?variant=following across Tauri and Electron-for-Linux",
+        "Native layout-safe zoom (zoom.rs / set_zoom / setZoomFactor, persisted zoom.json) with Ctrl/Cmd + =/+/-/0 keyboard shortcuts (issue #11)",
+        "Smart Downloader media detection (media_detect.rs): rejects AVIF/HEIC ftyp as MP4, prevents sparse video seeds from short-circuiting as cover JPEGs, and shows actual format badges",
+        "Windows WebView2 low-memory idle mode (memory.rs), /direct-gated Notes music parsing, 48-entry unified LRU without raw node closures, cross-platform detached video teardown, and shared Rust ig-now-backend RPC binary powering electron-linux"
+      ],
+      "documents": {
+        "releaseNotes": "RELEASE_NOTES.md",
+        "changelog": "CHANGELOG.md"
+      },
+      "localBinaries": "releases/versions/v2.5.5/binaries/"
+    },
     {
       "version": "2.5.3",
       "tag": "v2.5.3",
       "date": "2026-11-27",
-      "status": "current",
+      "status": "published",
       "releaseUrl": "https://github.com/benedictusrey/IG-Now/releases/tag/v2.5.3",
       "highlights": [
         "Instagram Notes music clip waveform selector (issue #8) in frontend/instagram-tools.js with adjustable 5s-30s clip window, live preview, and music_note_create_info start_time/duration patching",

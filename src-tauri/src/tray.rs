@@ -47,7 +47,7 @@ enum MenuRow {
 ///
 ///   Show / Hide IG-Now
 ///   ──────────────────
-///   Places ▸        (Home feed / Explore / Reels / DMs / Notifications /
+///   Places ▸        (Home feed / Following / Explore / Reels / DMs / Notifications /
 ///                    My profile / ─ / Refresh)
 ///   View ▸          (Zoom in / Zoom out / Reset zoom / ─ / ✓ Always on top)
 ///   Tools ▸         (Open downloads folder / IG-Now Downloader /
@@ -69,6 +69,7 @@ const MENU_LAYOUT: &[MenuRow] = &[
         "Places",
         &[
             MenuRow::Item("ig_home", "Home feed"),
+            MenuRow::Item("ig_following", "Following"),
             MenuRow::Item("ig_explore", "Explore"),
             MenuRow::Item("ig_reels", "Reels"),
             MenuRow::Item("ig_msgs", "Direct messages"),
@@ -113,6 +114,10 @@ const MENU_LAYOUT: &[MenuRow] = &[
             MenuRow::Hint("usage_zoom", "Image zoom: Cmd + Left-click any photo"),
             #[cfg(not(target_os = "macos"))]
             MenuRow::Hint("usage_zoom", "Image zoom: Ctrl + Left-click any photo"),
+            #[cfg(target_os = "macos")]
+            MenuRow::Hint("usage_page_zoom", "Page zoom: Cmd + / - / 0"),
+            #[cfg(not(target_os = "macos"))]
+            MenuRow::Hint("usage_page_zoom", "Page zoom: Ctrl + / - / 0"),
             MenuRow::Hint("usage_save", "Quick save: Right-click photo or video"),
             MenuRow::Hint(
                 "usage_cobalt",
@@ -150,6 +155,7 @@ const MENU_LAYOUT: &[MenuRow] = &[
 const HANDLED_MENU_IDS: &[&str] = &[
     "show_hide",
     "ig_home",
+    "ig_following",
     "ig_explore",
     "ig_reels",
     "ig_msgs",
@@ -172,35 +178,6 @@ const HANDLED_MENU_IDS: &[&str] = &[
     "quit",
 ];
 
-/// The zoom level Instagram's own page zoom (`body.style.zoom`) had when the
-/// user first used an IG-Now zoom action, captured lazily by the JS below.
-/// Levels ≤ 0.25 render the page unusable and count as "no meaningful page
-/// zoom". Resetting hands control back to this value instead of blindly
-/// flattening the user's own page preference to 1.
-fn page_zoom_base_js() -> &'static str {
-    "var base = (window.__ignowPageZoom !== undefined) ? window.__ignowPageZoom : (function () { var z = parseFloat(document.body.style.zoom); var b = (!isNaN(z) && z > 0.25) ? z : 1; window.__ignowPageZoom = b; return b; })();"
-}
-
-fn set_zoom_js(level_expression: &str) -> String {
-    format!(
-        "(function () {{ {} document.body.style.zoom = {}; }})();",
-        page_zoom_base_js(),
-        level_expression
-    )
-}
-
-fn zoom_in_js() -> String {
-    set_zoom_js("Math.min(2, (parseFloat(document.body.style.zoom) || base) + 0.1).toFixed(2)")
-}
-
-fn zoom_out_js() -> String {
-    set_zoom_js("Math.max(0.5, (parseFloat(document.body.style.zoom) || base) - 0.1).toFixed(2)")
-}
-
-fn zoom_reset_js() -> String {
-    set_zoom_js("base > 0.25 && Math.abs(base - 1) > 0.001 ? base : 1")
-}
-
 /// Show (or relaunch) the Instagram window and focus it — the entry point
 /// shared by every menu action that needs the window on screen. Returns None
 /// when the window had to be launched fresh (it is not ready to drive yet);
@@ -216,6 +193,7 @@ fn open_instagram_window(app: &AppHandle) -> Option<tauri::WebviewWindow> {
     let _ = window.unminimize();
     let _ = window.show();
     let _ = window.set_focus();
+    crate::memory::set_webview_low_memory_mode(&window, false);
     #[cfg(target_os = "linux")]
     let _ = window.eval("if (window.__resumeIfNeeded) window.__resumeIfNeeded();");
     Some(window)
@@ -668,6 +646,7 @@ pub fn setup_tray(app: &AppHandle) -> Result<(), Box<dyn Error>> {
         .on_menu_event(move |app, event| match event.id.as_ref() {
             "show_hide" => toggle_show_hide(app),
             "ig_home" => navigate(app, "/"),
+            "ig_following" => navigate(app, "/?variant=following"),
             "ig_explore" => navigate(app, "/explore/"),
             "ig_reels" => navigate(app, "/reels/"),
             "ig_msgs" => navigate(app, "/direct/inbox/"),
@@ -679,18 +658,18 @@ pub fn setup_tray(app: &AppHandle) -> Result<(), Box<dyn Error>> {
                 }
             }
             "zoom_in" => {
-                if let Some(window) = open_instagram_window(app) {
-                    let _ = window.eval(&zoom_in_js());
+                if open_instagram_window(app).is_some() {
+                    crate::apply_instagram_zoom(app, crate::zoom::ZoomAction::In);
                 }
             }
             "zoom_out" => {
-                if let Some(window) = open_instagram_window(app) {
-                    let _ = window.eval(&zoom_out_js());
+                if open_instagram_window(app).is_some() {
+                    crate::apply_instagram_zoom(app, crate::zoom::ZoomAction::Out);
                 }
             }
             "zoom_reset" => {
-                if let Some(window) = open_instagram_window(app) {
-                    let _ = window.eval(&zoom_reset_js());
+                if open_instagram_window(app).is_some() {
+                    crate::apply_instagram_zoom(app, crate::zoom::ZoomAction::Reset);
                 }
             }
             // Reflect the real window state in the checkmark right away —
@@ -711,9 +690,13 @@ pub fn setup_tray(app: &AppHandle) -> Result<(), Box<dyn Error>> {
             }
             "clear_mem" => {
                 if let Some(window) = active_instagram(app) {
-                    let _ = window.eval(
-                        "if (window.caches) caches.keys().then(keys => keys.forEach(key => caches.delete(key))); if (window.showToast) window.showToast('Cleared cached page data');",
-                    );
+                    let _ = window.eval(crate::memory::COMPACT_MEMORY_JS);
+                    let visible = window.is_visible().unwrap_or(false)
+                        && !window.is_minimized().unwrap_or(false);
+                    crate::memory::set_webview_low_memory_mode(&window, true);
+                    if visible {
+                        crate::memory::set_webview_low_memory_mode(&window, false);
+                    }
                 }
             }
             "devtools" => {
@@ -982,15 +965,15 @@ mod menu_tests {
         }
     }
 
-    /// T8 — the zoom JS keeps levels within the 0.5x–2x bounds and reset
-    /// returns to 1 (or the user's captured base). Locked as source-text
-    /// assertions so the bounds survive refactors.
+    /// T8 — native zoom levels stay clamped within the 0.5x–2.0x bounds and
+    /// reset returns to 1.0x.
     #[test]
     fn zoom_js_stays_bounded() {
-        assert!(super::zoom_in_js().contains("Math.min(2,"));
-        assert!(super::zoom_out_js().contains("Math.max(0.5,"));
-        assert!(super::zoom_reset_js().contains("base > 0.25"));
-        assert!(super::set_zoom_js("1").starts_with("(function () {"));
+        use crate::zoom::{step_zoom, ZoomAction};
+        assert_eq!(step_zoom(2.0, ZoomAction::In), 2.0);
+        assert_eq!(step_zoom(0.5, ZoomAction::Out), 0.5);
+        assert_eq!(step_zoom(1.6, ZoomAction::Reset), 1.0);
+        assert_eq!(step_zoom(1.0, ZoomAction::In), 1.1);
     }
     /// T9 — the About overlay keeps its functional contract: stable root id,
     /// Esc-to-close listener, backdrop-click close, a real close path on the
@@ -1116,5 +1099,25 @@ mod menu_tests {
                 .any(|label| label.to_ascii_lowercase().contains("cobalt")),
             "Cobalt external label must not remain in tray menu"
         );
+    }
+
+    #[test]
+    fn places_includes_following_after_home() {
+        let places = MENU_LAYOUT
+            .iter()
+            .find_map(|row| match row {
+                MenuRow::Submenu("places", _, rows) => Some(rows),
+                _ => None,
+            })
+            .expect("places submenu present");
+        let ids: Vec<_> = places.iter().filter_map(|r| id_of(r)).collect();
+        let home_idx = ids.iter().position(|id| *id == "ig_home").expect("ig_home");
+        assert_eq!(ids.get(home_idx + 1), Some(&"ig_following"));
+        let following_label = places
+            .iter()
+            .find(|r| id_of(r) == Some("ig_following"))
+            .and_then(|r| label_of(r));
+        assert_eq!(following_label, Some("Following"));
+        assert!(HANDLED_MENU_IDS.contains(&"ig_following"));
     }
 }

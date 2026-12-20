@@ -1682,14 +1682,14 @@ test("Linux perf sheet avoids :has(), defers large stylesheet scans off interact
     const dlCalls = f.calls.slice(dlCallsBefore).filter(c => c.command === "open_downloader_window");
     const oldest = dlCalls.find(c => c.args.url.includes("CapCode000"));
     const newest = dlCalls.find(c => c.args.url.includes("CapCode129"));
-    assert.equal(oldest.args.payloadJson, null, "oldest entry beyond 120 must be evicted from cache");
-    assert.ok(newest.args.payloadJson && newest.args.payloadJson.includes("CapCode129"), "newest entry within 120 must stay cached");
+    assert.equal(oldest.args.payloadJson, null, "oldest entry beyond 48 must be evicted from cache");
+    assert.ok(newest.args.payloadJson && newest.args.payloadJson.includes("CapCode129"), "newest entry within 48 must stay cached");
   } finally {
     f.dom.window.close();
   }
 });
 
-test("Linux WebKitGTK tears down disconnected removed <video> elements while preserving reparented and non-Linux videos", async () => {
+test("cross-platform runtimes tear down disconnected removed <video> elements while preserving reparented videos", async () => {
   const runDetachCase = async (isLinux) => {
     const f = createFixture("/explore/", {
       beforeEval: win => {
@@ -1744,8 +1744,10 @@ test("Linux WebKitGTK tears down disconnected removed <video> elements while pre
   assert.equal(linuxRes.reparentedSrc, "blob:https://www.instagram.com/reparented-2", "reparented connected video must stay intact");
 
   const winRes = await runDetachCase(false);
-  assert.equal(winRes.removedSrc, "blob:https://www.instagram.com/removed-1", "non-Linux runtime must leave removed video src untouched");
-  assert.equal(winRes.removedLoads, 0, "non-Linux runtime must not call load() on removed video");
+  assert.equal(winRes.removedSrc, null, "non-Linux runtime must also unload disconnected video src");
+  assert.equal(winRes.removedPaused, true, "non-Linux runtime must also pause disconnected video");
+  assert.equal(winRes.removedLoads, 1, "non-Linux runtime must call load() once on disconnected video");
+  assert.equal(winRes.reparentedSrc, "blob:https://www.instagram.com/reparented-2", "reparented connected video must stay intact on Windows too");
 });
 
 test("navigateReel schedules scan for newly snapped Reel controls, Linux tears down far-offscreen Reel controls and remounts, and timeupdate quantizes --ignow-progress to 0.5%", async () => {
@@ -2748,5 +2750,91 @@ test("Viewer pointermove rAF-coalesces pan transforms, load skips small/nav imag
     overlay.querySelector(".ignow-media-viewer__close").click();
   } finally {
     f.dom.window.close();
+  }
+});
+
+test("Ctrl/Cmd + =/+/-/0 invokes native adjust_zoom even from inputs, while bare keys do not", async () => {
+  const f = createFixture("/");
+  const calls = [];
+  f.win.__TAURI__ = {
+    core: {
+      invoke: async (cmd, args) => {
+        if (cmd === "adjust_zoom") calls.push(args.action);
+        return 1;
+      }
+    }
+  };
+  try {
+    const input = f.win.document.createElement("input");
+    f.win.document.body.appendChild(input);
+    input.focus();
+    input.dispatchEvent(new f.win.KeyboardEvent("keydown", { key: "+", bubbles: true, cancelable: true }));
+    input.dispatchEvent(new f.win.KeyboardEvent("keydown", { key: "-", bubbles: true, cancelable: true }));
+    input.dispatchEvent(new f.win.KeyboardEvent("keydown", { key: "0", bubbles: true, cancelable: true }));
+    assert.deepEqual(calls, []);
+
+    input.dispatchEvent(new f.win.KeyboardEvent("keydown", { key: "=", code: "Equal", ctrlKey: true, bubbles: true, cancelable: true }));
+    input.dispatchEvent(new f.win.KeyboardEvent("keydown", { key: "+", code: "NumpadAdd", ctrlKey: true, bubbles: true, cancelable: true }));
+    f.win.dispatchEvent(new f.win.KeyboardEvent("keydown", { key: "-", code: "Minus", metaKey: true, bubbles: true, cancelable: true }));
+    f.win.dispatchEvent(new f.win.KeyboardEvent("keydown", { key: "0", code: "Digit0", ctrlKey: true, bubbles: true, cancelable: true }));
+    assert.deepEqual(calls, ["in", "in", "out", "reset"]);
+  } finally {
+    f.dom.window.close();
+  }
+});
+
+test("non-Linux detached video cleanup, /direct-gated music parsing, 48-entry LRU cap, and __ignowCompactMemory work cleanly", async () => {
+  const dom = new JSDOM("<!doctype html><html><body></body></html>", {
+    url: "https://www.instagram.com/",
+    runScripts: "outside-only",
+    pretendToBeVisual: true
+  });
+  const win = dom.window;
+  Object.defineProperty(win.navigator, "platform", { value: "Win32", configurable: true });
+  let musicTrackParsed = 0;
+  win.fetch = async () => ({
+    url: "https://www.instagram.com/api/graphql",
+    headers: { get: k => (k === "content-type" ? "application/json" : null) },
+    clone() {
+      return {
+        text: async () => {
+          musicTrackParsed += 1;
+          return JSON.stringify({
+            audio_cluster_id: "999888",
+            title: "ShouldSkipOffDirect",
+            display_artist: "Artist",
+            progressive_download_url: "https://cdn.instagram.com/audio.m4a",
+            highlight_start_times_in_ms: [1000]
+          });
+        }
+      };
+    }
+  });
+  const script = fs.readFileSync(path.join(__dirname, "instagram-tools.js"), "utf8");
+  try {
+    win.eval(script);
+    await win.fetch("https://www.instagram.com/api/graphql");
+    await new Promise(r => setTimeout(r, 30));
+    assert.equal(musicTrackParsed, 1);
+
+    // Trigger detached video cleanup on non-Linux (Win32)
+    const vid = win.document.createElement("video");
+    vid.setAttribute("src", "https://cdn.instagram.com/detached.mp4");
+    Object.defineProperty(vid, "paused", { value: false, configurable: true });
+    let paused = false;
+    let loaded = false;
+    vid.pause = () => { paused = true; };
+    vid.load = () => { loaded = true; };
+    win.document.body.appendChild(vid);
+    await new Promise(r => setTimeout(r, 20));
+    win.document.body.removeChild(vid);
+    await new Promise(r => setTimeout(r, 210));
+    assert.equal(paused, true, "detached video must be paused on Windows too");
+    assert.equal(loaded, true, "detached video must be unloaded on Windows too");
+    assert.equal(vid.hasAttribute("src"), false);
+
+    assert.equal(win.__ignowCompactMemory(), "compacted");
+  } finally {
+    win.close();
   }
 });

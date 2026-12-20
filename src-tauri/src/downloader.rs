@@ -650,11 +650,8 @@ fn image_formats_from_node(node: &Value) -> (Vec<VideoFormat>, Option<String>) {
             };
             let width = entry.get("width").and_then(|v| v.as_u64()).unwrap_or(0) as u32;
             let height = entry.get("height").and_then(|v| v.as_u64()).unwrap_or(0) as u32;
-            let label = if width > 0 && height > 0 {
-                format!("{width}x{height} JPG")
-            } else {
-                "Original JPG".to_string()
-            };
+            let ext = infer_image_ext_from_url(&url);
+            let label = image_format_label(width, height, ext);
             push_unique_format(
                 &mut formats,
                 VideoFormat {
@@ -664,7 +661,7 @@ fn image_formats_from_node(node: &Value) -> (Vec<VideoFormat>, Option<String>) {
                     height,
                     bandwidth: (width as u64) * (height as u64),
                     codecs: String::new(),
-                    ext: "jpg".to_string(),
+                    ext: ext.to_string(),
                     requires_mux: false,
                     video_url: url,
                     audio_url: None,
@@ -689,11 +686,8 @@ fn image_formats_from_node(node: &Value) -> (Vec<VideoFormat>, Option<String>) {
                 .get("config_height")
                 .and_then(|v| v.as_u64())
                 .unwrap_or(0) as u32;
-            let label = if width > 0 && height > 0 {
-                format!("{width}x{height} JPG")
-            } else {
-                "Original JPG".to_string()
-            };
+            let ext = infer_image_ext_from_url(&url);
+            let label = image_format_label(width, height, ext);
             push_unique_format(
                 &mut formats,
                 VideoFormat {
@@ -703,7 +697,7 @@ fn image_formats_from_node(node: &Value) -> (Vec<VideoFormat>, Option<String>) {
                     height,
                     bandwidth: (width as u64) * (height as u64),
                     codecs: String::new(),
-                    ext: "jpg".to_string(),
+                    ext: ext.to_string(),
                     requires_mux: false,
                     video_url: url,
                     audio_url: None,
@@ -725,11 +719,8 @@ fn image_formats_from_node(node: &Value) -> (Vec<VideoFormat>, Option<String>) {
                 .or_else(|| node.get("original_height"))
                 .and_then(|v| v.as_u64())
                 .unwrap_or(0) as u32;
-            let label = if width > 0 && height > 0 {
-                format!("{width}x{height} JPG")
-            } else {
-                "Original JPG".to_string()
-            };
+            let ext = infer_image_ext_from_url(&url);
+            let label = image_format_label(width, height, ext);
             push_unique_format(
                 &mut formats,
                 VideoFormat {
@@ -739,7 +730,7 @@ fn image_formats_from_node(node: &Value) -> (Vec<VideoFormat>, Option<String>) {
                     height,
                     bandwidth: (width as u64) * (height as u64),
                     codecs: String::new(),
-                    ext: "jpg".to_string(),
+                    ext: ext.to_string(),
                     requires_mux: false,
                     video_url: url,
                     audio_url: None,
@@ -1268,109 +1259,12 @@ pub struct MediaStreamsInfo {
     pub layout: Mp4Layout,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ImageFormatKind {
-    Jpg,
-    Png,
-    Gif,
-    Webp,
-    Avif,
-    Heic,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct ImageFormat {
-    pub kind: ImageFormatKind,
-    pub ext: &'static str,
-    pub is_lossless_or_alpha: bool,
-}
-
-pub fn is_valid_mp4_header(bytes: &[u8]) -> bool {
-    bytes.len() >= 8
-        && matches!(
-            &bytes[4..8],
-            b"ftyp" | b"styp" | b"wide" | b"free" | b"moov"
-        )
-}
-
-pub fn is_valid_webm_header(bytes: &[u8]) -> bool {
-    bytes.len() >= 4 && bytes[0..4] == [0x1a, 0x45, 0xdf, 0xa3]
-}
-
-pub fn is_valid_download_video_header(bytes: &[u8], allow_webm: bool) -> bool {
-    is_valid_mp4_header(bytes) || (allow_webm && is_valid_webm_header(bytes))
-}
-
-pub fn detect_image_format(bytes: &[u8]) -> Option<ImageFormat> {
-    if bytes.len() < 6 {
-        return None;
-    }
-    if bytes[0] == 0xFF && bytes[1] == 0xD8 && bytes[2] == 0xFF {
-        return Some(ImageFormat {
-            kind: ImageFormatKind::Jpg,
-            ext: "jpg",
-            is_lossless_or_alpha: false,
-        });
-    }
-    if bytes.len() >= 8 && &bytes[0..8] == b"\x89PNG\r\n\x1a\n" {
-        return Some(ImageFormat {
-            kind: ImageFormatKind::Png,
-            ext: "png",
-            is_lossless_or_alpha: true,
-        });
-    }
-    if &bytes[0..6] == b"GIF87a" || &bytes[0..6] == b"GIF89a" {
-        return Some(ImageFormat {
-            kind: ImageFormatKind::Gif,
-            ext: "gif",
-            is_lossless_or_alpha: true,
-        });
-    }
-    if bytes.len() >= 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
-        let chunk = bytes.get(12..16).unwrap_or(b"");
-        let is_lossless_or_alpha =
-            chunk == b"VP8L" || (chunk == b"VP8X" && bytes.len() >= 21 && (bytes[20] & 0x10) != 0);
-        return Some(ImageFormat {
-            kind: ImageFormatKind::Webp,
-            ext: "webp",
-            is_lossless_or_alpha,
-        });
-    }
-    if bytes.len() >= 12 && &bytes[4..8] == b"ftyp" {
-        const IMAGE_BRANDS: &[&str] = &[
-            "avif", "avis", "heic", "heix", "hevc", "hevx", "mif1", "msf1",
-        ];
-        let mut brands = vec![String::from_utf8_lossy(&bytes[8..12]).to_ascii_lowercase()];
-        let limit = bytes.len().min(64);
-        let mut i = 16;
-        while i + 4 <= limit {
-            brands.push(String::from_utf8_lossy(&bytes[i..i + 4]).to_ascii_lowercase());
-            i += 4;
-        }
-        if !brands.iter().any(|b| IMAGE_BRANDS.contains(&b.as_str())) {
-            return None;
-        }
-        let is_avif = brands.iter().any(|b| b == "avif" || b == "avis");
-        return Some(if is_avif {
-            ImageFormat {
-                kind: ImageFormatKind::Avif,
-                ext: "avif",
-                is_lossless_or_alpha: false,
-            }
-        } else {
-            ImageFormat {
-                kind: ImageFormatKind::Heic,
-                ext: "heic",
-                is_lossless_or_alpha: false,
-            }
-        });
-    }
-    None
-}
-
-pub fn is_valid_image_header(bytes: &[u8]) -> bool {
-    detect_image_format(bytes).is_some()
-}
+pub use crate::media_detect::{
+    classify_media_bytes, detect_image_format, image_format_label, infer_image_ext_from_url,
+    infer_node_media_kind, is_valid_download_video_header, is_valid_image_header,
+    is_valid_mp4_header, is_valid_webm_header, seed_has_unresolved_video, DetectedMediaKind,
+    ImageFormat, ImageFormatKind, NodeMediaHint,
+};
 
 pub fn replace_path_extension(path: &Path, new_ext: &str) -> PathBuf {
     path.with_extension(new_ext.trim_start_matches('.'))
@@ -2198,10 +2092,11 @@ fn json_indicates_multi_item_carousel(value: &Value) -> bool {
     }
 }
 
-pub fn is_complete_seed_post(
+pub fn is_complete_seed_post_for_url(
     seed_json: &str,
     post: &InspectedPost,
     requested_shortcode: Option<&str>,
+    url_hint: Option<&str>,
 ) -> bool {
     if post.username.trim().is_empty() || post.shortcode.trim().is_empty() || post.items.is_empty()
     {
@@ -2212,10 +2107,19 @@ pub fn is_complete_seed_post(
             return false;
         }
     }
-    if post.items.len() <= 1
-        && (seed_json.contains("carousel_media_count") || seed_json.contains("\"media_type\":8"))
-        && serde_json::from_str::<Value>(seed_json)
-            .is_ok_and(|val| json_indicates_multi_item_carousel(&val))
+    if let Ok(val) = serde_json::from_str::<Value>(seed_json) {
+        if post.items.len() <= 1
+            && (seed_json.contains("carousel_media_count")
+                || seed_json.contains("\"media_type\":8"))
+            && json_indicates_multi_item_carousel(&val)
+        {
+            return false;
+        }
+        if seed_has_unresolved_video(&val, post, url_hint) {
+            return false;
+        }
+    } else if crate::media_detect::is_video_route_url(url_hint)
+        && !post.items.iter().any(|i| i.kind == "video")
     {
         return false;
     }
@@ -2226,6 +2130,14 @@ pub fn is_complete_seed_post(
                 .iter()
                 .all(|fmt| !fmt.video_url.trim().is_empty())
     })
+}
+
+pub fn is_complete_seed_post(
+    seed_json: &str,
+    post: &InspectedPost,
+    requested_shortcode: Option<&str>,
+) -> bool {
+    is_complete_seed_post_for_url(seed_json, post, requested_shortcode, None)
 }
 
 pub fn inspect_via_http_cascade(
@@ -2298,6 +2210,20 @@ pub fn pick_richer_inspected_post(
         || seed_post.shortcode.is_empty()
         || http_post.shortcode == seed_post.shortcode;
     let seed_has_formats = seed_post.items.iter().any(|item| !item.formats.is_empty());
+    let http_has_video = http_post.items.iter().any(|i| i.kind == "video");
+    let seed_has_video = seed_post.items.iter().any(|i| i.kind == "video");
+    if same_shortcode && seed_has_formats && seed_has_video && !http_has_video {
+        if seed_post.username.is_empty() && !http_post.username.is_empty() {
+            seed_post.username = http_post.username;
+        }
+        if seed_post.caption.is_empty() && !http_post.caption.is_empty() {
+            seed_post.caption = http_post.caption;
+        }
+        if seed_post.taken_at.is_empty() && !http_post.taken_at.is_empty() {
+            seed_post.taken_at = http_post.taken_at;
+        }
+        return seed_post;
+    }
     if same_shortcode && seed_has_formats && seed_post.items.len() > http_post.items.len() {
         if seed_post.username.is_empty() && !http_post.username.is_empty() {
             seed_post.username = http_post.username;

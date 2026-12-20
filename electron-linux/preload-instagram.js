@@ -10,6 +10,7 @@ const ALLOWED_COMMANDS = new Set([
   "report_dm_unread",
   "open_downloader_window",
   "submit_downloader_probe",
+  "adjust_zoom",
 ]);
 
 async function invoke(command, args = {}) {
