@@ -72,7 +72,7 @@ Every video across Reels, the home feed, and Search hover previews gets native p
 | **OS Audio Mixer & Mute Sync** | Grouped `"IG-Now"` Windows session + two-way mute icon sync | Generic browser tab audio |
 | **Video Controls** | Click/drag seek bar on **all** videos + `-5s`/`+5s` + `⏮`/`⏭` + hover volume slider | Limited controls; locked on many feeds |
 | **Media & Carousel Saving** | `765 × 885` native Downloader (H.264+AAC `.mp4`, `.m4a`, `.png`/`.jpg`/`.gif`, up-to-20 carousels, captions) | Unavailable natively |
-| **Navigation & Comments** | Sidebar **Downloader**, **Forward**, **Back** + `Esc` pre-click return; Notes music clip waveform selector; original IG comments | Relies on full browser bar; fixed music clip start |
+| **Navigation & Comments** | Sidebar **Downloader**, **Forward**, **Back** + `Esc` pre-click return; zoom `D`/`+` (in), `A`/`-` (out), `Ctrl/Cmd+0` (reset); Notes music clip waveform selector; original IG comments | Relies on full browser bar; fixed music clip start |
 | **Footprint & Launch** | ~7–9 MB native Tauri v2 (Windows/macOS) + hardware-ready Electron host (Linux) | Heavy multi-process browser tabs |
 
 ---

@@ -776,7 +776,7 @@ test("uses Cmd hints on macOS and avoids hardcoded .jpg in single-image in-fligh
   }
 });
 
-test("Downloader handles Ctrl/Cmd + =/+/-/0 zoom shortcuts and ignores bare keys in inputs", async () => {
+test("Downloader handles bare D/+/A/- and Ctrl/Cmd + =/+/-/0 zoom shortcuts without hijacking inputs or Ctrl+A", async () => {
   const html = fs.readFileSync(path.join(__dirname, "downloader.html"), "utf8");
   const script = fs.readFileSync(path.join(__dirname, "downloader.js"), "utf8");
   const dom = new JSDOM(html, { runScripts: "outside-only", url: "file:///downloader.html" });
@@ -794,10 +794,21 @@ test("Downloader handles Ctrl/Cmd + =/+/-/0 zoom shortcuts and ignores bare keys
     win.eval(script);
     const urlInput = win.document.getElementById("url-input");
     urlInput.focus();
-    urlInput.dispatchEvent(new win.KeyboardEvent("keydown", { key: "+", bubbles: true, cancelable: true }));
-    urlInput.dispatchEvent(new win.KeyboardEvent("keydown", { key: "-", bubbles: true, cancelable: true }));
-    urlInput.dispatchEvent(new win.KeyboardEvent("keydown", { key: "0", bubbles: true, cancelable: true }));
-    assert.deepEqual(actions, [], "bare +/-/0 must never trigger zoom");
+    for (const key of ["d", "a", "+", "-", "0"]) {
+      urlInput.dispatchEvent(new win.KeyboardEvent("keydown", { key, bubbles: true, cancelable: true }));
+    }
+    win.dispatchEvent(new win.KeyboardEvent("keydown", { key: "a", code: "KeyA", ctrlKey: true, bubbles: true, cancelable: true }));
+    win.dispatchEvent(new win.KeyboardEvent("keydown", { key: "d", code: "KeyD", ctrlKey: true, bubbles: true, cancelable: true }));
+    win.dispatchEvent(new win.KeyboardEvent("keydown", { key: "d", code: "KeyD", isComposing: true, bubbles: true, cancelable: true }));
+    assert.deepEqual(actions, [], "bare keys in inputs, Ctrl+A/D, and IME composing must never trigger zoom");
+
+    urlInput.blur();
+    win.document.body.dispatchEvent(new win.KeyboardEvent("keydown", { key: "d", code: "KeyD", bubbles: true, cancelable: true }));
+    win.document.body.dispatchEvent(new win.KeyboardEvent("keydown", { key: "+", code: "Equal", shiftKey: true, bubbles: true, cancelable: true }));
+    win.document.body.dispatchEvent(new win.KeyboardEvent("keydown", { key: "a", code: "KeyA", bubbles: true, cancelable: true }));
+    win.document.body.dispatchEvent(new win.KeyboardEvent("keydown", { key: "-", code: "Minus", bubbles: true, cancelable: true }));
+    assert.deepEqual(actions, ["in", "in", "out", "out"]);
+    actions.length = 0;
 
     urlInput.dispatchEvent(new win.KeyboardEvent("keydown", { key: "=", code: "Equal", ctrlKey: true, bubbles: true, cancelable: true }));
     win.dispatchEvent(new win.KeyboardEvent("keydown", { key: "+", code: "Equal", ctrlKey: true, shiftKey: true, bubbles: true, cancelable: true }));

@@ -4,7 +4,7 @@ version = "2.5.5"
 description = "IG-Now Desktop Client"
 authors = []
 edition = "2021"
-default-run = "IG-Now"
+autobins = false
 
 [lib]
 name = "ig_now_lib"
@@ -14,9 +14,12 @@ crate-type = ["staticlib", "cdylib", "rlib"]
 name = "IG-Now"
 path = "src/main.rs"
 
-[[bin]]
+# Built as an example target so Tauri's Windows/macOS bundler only packages IG-Now;
+# Electron-for-Linux compiles it via `cargo build --example ig-now-backend`.
+[[example]]
 name = "ig-now-backend"
-path = "src/bin/ig-now-backend.rs"
+path = "src/backend_bin.rs"
+test = true
 
 [build-dependencies]
 tauri-build = { version = "2", features = [] }

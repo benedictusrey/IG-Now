@@ -616,21 +616,44 @@
     }
   });
 
-  window.addEventListener("keydown", event => {
+  function isTextEditableTarget(target) {
+    if (!target) return false;
+    if (target.isContentEditable === true) return true;
+    const el = target.closest?.("input, textarea, select, [contenteditable='true'], [contenteditable=''], [role='textbox']");
+    if (!el) return false;
+    if (el.tagName === "INPUT") {
+      const t = String(el.type || "text").toLowerCase();
+      if (t === "range" || t === "checkbox" || t === "radio" || t === "button" || t === "submit" || t === "reset") {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  function zoomShortcutAction(event, allowBareKeys) {
+    if (event.isComposing) return "";
     if ((event.ctrlKey || event.metaKey) && !event.altKey) {
-      let zoomAction = "";
-      if (event.key === "+" || event.key === "=" || event.code === "Equal" || event.code === "NumpadAdd") {
-        zoomAction = "in";
-      } else if (event.key === "-" || event.key === "_" || event.code === "Minus" || event.code === "NumpadSubtract") {
-        zoomAction = "out";
-      } else if (event.key === "0" || event.code === "Digit0" || event.code === "Numpad0") {
-        zoomAction = "reset";
-      }
-      if (zoomAction && typeof invoke === "function") {
-        event.preventDefault();
-        invoke("adjust_zoom", { action: zoomAction }).catch(() => {});
-        return;
-      }
+      if (event.key === "+" || event.key === "=" || event.code === "Equal" || event.code === "NumpadAdd") return "in";
+      if (event.key === "-" || event.key === "_" || event.code === "Minus" || event.code === "NumpadSubtract") return "out";
+      if (event.key === "0" || event.code === "Digit0" || event.code === "Numpad0") return "reset";
+      return "";
+    }
+    if (allowBareKeys && !event.ctrlKey && !event.metaKey && !event.altKey) {
+      if (event.key === "d" || event.key === "D" || event.code === "KeyD"
+        || event.key === "+" || event.key === "=" || event.code === "Equal" || event.code === "NumpadAdd") return "in";
+      if (event.key === "a" || event.key === "A" || event.code === "KeyA"
+        || event.key === "-" || event.code === "Minus" || event.code === "NumpadSubtract") return "out";
+    }
+    return "";
+  }
+
+  window.addEventListener("keydown", event => {
+    const target = event.target instanceof Element ? event.target : document.activeElement;
+    const zoomAction = zoomShortcutAction(event, !isTextEditableTarget(target));
+    if (zoomAction && typeof invoke === "function") {
+      event.preventDefault();
+      invoke("adjust_zoom", { action: zoomAction }).catch(() => {});
+      return;
     }
     if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === "l") {
       event.preventDefault();

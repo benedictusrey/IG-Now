@@ -8,7 +8,7 @@
 
 ### Issues #10 & #11 Resolved
 - **Following Shortcut (`Places` Menu):** Added **Following** (`https://www.instagram.com/?variant=following`) right under **Home feed** in both Tauri (Windows/macOS) and Electron (Linux) tray menus.
-- **Native Layout-Safe Zoom + Keyboard Shortcuts:** Replaced CSS `body.style.zoom` (which clipped Instagram's fixed sidebar and Reels at `110%`) with native `WebviewWindow::set_zoom` / `webContents.setZoomFactor` (`50%–200%`, persisted across restarts in `zoom.json`). Press `Ctrl` (Windows/Linux) or `Cmd` (macOS) with `+`/`=`, `-`, or `0` (including Numpad) in either Instagram or Downloader to zoom cleanly with live toast feedback.
+- **Native Layout-Safe Zoom + Keyboard Shortcuts:** Replaced CSS `body.style.zoom` (which clipped Instagram's fixed sidebar and Reels at `110%`) with native `WebviewWindow::set_zoom` / `webContents.setZoomFactor` (`50%–200%`, persisted across restarts in `zoom.json`). Press `D` / `+` to zoom in and `A` / `-` to zoom out outside text inputs (for both page zoom and the image zoom viewer), or `Ctrl` (Windows/Linux) / `Cmd` (macOS) with `+`/`=`, `-`, or `0` (including Numpad) anywhere in Instagram or Downloader.
 
 ### Smart Downloader Video vs. Image Detection (`src-tauri/src/media_detect.rs`)
 - **Accurate ISO-BMFF & Magic-Byte Classification:** `is_valid_mp4_header()` now rejects AVIF/HEIC/MIF1 image files that share the `ftyp` header prefix, and `classify_media_bytes()` detects `MP4`, `WebM`, `JPEG`, `PNG`, `GIF`, `WebP`, `AVIF`, `HEIC`, and HTML/JSON error pages cleanly.

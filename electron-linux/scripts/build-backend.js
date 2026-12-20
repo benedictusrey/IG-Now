@@ -11,11 +11,11 @@ const targetDir = process.env.CARGO_TARGET_DIR
   : path.join(rootDir, "src-tauri", "target");
 const binName = process.platform === "win32" ? "ig-now-backend.exe" : "ig-now-backend";
 const profile = process.env.IGNOW_BACKEND_PROFILE === "debug" ? "debug" : "release";
-const builtPath = path.join(targetDir, profile, binName);
+const builtPath = path.join(targetDir, profile, "examples", binName);
 const outDir = path.join(rootDir, "electron-linux", "bin");
 const outPath = path.join(outDir, binName);
 
-const args = ["build", "--manifest-path", manifestPath, "--bin", "ig-now-backend"];
+const args = ["build", "--manifest-path", manifestPath, "--example", "ig-now-backend"];
 if (profile === "release") args.push("--release");
 if (process.env.CI || fs.existsSync(path.join(rootDir, "src-tauri", "Cargo.lock"))) {
   args.push("--locked");

@@ -115,9 +115,15 @@ const MENU_LAYOUT: &[MenuRow] = &[
             #[cfg(not(target_os = "macos"))]
             MenuRow::Hint("usage_zoom", "Image zoom: Ctrl + Left-click any photo"),
             #[cfg(target_os = "macos")]
-            MenuRow::Hint("usage_page_zoom", "Page zoom: Cmd + / - / 0"),
+            MenuRow::Hint(
+                "usage_page_zoom",
+                "Zoom: D / + (in), A / - (out), Cmd+0 (reset)",
+            ),
             #[cfg(not(target_os = "macos"))]
-            MenuRow::Hint("usage_page_zoom", "Page zoom: Ctrl + / - / 0"),
+            MenuRow::Hint(
+                "usage_page_zoom",
+                "Zoom: D / + (in), A / - (out), Ctrl+0 (reset)",
+            ),
             MenuRow::Hint("usage_save", "Quick save: Right-click photo or video"),
             MenuRow::Hint(
                 "usage_cobalt",
