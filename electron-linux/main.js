@@ -499,7 +499,7 @@ function buildTrayMenu() {
     {
       label: "How to IG-Now",
       submenu: [
-        { label: "Image zoom: Ctrl + Left-click any photo", enabled: false },
+        { label: "Image zoom: Ctrl+Click or right-click > View Image", enabled: false },
         { label: "Zoom: D / + (in), A / - (out), Ctrl+0 (reset)", enabled: false },
         { label: "Quick save: Right-click photo or video", enabled: false },
         { label: "Downloader: Sidebar or video bar for MP4, M4A & captions", enabled: false },

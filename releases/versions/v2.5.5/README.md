@@ -1,10 +1,10 @@
 # IG-Now v2.5.5 — release notes & provenance
 
-Version **2.5.5**, prepared **2026-12-20** (`v2.5.3 -> v2.5.5`), resolving [issue #10](https://github.com/benedictusrey/IG-Now/issues/10) (**Following** shortcut in tray **Places**) and [issue #11](https://github.com/benedictusrey/IG-Now/issues/11) (native layout-safe zoom + `D`/`+` (in), `A`/`-` (out), and `Ctrl/Cmd + =/+/-/0` shortcuts for both page zoom and the image zoom viewer), hardening Downloader video/image detection (`src-tauri/src/media_detect.rs`), lowering idle/scroll RAM (`src-tauri/src/memory.rs` + `frontend/instagram-tools.js`), and unifying Electron-for-Linux onto the shared Rust `ig-now-backend` RPC binary; see `../versions.json`.
+Version **2.5.5**, prepared **2026-12-20** (`v2.5.3 -> v2.5.5`), resolving [issue #10](https://github.com/benedictusrey/IG-Now/issues/10) (**Following** shortcut in tray **Places**) and [issue #11](https://github.com/benedictusrey/IG-Now/issues/11) (native layout-safe zoom + `D`/`+` (in), `A`/`-` (out), and `Ctrl/Cmd + =/+/-/0` shortcuts for both page zoom and the image zoom viewer), adding right-click **View Image** on image posts (alongside `Ctrl/Cmd + Left-click`), hardening Downloader video/image detection (`src-tauri/src/media_detect.rs`), lowering idle/scroll RAM (`src-tauri/src/memory.rs` + `frontend/instagram-tools.js`), and unifying Electron-for-Linux onto the shared Rust `ig-now-backend` RPC binary; see `../versions.json`.
 
 ## Release Packaging
 
-Gitignored installers for this release belong under `binaries/` alongside `checksums.txt` / `SHA256SUMS.txt`. Tagging and pushing `v2.5.5` triggers `.github/workflows/release.yml` (`prepare` -> `build` -> `publish`) to build Windows (`.exe`, `.msi`) and macOS Universal (`.dmg`, `.app.tar.gz`) via Tauri v2, and Linux (`.AppImage`, `.deb`, `.rpm`) via `electron-linux/` (`electron-builder`, which builds and bundles `ig-now-backend` automatically via `npm run dist`).
+Gitignored installers for this release belong under `binaries/` alongside `checksums.txt` / `SHA256SUMS.txt`. The published `v2.5.5` GitHub Release merges locally built Windows (`.exe`, `.msi`) and Linux (`.AppImage`) artifacts with GitHub Actions macOS Universal (`.dmg`, `.app.tar.gz`) and Ubuntu `.deb`/`.rpm` packages, with authoritative SHA-256 digests in the release's `checksums.txt` and `SHA256SUMS.txt`.
 
 ## Local Release Build Artifacts
 

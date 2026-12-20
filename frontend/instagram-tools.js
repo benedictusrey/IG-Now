@@ -4327,7 +4327,7 @@
     event.stopImmediatePropagation();
     if (media) {
       const kind = media instanceof HTMLVideoElement ? "video" : "image";
-      showMenu([
+      const items = [
         {
           label: kind === "video"
             ? "Save video to Downloads/IG-Now"
@@ -4351,7 +4351,11 @@
           label: kind === "video" ? "Open video post in default browser" : "Open post in default browser",
           action: () => openMediaInBrowser(media)
         }
-      ], event.clientX, event.clientY);
+      ];
+      if (kind === "image") {
+        items.unshift({ label: "View Image", action: () => showViewer(media) });
+      }
+      showMenu(items, event.clientX, event.clientY);
     } else {
       showMenu([
         { label: "Open link in default browser", action: () => openDefaultBrowser(link.href) }
