@@ -11,6 +11,13 @@ const ALLOWED_COMMANDS = new Set([
   "open_downloader_window",
   "submit_downloader_probe",
   "adjust_zoom",
+  "get_settings",
+  "update_settings",
+  "window_control",
+  "check_for_updates",
+  "download_update",
+  "restart_app",
+  "get_audio_status",
 ]);
 
 async function invoke(command, args = {}) {
@@ -35,6 +42,9 @@ try {
   const isIg = proto === "https:" && (host === "instagram.com" || host.endsWith(".instagram.com"));
   if (isTop && isIg) {
     const scripts = ipcRenderer.sendSync("ignow:get-init-scripts");
+    if (scripts?.settings) {
+      contextBridge.exposeInMainWorld("__IG_SETTINGS__", scripts.settings);
+    }
     if (scripts?.disableBackdropBlur) {
       contextBridge.exposeInMainWorld("__ignowDisableBackdropBlur", true);
     }

@@ -10,8 +10,8 @@
 </p>
 
 <p align="center">
-  <strong>🎉 v2.5.5 IS NOW LIVE! 🎉</strong><br/>
-  <em>Native layout-safe zoom &amp; shortcuts (D/+ in, A/- out, Ctrl/Cmd+0 reset) · Right-click View Image popup viewer · Following shortcut in tray Places · Smart Rust video/image detection · Low-memory tray idle mode · Unified Rust ig-now-backend on Linux</em>
+  <strong>🎉 v2.5.6 IS NOW LIVE! 🎉</strong><br/>
+  <em>Settings modal &amp; main tray menu · Borderless title bar with SVG window controls · Built-in SHA-256 updater · Smart active audio detection &amp; app-level mute · Hide corner download button · Sidebar Following button · Appearance themes</em>
 </p>
 
 <p align="center">
@@ -20,7 +20,7 @@
   <img alt="Linux" src="https://img.shields.io/badge/platform-Linux%20(Electron)-FCC624?style=flat-square&logo=linux&logoColor=black">
   <img alt="Rust and Tauri 2" src="https://img.shields.io/badge/Windows%20%26%20macOS-Rust%20%2B%20Tauri%202-24C8DB?style=flat-square&logo=tauri&logoColor=white">
   <img alt="Electron Linux" src="https://img.shields.io/badge/Linux-Electron-47848F?style=flat-square&logo=electron&logoColor=white">
-  <img alt="Version 2.5.5" src="https://img.shields.io/badge/version-2.5.5-e1306c?style=flat-square">
+  <img alt="Version 2.5.6" src="https://img.shields.io/badge/version-2.5.6-e1306c?style=flat-square">
   <a href="https://github.com/benedictusrey"><img alt="Author" src="https://img.shields.io/badge/author-%40benedictusrey-black?style=flat-square&logo=github"/></a>
 </p>
 
@@ -64,9 +64,9 @@ Every video across Reels, the home feed, and Search hover previews gets native p
 
 ---
 
-## ⚔️ IG-Now v2.5.5 vs Instagram Web
+## ⚔️ IG-Now v2.5.6 vs Instagram Web
 
-| Capability | 🟣 IG-Now v2.5.5 | 🌐 Instagram Web |
+| Capability | 🟣 IG-Now v2.5.6 | 🌐 Instagram Web |
 |---|---|---|
 | **Tray & Window Lifecycle** | Dedicated centered `1588 × 1025` window, **Following** shortcut in **Places**, closes to tray with low-memory idle mode (live DM alerts), pauses/mutes on minimize | Lost in browser tabs; plays audio in background |
 | **OS Audio Mixer & Mute Sync** | Grouped `"IG-Now"` Windows session + two-way mute icon sync | Generic browser tab audio |
@@ -83,10 +83,10 @@ Pre-built universal packages and SHA-256 manifests (`checksums.txt`, `SHA256SUMS
 
 | Platform | Package / Installer | Architecture & Runtime Notes |
 |---|---|---|
-| **Windows 10 / 11** | `IG-Now_2.5.5_x64-setup.exe` / `IG-Now_2.5.5_x64_en-US.msi` | x64 Tauri v2; auto-offers [Edge WebView2 Runtime](https://developer.microsoft.com/en-us/microsoft-edge/webview2/) if missing |
-| **macOS 10.15+** | `IG-Now_2.5.5_universal.dmg` / `IG-Now_universal.app.tar.gz` | Universal Tauri v2 (`arm64` Apple Silicon + `x86_64` Intel); first run: right-click → **Open** |
-| **Linux (Universal)** | `IG-Now_2.5.5_amd64.AppImage` | Portable Electron-for-Linux + Rust `ig-now-backend` x64 binary (`chmod +x` then run) |
-| **Linux (Packages)** | `IG-Now_2.5.5_amd64.deb` / `IG-Now-2.5.5-1.x86_64.rpm` | `sudo apt install ./IG-Now_2.5.5_amd64.deb` or `sudo dnf install ./IG-Now-2.5.5-1.x86_64.rpm` |
+| **Windows 10 / 11** | `IG-Now_2.5.6_x64-setup.exe` / `IG-Now_2.5.6_x64_en-US.msi` | x64 Tauri v2; auto-offers [Edge WebView2 Runtime](https://developer.microsoft.com/en-us/microsoft-edge/webview2/) if missing |
+| **macOS 10.15+** | `IG-Now_2.5.6_universal.dmg` / `IG-Now_universal.app.tar.gz` | Universal Tauri v2 (`arm64` Apple Silicon + `x86_64` Intel); first run: right-click → **Open** |
+| **Linux (Universal)** | `IG-Now_2.5.6_amd64.AppImage` | Portable Electron-for-Linux + Rust `ig-now-backend` x64 binary (`chmod +x` then run) |
+| **Linux (Packages)** | `IG-Now_2.5.6_amd64.deb` / `IG-Now-2.5.6-1.x86_64.rpm` | `sudo apt install ./IG-Now_2.5.6_amd64.deb` or `sudo dnf install ./IG-Now-2.5.6-1.x86_64.rpm` |
 
 *Downloads save to `Downloads/IG-Now`. Optional `ffmpeg` on `PATH` unlocks DASH H.264+AAC `.mp4` muxing, incompatible video/audio transcoding, WebP/AVIF/HEIC conversion, and `.m4a` extraction (compatible `.mp4` and JPEG/PNG/GIF images work without it).*
 

@@ -541,7 +541,7 @@ test("Toggle audio corner button syncs via SVG geometry when aria-label is stati
   }
 });
 
-test("reused Reel video element clears stale mute state when src changes", () => {
+test("user mute persists across reused Reel src changes (Issue #14)", () => {
   const f = createFixture("/reels/C9xReuse/");
   try {
     const volBtn = f.win.document.querySelector(".ignow-video-controls__volume");
@@ -550,7 +550,7 @@ test("reused Reel video element clears stale mute state when src changes", () =>
     f.video.dispatchEvent(new f.win.Event("play"));
     assert.equal(f.video.muted, false);
 
-    // Mute Reel 1 explicitly
+    // Mute Reel 1 explicitly -> preference must persist onto Reel 2
     volBtn.click();
     assert.equal(f.video.muted, true);
     assert.equal(f.video.dataset.ignowMutedByIgnow, "1");
@@ -558,8 +558,11 @@ test("reused Reel video element clears stale mute state when src changes", () =>
     // Instagram swaps src on the same DOM <video> for Reel 2
     f.video.src = "https://scontent.cdninstagram.com/v/reel2.mp4";
     f.video.dispatchEvent(new f.win.Event("play"));
-    assert.equal(f.video.dataset.ignowMutedByIgnow, "");
-    assert.equal(f.video.muted, false, "new Reel on reused <video> must unmute automatically in foreground");
+    assert.equal(f.video.muted, true, "user mute must persist on reused <video> for Reel 2 (Issue #14)");
+
+    // Explicit unmute clears mute preference
+    volBtn.click();
+    assert.equal(f.video.muted, false);
   } finally {
     f.dom.window.close();
   }
@@ -1577,19 +1580,28 @@ test("lazy video controls skip far-offscreen Reels until play, defer native mute
     win.dispatchEvent(new win.Event("wheel"));
     f.video.dispatchEvent(new win.Event("play"));
 
-    // Instant video audio without synchronous React click mid-scroll
-    assert.equal(f.video.muted, false, "video unmutes immediately without waiting for native click");
+    // When an actively visible Reel plays in auto mode (muteReelsByDefault: false),
+    // IG-Now smartly unmutes without clicking React synchronously mid-scroll,
+    // and programmatic native sync must NOT poison explicit userAudioPreference.
+    assert.equal(f.video.muted, false, "actively visible Reel must unmute smartly in auto mode");
     assert.equal(cornerClicks, 0, "native mute button must NOT be clicked synchronously mid-scroll");
 
     await new Promise(r => setTimeout(r, 230));
     assert.equal(cornerClicks, 1, "native mute button syncs once after scroll settles");
     assert.equal(cornerBtn.getAttribute("aria-label"), "Audio is playing");
 
-    // Explicit user mute click remains synchronous
+    // Explicit user mute click remains synchronous and persists
     const volBtn = f.stage.querySelector(".ignow-video-controls__volume");
     volBtn.click();
     assert.equal(cornerClicks, 2, "explicit user mute click must sync native button synchronously");
     assert.equal(f.video.muted, true);
+    assert.equal(cornerBtn.getAttribute("aria-label"), "Audio is muted");
+
+    // Explicit user unmute click remains synchronous and toggles back to playing
+    volBtn.click();
+    assert.equal(cornerClicks, 3, "explicit user unmute click must sync native button synchronously");
+    assert.equal(f.video.muted, false);
+    assert.equal(cornerBtn.getAttribute("aria-label"), "Audio is playing");
   } finally {
     f.dom.window.close();
   }
@@ -3017,5 +3029,465 @@ test("View Image popup regressions: menu click beats overlapping download btn, b
     assert.equal(doc.querySelector(".ignow-media-viewer"), null, "clean backdrop click must close viewer");
   } finally {
     f.dom.window.close();
+  }
+});
+
+test("v2.5.6: Settings modal, borderless titlebar overlay, hide image download btn, sidebar Following, appearance, muteReelsByDefault, and updater UI", async () => {
+  const invokes = [];
+  const dom = new JSDOM("<!doctype html><html><body><nav><a href='/' aria-label='Home'>Home</a></nav><article><div role='presentation'><img src='https://scontent.cdninstagram.com/post.jpg' /></div></article></body></html>", {
+    url: "https://www.instagram.com/",
+    runScripts: "outside-only",
+    pretendToBeVisual: true
+  });
+  const win = dom.window;
+  const doc = win.document;
+  win.__IG_SETTINGS__ = {
+    borderlessTitlebar: false,
+    showImageDownloadButton: true,
+    showSidebarFollowingButton: true,
+    muteReelsByDefault: false,
+    appearance: "match",
+    autoCheckUpdates: false,
+    lastUpdateCheckAt: 0
+  };
+  win.__TAURI__ = {
+    core: {
+      invoke: async (cmd, args) => {
+        invokes.push({ cmd, args });
+        if (cmd === "update_settings") {
+          return { settings: { ...win.__IG_SETTINGS__, ...args.patch }, requiresRestart: Boolean(args.patch?.borderlessTitlebar) };
+        }
+        if (cmd === "check_for_updates") {
+          return {
+            currentVersion: "2.5.5",
+            latestVersion: "2.5.6",
+            hasUpdate: true,
+            releaseUrl: "https://github.com/benedictusrey/IG-Now/releases/tag/v2.5.6",
+            notesSummary: "Settings modal & borderless header",
+            assetName: "IG-Now_2.5.6_x64-setup.exe",
+            assetUrl: "https://github.com/benedictusrey/IG-Now/releases/download/v2.5.6/IG-Now_2.5.6_x64-setup.exe",
+            expectedSha256: "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+          };
+        }
+        if (cmd === "download_update") {
+          return { path: "C:\\Downloads\\IG-Now\\Updates\\IG-Now_2.5.6_x64-setup.exe", sha256: args.expectedSha256, verified: true };
+        }
+        return null;
+      }
+    }
+  };
+  const nav = doc.querySelector("nav");
+  nav.getBoundingClientRect = () => ({ left: 0, top: 0, width: 220, height: 600, right: 220, bottom: 600 });
+  const homeLink = nav.querySelector("a");
+  homeLink.getBoundingClientRect = () => ({ left: 10, top: 80, width: 180, height: 44, right: 190, bottom: 124 });
+  const img = doc.querySelector("img");
+  Object.defineProperty(img, "complete", { value: true });
+  Object.defineProperty(img, "naturalWidth", { value: 1080 });
+  Object.defineProperty(img, "naturalHeight", { value: 1080 });
+  img.getBoundingClientRect = () => ({ left: 260, top: 20, width: 460, height: 460, right: 720, bottom: 480 });
+  doc.querySelector("[role='presentation']").getBoundingClientRect = () => ({ left: 260, top: 20, width: 460, height: 460, right: 720, bottom: 480 });
+  win.HTMLElement.prototype.scrollIntoView = () => {};
+
+  const script = fs.readFileSync(path.join(__dirname, "instagram-tools.js"), "utf8");
+  try {
+    win.eval(script);
+    img.dispatchEvent(new win.Event("load"));
+    await new Promise(r => setTimeout(r, 80));
+
+    // Issue #10 follow-up: Following button inserted right above Home
+    const followingBtn = doc.querySelector(".ignow-sidebar-following");
+    assert(followingBtn, "sidebar Following button must mount when enabled");
+    assert.equal(followingBtn.nextElementSibling, homeLink, "Following button must sit directly above Home");
+
+    // Issue #13: Corner download button visible initially, hidden when toggled off
+    assert(doc.querySelector(".ignow-image-download-btn"), "corner download button should mount by default");
+
+    // Open Settings via Ctrl+, shortcut
+    win.dispatchEvent(new win.KeyboardEvent("keydown", { key: ",", ctrlKey: true, bubbles: true, cancelable: true }));
+    const modal = doc.querySelector(".ignow-settings-modal");
+    assert(modal, "Ctrl+, must open Settings modal");
+
+    // Toggle borderless title bar (#15)
+    const borderless = doc.getElementById("ignow-opt-borderlessTitlebar");
+    borderless.checked = true;
+    borderless.dispatchEvent(new win.Event("change"));
+    await new Promise(r => setTimeout(r, 20));
+    const titlebar = doc.getElementById("ignow-titlebar-overlay");
+    assert(titlebar, "borderless titlebar overlay must mount");
+    titlebar.querySelector(".ignow-titlebar-btn--close").click();
+    assert(invokes.some(c => c.cmd === "window_control" && c.args.action === "close"));
+
+    // Toggle hide image download button (#13)
+    const dlToggle = doc.getElementById("ignow-opt-showImageDownloadButton");
+    dlToggle.checked = false;
+    dlToggle.dispatchEvent(new win.Event("change"));
+    await new Promise(r => setTimeout(r, 20));
+    assert(doc.documentElement.classList.contains("ignow-hide-image-dl"));
+    assert.equal(doc.querySelector(".ignow-image-download-btn"), null);
+
+    // Toggle sidebar Following off
+    const folToggle = doc.getElementById("ignow-opt-showSidebarFollowingButton");
+    folToggle.checked = false;
+    folToggle.dispatchEvent(new win.Event("change"));
+    await new Promise(r => setTimeout(r, 20));
+    assert.equal(doc.querySelector(".ignow-sidebar-following"), null);
+
+    // Appearance mode (#14)
+    const appSelect = doc.getElementById("ignow-opt-appearance");
+    appSelect.value = "amoled";
+    appSelect.dispatchEvent(new win.Event("change"));
+    await new Promise(r => setTimeout(r, 20));
+    assert.equal(doc.documentElement.getAttribute("data-ignow-appearance"), "amoled");
+
+    // Built-in update check & download (#12)
+    win.__ignowOpenSettings({ checkUpdates: true });
+    await new Promise(r => setTimeout(r, 40));
+    assert(doc.body.textContent.includes("Update available: v2.5.6"));
+    const dlUpdateBtn = Array.from(doc.querySelectorAll(".ignow-settings-btn")).find(b => b.textContent.includes("Download IG-Now_2.5.6_x64-setup.exe"));
+    assert(dlUpdateBtn, "Download update button must appear");
+    dlUpdateBtn.click();
+    await new Promise(r => setTimeout(r, 30));
+    assert(invokes.some(c => c.cmd === "download_update" && c.args.expectedSha256?.length === 64));
+
+    // Esc closes Settings modal even when a checkbox toggle inside it has focus
+    const borderlessInput = doc.getElementById("ignow-opt-borderlessTitlebar");
+    borderlessInput.focus();
+    borderlessInput.dispatchEvent(new win.KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true }));
+    assert.equal(doc.querySelector(".ignow-settings-modal"), null, "Esc must close Settings modal from focused input");
+  } finally {
+    win.close();
+  }
+});
+
+test("v2.5.6 audit: muteReelsByDefault OFF clears mute pref, IPC failure rolls back, logo SVG title skipped, wheel isolated, overlay z-index", async () => {
+  let failSave = false;
+  const dom = new JSDOM(
+    "<!doctype html><html><body style='background-color: rgb(255, 255, 255);'>" +
+    "<nav>" +
+    "<a href='/'><svg><title>Instagram</title></svg></a>" +
+    "<div class='home-row'><a href='/' aria-label='Home'>Home</a></div>" +
+    "<div class='more-row'><div role='button' aria-label='More'><span>More</span></div></div>" +
+    "</nav>" +
+    "<div role='dialog'><video src='https://scontent.cdninstagram.com/v/reel-audit.mp4'></video></div>" +
+    "</body></html>",
+    { url: "https://www.instagram.com/reels/Audit1/", runScripts: "outside-only", pretendToBeVisual: true }
+  );
+  const win = dom.window;
+  const doc = win.document;
+  win.__IG_SETTINGS__ = {
+    borderlessTitlebar: true,
+    showImageDownloadButton: true,
+    showSidebarFollowingButton: true,
+    muteReelsByDefault: false,
+    appearance: "match",
+    autoCheckUpdates: false,
+    lastUpdateCheckAt: 0
+  };
+  win.__TAURI__ = {
+    core: {
+      invoke: async (cmd, args) => {
+        if (cmd === "update_settings") {
+          if (failSave) throw new Error("disk full");
+          win.__IG_SETTINGS__ = { ...win.__IG_SETTINGS__, ...args.patch };
+          return { settings: win.__IG_SETTINGS__, requiresRestart: false };
+        }
+        return null;
+      }
+    }
+  };
+  const nav = doc.querySelector("nav");
+  nav.getBoundingClientRect = () => ({ left: 0, top: 0, width: 220, height: 600, right: 220, bottom: 600 });
+  const video = doc.querySelector("video");
+  Object.defineProperty(video, "paused", { get: () => false, configurable: true });
+  video.pause = () => {};
+  video.play = () => Promise.resolve();
+  video.getBoundingClientRect = () => ({ left: 260, top: 0, width: 400, height: 700, right: 660, bottom: 700 });
+  const script = fs.readFileSync(path.join(__dirname, "instagram-tools.js"), "utf8");
+  try {
+    win.eval(script);
+    await new Promise(r => setTimeout(r, 30));
+
+    // Following button must sit above the Home row, NOT above the Instagram logo link
+    const fol = doc.querySelector(".ignow-sidebar-following");
+    const homeRow = doc.querySelector(".home-row");
+    assert(fol, "Following button must mount");
+    assert.equal(fol.nextElementSibling, homeRow, "Following must skip logo link with <svg><title>Instagram</title></svg>");
+
+    // If SPA removes Following button while More row stays connected, installSidebarBackButton(false) must re-mount it
+    win.__ignowTools.installSidebarBackButton(true);
+    doc.querySelector(".ignow-sidebar-following")?.remove();
+    win.__ignowTools.installSidebarBackButton(false);
+    assert(doc.querySelector(".ignow-sidebar-following"), "cached installSidebarBackButton(false) must restore removed Following button");
+
+    // Borderless overlay z-index must beat .ignow-image-download-btn and stay visible above .ignow-media-viewer (which gets padding-top: 44px when borderless)
+    const styles = Array.from(doc.querySelectorAll("style")).map(s => s.textContent || "").join("\n");
+    const dlZ = Number((styles.match(/\.ignow-image-download-btn\s*\{[^}]*z-index:\s*(\d+)/) || [])[1]);
+    const tbZ = Number((styles.match(/#ignow-titlebar-overlay\s*\{[^}]*z-index:\s*(\d+)/) || [])[1]);
+    const mvZ = Number((styles.match(/\.ignow-media-viewer\s*\{[^}]*z-index:\s*(\d+)/) || [])[1]);
+    assert(tbZ > dlZ, `titlebar z-index (${tbZ}) must exceed image download btn (${dlZ})`);
+    assert(tbZ > mvZ, `titlebar z-index (${tbZ}) must remain reachable above media viewer (${mvZ})`);
+    assert(styles.includes("html.ignow-borderless .ignow-media-viewer"), "media viewer must pad top when borderless so close button clears window controls");
+
+    // Open settings and toggle muteReelsByDefault ON then OFF
+    win.__ignowOpenSettings();
+    const modal = doc.querySelector(".ignow-settings-modal");
+    const wheelEv = new win.WheelEvent("wheel", { deltaY: 120, bubbles: true, cancelable: true });
+    modal.dispatchEvent(wheelEv);
+    assert.equal(wheelEv.defaultPrevented, true, "wheel on Settings backdrop must not scroll Instagram behind it");
+
+    const muteToggle = doc.getElementById("ignow-opt-muteReelsByDefault");
+    muteToggle.checked = true;
+    muteToggle.dispatchEvent(new win.Event("change"));
+    await new Promise(r => setTimeout(r, 20));
+    assert.equal(video.muted, true, "turning muteReelsByDefault ON must mute playing video");
+
+    muteToggle.checked = false;
+    muteToggle.dispatchEvent(new win.Event("change"));
+    await new Promise(r => setTimeout(r, 20));
+    video.src = "https://scontent.cdninstagram.com/v/reel-audit-2.mp4";
+    video.dispatchEvent(new win.Event("play"));
+    assert.equal(video.muted, false, "turning muteReelsByDefault OFF must clear mute preference for next Reel");
+
+    // Failed IPC save must roll back checkbox and DOM class
+    failSave = true;
+    const dlToggle = doc.getElementById("ignow-opt-showImageDownloadButton");
+    dlToggle.checked = false;
+    dlToggle.dispatchEvent(new win.Event("change"));
+    await new Promise(r => setTimeout(r, 30));
+    assert.equal(dlToggle.checked, true, "failed save must roll back checkbox UI");
+    assert.equal(doc.documentElement.classList.contains("ignow-hide-image-dl"), false, "failed save must roll back DOM class");
+  } finally {
+    win.close();
+  }
+});
+
+test("v2.5.6 audio monitor: muteAppAudio toggle mutes session/video, live meter polls only while Settings open", async () => {
+  let audioStatusCalls = 0;
+  let userMuted = false;
+  const dom = new JSDOM(
+    "<!doctype html><html><body><div role='dialog'><video src='https://scontent.cdninstagram.com/v/reel-mon.mp4'></video></div></body></html>",
+    { url: "https://www.instagram.com/reels/AudioMon/", runScripts: "outside-only", pretendToBeVisual: true }
+  );
+  const win = dom.window;
+  const doc = win.document;
+  win.__IG_SETTINGS__ = {
+    borderlessTitlebar: false,
+    showImageDownloadButton: true,
+    showSidebarFollowingButton: true,
+    muteReelsByDefault: false,
+    muteAppAudio: false,
+    appearance: "match",
+    autoCheckUpdates: false,
+    lastUpdateCheckAt: 0
+  };
+  win.__TAURI__ = {
+    core: {
+      invoke: async (cmd, args) => {
+        if (cmd === "get_audio_status") {
+          audioStatusCalls += 1;
+          return { supported: true, muted: userMuted, userMuted, hiddenMuted: false, volume: 0.8, peak: userMuted ? 0 : 0.42, activeSessions: 1 };
+        }
+        if (cmd === "update_settings") {
+          if (typeof args.patch?.muteAppAudio === "boolean") userMuted = args.patch.muteAppAudio;
+          win.__IG_SETTINGS__ = { ...win.__IG_SETTINGS__, ...args.patch };
+          return { settings: win.__IG_SETTINGS__, requiresRestart: false };
+        }
+        return null;
+      }
+    }
+  };
+  const video = doc.querySelector("video");
+  Object.defineProperty(video, "paused", { get: () => false, configurable: true });
+  video.pause = () => {};
+  video.play = () => Promise.resolve();
+  video.getBoundingClientRect = () => ({ left: 0, top: 0, width: 400, height: 700, right: 400, bottom: 700 });
+  const script = fs.readFileSync(path.join(__dirname, "instagram-tools.js"), "utf8");
+  try {
+    win.eval(script);
+    win.__ignowOpenSettings();
+    await new Promise(r => setTimeout(r, 40));
+
+    assert(audioStatusCalls >= 1, "opening Settings must poll get_audio_status");
+    const meter = doc.querySelector(".ignow-audio-status");
+    assert(meter && /Active|Muted|42%/.test(meter.textContent || ""), "live audio status row must display active state");
+
+    const appMute = doc.getElementById("ignow-opt-muteAppAudio");
+    assert(appMute, "Mute IG-Now audio toggle must exist in Settings");
+    appMute.checked = true;
+    appMute.dispatchEvent(new win.Event("change"));
+    await new Promise(r => setTimeout(r, 40));
+    assert.equal(userMuted, true, "update_settings must persist muteAppAudio: true");
+    assert.equal(video.muted, true, "muteAppAudio: true must mute playing video immediately");
+
+    // Closing Settings stops polling immediately
+    doc.querySelector(".ignow-settings-close").click();
+    const callsAfterClose = audioStatusCalls;
+    await new Promise(r => setTimeout(r, 700));
+    assert.equal(audioStatusCalls, callsAfterClose, "get_audio_status polling must stop when Settings closes");
+  } finally {
+    win.close();
+  }
+});
+
+test("v2.5.6 UI/UX audit: updated tray tip, focus trap, graphite parity, reduced-motion, disabled & active states, steady meter", async () => {
+  const dom = new JSDOM("<!doctype html><html><body></body></html>", {
+    url: "https://www.instagram.com/",
+    runScripts: "outside-only",
+    pretendToBeVisual: true
+  });
+  const win = dom.window;
+  const doc = win.document;
+  win.__IG_SETTINGS__ = {
+    borderlessTitlebar: false,
+    showImageDownloadButton: true,
+    showSidebarFollowingButton: true,
+    muteReelsByDefault: false,
+    muteAppAudio: false,
+    appearance: "graphite",
+    autoCheckUpdates: false,
+    lastUpdateCheckAt: 0
+  };
+  const script = fs.readFileSync(path.join(__dirname, "instagram-tools.js"), "utf8");
+  try {
+    win.eval(script);
+    win.__ignowOpenSettings();
+    const modal = doc.querySelector(".ignow-settings-modal");
+    const noteText = doc.querySelector(".ignow-settings-note")?.textContent || "";
+    assert(noteText.includes("Tray > Settings...") && !noteText.includes("Tray > Tools > Settings"), "footer hint must match main tray menu");
+
+    // Focus trap keeps Shift+Tab from first focusable inside modal
+    const closeBtn = doc.querySelector(".ignow-settings-close");
+    closeBtn.focus();
+    const shiftTab = new win.KeyboardEvent("keydown", { key: "Tab", shiftKey: true, bubbles: true, cancelable: true });
+    closeBtn.dispatchEvent(shiftTab);
+    assert.equal(shiftTab.defaultPrevented, true, "Shift+Tab on first focusable must wrap inside Settings modal");
+
+    // CSS quality checks
+    const css = Array.from(doc.querySelectorAll("style")).map(s => s.textContent || "").join("\n");
+    assert(css.includes('html[data-ignow-appearance="graphite"] main'), "graphite theme must style main");
+    assert(css.includes("prefers-reduced-motion: reduce"), "new v2.5.6 transitions need reduced-motion fallback");
+    assert(css.includes(".ignow-settings-btn:active"), "settings buttons need :active press feedback");
+    assert(css.includes(".ignow-settings-btn:disabled"), "settings buttons need :disabled styling");
+    assert(css.includes(".ignow-audio-status__label"), "live audio label needs fixed width to prevent meter jitter");
+    assert(css.includes("cubic-bezier(0.23, 1, 0.32, 1)"), "transitions should use crisp ease-out curve");
+  } finally {
+    win.close();
+  }
+});
+
+test("v2.5.6 live fixes: borderless mounts after null body, renders 3 SVG controls, syncs maximize icon, detects active on-screen audio, slider unmutes, and live monitor reports idle/video-muted", async () => {
+  // 1. Cold-start borderless mount when document.body is initially null (matches Tauri document_start!)
+  let isMax = false;
+  const dom = new JSDOM("<!doctype html><html><head></head></html>", {
+    url: "https://www.instagram.com/reels/ColdStart/",
+    runScripts: "outside-only",
+    pretendToBeVisual: true
+  });
+  const win = dom.window;
+  const doc = win.document;
+  win.__IG_SETTINGS__ = {
+    borderlessTitlebar: true,
+    showImageDownloadButton: false,
+    showSidebarFollowingButton: false,
+    muteReelsByDefault: false,
+    muteAppAudio: false,
+    appearance: "match",
+    autoCheckUpdates: false,
+    lastUpdateCheckAt: 0
+  };
+  win.__TAURI__ = {
+    core: {
+      invoke: async (cmd, args) => {
+        if (cmd === "window_control") {
+          if (args.action === "toggle_maximize") isMax = !isMax;
+          return { maximized: isMax };
+        }
+        if (cmd === "get_audio_status") {
+          return { supported: true, muted: false, userMuted: false, hiddenMuted: false, volume: 1, peak: 0, activeSessions: 1 };
+        }
+        return null;
+      }
+    }
+  };
+  const script = fs.readFileSync(path.join(__dirname, "instagram-tools.js"), "utf8");
+  try {
+    // Simulate document_start: body does not exist yet when script evaluates
+    const savedBody = doc.body;
+    Object.defineProperty(doc, "body", { value: null, configurable: true });
+    win.eval(script);
+    assert.equal(doc.getElementById("ignow-titlebar-overlay"), null);
+
+    // Now body arrives and DOMContentLoaded fires (cold launch complete)
+    Object.defineProperty(doc, "body", { value: savedBody, configurable: true });
+    doc.dispatchEvent(new win.Event("DOMContentLoaded", { bubbles: true }));
+    const bar = doc.getElementById("ignow-titlebar-overlay");
+    assert(bar, "borderless titlebar overlay MUST mount after DOMContentLoaded when body was null at document_start");
+    const btns = bar.querySelectorAll(".ignow-titlebar-btn");
+    assert.equal(btns.length, 3, "must render minimize, maximize, and close buttons");
+    assert.equal(bar.querySelectorAll(".ignow-titlebar-btn svg").length, 3, "caption buttons must use crisp SVG icons, not Unicode glyphs");
+
+    // Maximize toggle updates aria-label and icon state
+    const maxBtn = btns[1];
+    assert(/maximize/i.test(maxBtn.getAttribute("aria-label") || ""));
+    maxBtn.click();
+    await new Promise(r => setTimeout(r, 30));
+    assert(/restore/i.test(maxBtn.getAttribute("aria-label") || ""), "maximize button must switch to Restore state when maximized");
+    assert.equal(maxBtn.dataset.maximized, "true");
+
+    // SPA removes overlay -> __ignowSyncTitlebar restores it immediately
+    bar.remove();
+    assert.equal(doc.getElementById("ignow-titlebar-overlay"), null);
+    win.__ignowSyncTitlebar();
+    assert(doc.getElementById("ignow-titlebar-overlay"), "__ignowSyncTitlebar must re-mount missing overlay");
+
+    // Settings Audio monitor reports Idle when no video is playing on screen
+    win.__ignowOpenSettings();
+    await new Promise(r => setTimeout(r, 30));
+    assert(/Idle/i.test(doc.querySelector(".ignow-audio-status__label")?.textContent || ""), "monitor must show Idle when no playing video is on screen");
+    doc.querySelector(".ignow-settings-close").click();
+
+    // Smart active on-screen vs off-screen audio detection (each video in its own host, matching IG DOM)
+    const stage = doc.createElement("div");
+    stage.setAttribute("role", "dialog");
+    const offWrap = doc.createElement("div");
+    const onWrap = doc.createElement("div");
+    const offVid = doc.createElement("video");
+    offVid.src = "https://scontent.cdninstagram.com/v/off.mp4";
+    offVid.muted = true;
+    offVid.pause = () => {};
+    Object.defineProperty(offVid, "paused", { value: false, configurable: true });
+    offVid.getBoundingClientRect = () => ({ left: 0, top: 2000, width: 400, height: 700, right: 400, bottom: 2700 });
+    const onVid = doc.createElement("video");
+    onVid.src = "https://scontent.cdninstagram.com/v/on.mp4";
+    onVid.muted = true;
+    onVid.pause = () => {};
+    Object.defineProperty(onVid, "paused", { value: false, configurable: true });
+    onVid.getBoundingClientRect = () => ({ left: 200, top: 40, width: 400, height: 680, right: 600, bottom: 720 });
+    offWrap.appendChild(offVid);
+    onWrap.appendChild(onVid);
+    stage.append(offWrap, onWrap);
+    doc.body.appendChild(stage);
+    Object.defineProperty(win, "innerWidth", { value: 1280, configurable: true });
+    Object.defineProperty(win, "innerHeight", { value: 800, configurable: true });
+    doc.hasFocus = () => true;
+
+    win.__ignowEnsureForegroundAudio();
+    assert.equal(offVid.muted, true, "offscreen playing video must STAY muted");
+    assert.equal(onVid.muted, false, "actively visible playing video must unmute smartly in auto mode");
+
+    // Volume slider drag from muted -> audible clears muted flag and updates speaker icon
+    await new Promise(r => setTimeout(r, 140));
+    const volBtn = onWrap.querySelector(".ignow-video-controls__volume");
+    const volSlider = onWrap.querySelector(".ignow-video-controls__volume-slider");
+    assert(volBtn && volSlider, "video controls must mount on active video");
+    volBtn.click();
+    assert.equal(onVid.muted, true);
+    assert.equal(volBtn.dataset.ignowMutedState, "muted");
+    volSlider.value = "75";
+    volSlider.dispatchEvent(new win.Event("input", { bubbles: true }));
+    assert.equal(onVid.muted, false, "dragging volume slider above 0% must unmute video");
+    assert.equal(volBtn.dataset.ignowMutedState, "audible", "speaker icon must switch to audible when slider raised from mute");
+  } finally {
+    win.close();
   }
 });

@@ -88,12 +88,55 @@ test("tray Places menu includes Following shortcut, zoom IPC, and compact memory
   const preloadIg = fs.readFileSync(path.join(__dirname, "preload-instagram.js"), "utf8");
   const preloadDl = fs.readFileSync(path.join(__dirname, "preload-downloader.js"), "utf8");
   assert.ok(mainSrc.includes('label: "Following", click: () => navigateInstagram("/?variant=following")'));
+  assert.ok(mainSrc.includes('label: "Settings..."'));
+  assert.ok(mainSrc.includes('label: "Check for Updates..."'));
+  assert.ok(mainSrc.indexOf('label: "Settings..."') > mainSrc.indexOf('label: "How to IG-Now"'), "Settings... must sit in main menu after How to IG-Now");
+  assert.ok(mainSrc.indexOf('label: "Check for Updates..."') > mainSrc.indexOf('label: "Settings..."'), "Check for Updates... must follow Settings... in main menu");
+  assert.ok(mainSrc.indexOf('label: "Check for Updates..."') < mainSrc.indexOf('label: "About IG-Now"'), "Check for Updates... must sit above About IG-Now");
+  assert.ok(mainSrc.includes('case "get_audio_status":'));
+  assert.ok(mainSrc.includes('is_maximized'));
+  assert.ok(mainSrc.includes('return { maximized:'));
+  assert.ok(mainSrc.includes("setAudioMuted("));
   assert.ok(mainSrc.includes('case "adjust_zoom":'));
+  assert.ok(mainSrc.includes('case "get_settings":'));
+  assert.ok(mainSrc.includes('case "update_settings":'));
+  assert.ok(mainSrc.includes('case "window_control":'));
+  assert.ok(mainSrc.includes('case "check_for_updates":'));
+  assert.ok(mainSrc.includes('case "download_update":'));
+  assert.ok(mainSrc.includes('case "restart_app":'));
+  assert.ok(mainSrc.includes("frame: !cachedSettings.borderlessTitlebar"));
   assert.ok(mainSrc.includes("__ignowCompactMemory"));
   assert.ok(mainSrc.includes("disableBackdropBlur:"));
   assert.ok(preloadIg.includes('"adjust_zoom"'));
+  assert.ok(preloadIg.includes('"update_settings"'));
+  assert.ok(preloadIg.includes('"window_control"'));
+  assert.ok(preloadIg.includes('"check_for_updates"'));
+  assert.ok(preloadIg.includes("__IG_SETTINGS__"));
   assert.ok(preloadDl.includes('"adjust_zoom"'));
   assert.ok(preloadIg.includes("__ignowDisableBackdropBlur"));
+});
+
+test("sanitizeSettings rejects wrong-typed values and normalizes appearance", () => {
+  assert.equal(typeof backend.sanitizeSettings, "function");
+  const clean = backend.sanitizeSettings({
+    borderlessTitlebar: "false",
+    showImageDownloadButton: false,
+    showSidebarFollowingButton: "yes",
+    muteReelsByDefault: 1,
+    muteAppAudio: "true",
+    appearance: "AMOLED",
+    autoCheckUpdates: false,
+    lastUpdateCheckAt: -5,
+  });
+  assert.equal(clean.borderlessTitlebar, false, "string 'false' must not enable borderless mode");
+  assert.equal(clean.showImageDownloadButton, false);
+  assert.equal(clean.showSidebarFollowingButton, true);
+  assert.equal(clean.muteReelsByDefault, false);
+  assert.equal(clean.muteAppAudio, false, "string 'true' must not enable muteAppAudio");
+  assert.equal(clean.appearance, "amoled");
+  assert.equal(clean.autoCheckUpdates, false);
+  assert.equal(clean.lastUpdateCheckAt, 0);
+  assert.equal(backend.sanitizeSettings({ appearance: "invalid" }).appearance, "match");
 });
 
 test("RustBackendClient executes live RPC calls and recovers after unexpected exit", async () => {

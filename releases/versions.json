@@ -1,13 +1,32 @@
 {
   "product": "IG-Now",
   "repository": "https://github.com/benedictusrey/IG-Now",
-  "latest": "2.5.5",
+  "latest": "2.5.6",
   "versions": [
+    {
+      "version": "2.5.6",
+      "tag": "v2.5.6",
+      "date": "2026-12-24",
+      "status": "current",
+      "releaseUrl": "https://github.com/benedictusrey/IG-Now/releases/tag/v2.5.6",
+      "highlights": [
+        "Unified Settings modal (Ctrl/Cmd+, and main tray menu Settings... / Check for Updates...) backed by shared atomic settings.json",
+        "Borderless title bar option with drawn SVG minimize, maximize/restore, and close controls (issue #15) and cold-start mount reliability",
+        "Built-in GitHub Releases updater with pure-Rust SHA-256 verification and optional 24h startup check (issue #12)",
+        "Toggleable corner photo download button (issue #13) and sidebar Following button above Home (issue #10)",
+        "Smart on-screen audio detection, EarTrumpet-friendly stateful Windows Core Audio controller, Mute IG-Now audio with live peak meter, and Match IG / Dark Graphite / AMOLED Black appearance modes (issue #14)"
+      ],
+      "documents": {
+        "releaseNotes": "RELEASE_NOTES.md",
+        "changelog": "CHANGELOG.md"
+      },
+      "localBinaries": "releases/versions/v2.5.6/binaries/"
+    },
     {
       "version": "2.5.5",
       "tag": "v2.5.5",
       "date": "2026-12-20",
-      "status": "current",
+      "status": "published",
       "releaseUrl": "https://github.com/benedictusrey/IG-Now/releases/tag/v2.5.5",
       "highlights": [
         "Tray Places Following shortcut (issue #10) navigating to https://www.instagram.com/?variant=following across Tauri and Electron-for-Linux",
