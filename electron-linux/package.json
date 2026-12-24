@@ -1,6 +1,6 @@
 {
   "name": "ig-now-electron-linux",
-  "version": "2.5.5",
+  "version": "2.5.6",
   "description": "IG-Now Electron-for-Linux desktop client reusing ../frontend/",
   "private": true,
   "main": "main.js",

@@ -48,6 +48,13 @@ const REMOTE_COMMANDS = new Set([
   "open_downloader_window",
   "submit_downloader_probe",
   "adjust_zoom",
+  "get_settings",
+  "update_settings",
+  "window_control",
+  "check_for_updates",
+  "download_update",
+  "restart_app",
+  "get_audio_status",
 ]);
 
 const DOWNLOADER_COMMANDS = new Set([
@@ -270,6 +277,16 @@ function getAutostartExecCommand() {
   return backend.buildAutostartExecCommand(app.isPackaged, process.execPath, __dirname, process.env);
 }
 
+function loadInitialSettingsSync() {
+  try {
+    const raw = fs.readFileSync(path.join(app.getPath("userData"), "settings.json"), "utf8");
+    return backend.sanitizeSettings(JSON.parse(raw));
+  } catch {
+    return backend.sanitizeSettings(null);
+  }
+}
+
+let cachedSettings = null;
 let instagramZoomFactor = 1;
 let downloaderZoomFactor = 1;
 
@@ -511,6 +528,23 @@ function buildTrayMenu() {
     },
     { type: "separator" },
     {
+      label: "Settings...",
+      click: () => {
+        if (openInstagramWindow()) {
+          evalInInstagram("if (window.__ignowOpenSettings) window.__ignowOpenSettings();");
+        }
+      },
+    },
+    {
+      label: "Check for Updates...",
+      click: () => {
+        if (openInstagramWindow()) {
+          evalInInstagram("if (window.__ignowOpenSettings) window.__ignowOpenSettings({ checkUpdates: true });");
+        }
+      },
+    },
+    { type: "separator" },
+    {
       label: "About IG-Now",
       click: () => {
         if (openInstagramWindow()) {
@@ -646,8 +680,10 @@ function createInstagramWindow(startMinimized = false) {
     wayland ? 0 : cachedChromeOverhead.overheadH
   );
 
+  if (!cachedSettings) cachedSettings = loadInitialSettingsSync();
   const winOptions = {
     title: "IG-Now",
+    frame: !cachedSettings.borderlessTitlebar,
     width: frame.width,
     height: frame.height,
     minWidth: frame.minWidth,
@@ -672,6 +708,7 @@ function createInstagramWindow(startMinimized = false) {
 
   instagramWin = new BrowserWindow(winOptions);
   instagramWin.setMenuBarVisibility(false);
+  instagramWin.webContents.setAudioMuted(Boolean(cachedSettings.muteAppAudio));
 
   const applyInitialFit = scheduleChromeFit(
     instagramWin,
@@ -1393,6 +1430,97 @@ async function handleIpcCommand(event, command, args = {}) {
         fromIg ? "instagram" : "downloader",
         true
       );
+    case "get_settings": {
+      const value = await backend.rpc("get_settings", { configDir: app.getPath("userData") });
+      cachedSettings = value;
+      return value;
+    }
+    case "update_settings": {
+      const prev = cachedSettings || loadInitialSettingsSync();
+      const next = backend.sanitizeSettings(
+        await backend.rpc("update_settings", {
+          configDir: app.getPath("userData"),
+          patch: args.patch || {},
+        })
+      );
+      cachedSettings = next;
+      if (prev.muteAppAudio !== next.muteAppAudio && instagramWin && !instagramWin.isDestroyed()) {
+        instagramWin.webContents.setAudioMuted(next.muteAppAudio);
+      }
+      const requiresRestart = prev.borderlessTitlebar !== next.borderlessTitlebar;
+      const uiChanged =
+        JSON.stringify({ ...prev, lastUpdateCheckAt: 0 }) !==
+        JSON.stringify({ ...next, lastUpdateCheckAt: 0 });
+      if (uiChanged) {
+        evalInInstagram(
+          `window.__IG_SETTINGS__=${JSON.stringify(next)};if(window.__ignowApplySettings)window.__ignowApplySettings(window.__IG_SETTINGS__);`
+        );
+      }
+      return { settings: next, requiresRestart };
+    }
+    case "window_control": {
+      const win = fromIg ? instagramWin : downloaderWin;
+      if (!win || win.isDestroyed()) return null;
+      const act = String(args.action || "").trim().toLowerCase();
+      if (act === "minimize") {
+        win.minimize();
+        return { maximized: win.isMaximized() };
+      } else if (act === "toggle_maximize" || act === "maximize") {
+        if (win.isMaximized()) win.unmaximize();
+        else win.maximize();
+        return { maximized: win.isMaximized() };
+      } else if (act === "is_maximized") {
+        return { maximized: win.isMaximized() };
+      } else if (act === "close") {
+        if (fromIg) {
+          evalInInstagram("if (window.__onWindowHidden) window.__onWindowHidden();");
+          win.hide();
+        } else {
+          win.close();
+        }
+      }
+      return { maximized: win.isMaximized() };
+    }
+    case "check_for_updates":
+      return backend.rpc("check_for_updates", { currentVersion: APP_VERSION }, 30000);
+    case "download_update": {
+      const updatesDir = path.join(getDownloadsBaseDir(), "Updates");
+      const downloaded = await backend.rpc(
+        "download_update",
+        {
+          assetUrl: String(args.assetUrl || ""),
+          assetName: String(args.assetName || ""),
+          expectedSha256: args.expectedSha256 || null,
+          checksumsUrl: args.checksumsUrl || null,
+          updatesDir,
+        },
+        320000
+      );
+      if (downloaded?.path) {
+        await shell.openPath(downloaded.path).catch(() => {});
+      }
+      return downloaded;
+    }
+    case "restart_app":
+      isQuitting = true;
+      app.relaunch();
+      app.exit(0);
+      return null;
+    case "get_audio_status": {
+      const muted = Boolean(
+        instagramWin && !instagramWin.isDestroyed() && instagramWin.webContents.isAudioMuted()
+      );
+      const userMuted = Boolean(cachedSettings?.muteAppAudio);
+      return {
+        supported: true,
+        muted: muted || userMuted,
+        userMuted,
+        hiddenMuted: false,
+        volume: 1,
+        peak: 0,
+        activeSessions: instagramWin && !instagramWin.isDestroyed() ? 1 : 0,
+      };
+    }
     default:
       throw new Error(`Unknown command: ${command}`);
   }
@@ -1403,8 +1531,10 @@ function registerIpcHandlers() {
     const frameUrl = event.senderFrame?.url || "";
     const fromIg = instagramWin && !instagramWin.isDestroyed() && event.sender === instagramWin.webContents;
     if (fromIg && isInstagramOrigin(frameUrl)) {
+      if (!cachedSettings) cachedSettings = loadInitialSettingsSync();
       event.returnValue = {
         ...getInitScripts(),
+        settings: cachedSettings,
         disableBackdropBlur: backend.shouldDisableGpuCompositing(process.platform, process.argv),
       };
     } else {

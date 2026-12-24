@@ -444,8 +444,38 @@ function getLinuxStartupSwitches(platform = process.platform, argv = process.arg
   return switches;
 }
 
+const DEFAULT_SETTINGS = {
+  borderlessTitlebar: false,
+  showImageDownloadButton: true,
+  showSidebarFollowingButton: true,
+  muteReelsByDefault: false,
+  muteAppAudio: false,
+  appearance: "match",
+  autoCheckUpdates: true,
+  lastUpdateCheckAt: 0,
+};
+
+function sanitizeSettings(raw) {
+  const src = raw && typeof raw === "object" ? raw : {};
+  const appRaw = typeof src.appearance === "string" ? src.appearance.trim().toLowerCase() : "";
+  const appearance = appRaw === "graphite" || appRaw === "amoled" ? appRaw : "match";
+  const ts = Number(src.lastUpdateCheckAt);
+  return {
+    borderlessTitlebar: typeof src.borderlessTitlebar === "boolean" ? src.borderlessTitlebar : DEFAULT_SETTINGS.borderlessTitlebar,
+    showImageDownloadButton: typeof src.showImageDownloadButton === "boolean" ? src.showImageDownloadButton : DEFAULT_SETTINGS.showImageDownloadButton,
+    showSidebarFollowingButton: typeof src.showSidebarFollowingButton === "boolean" ? src.showSidebarFollowingButton : DEFAULT_SETTINGS.showSidebarFollowingButton,
+    muteReelsByDefault: typeof src.muteReelsByDefault === "boolean" ? src.muteReelsByDefault : DEFAULT_SETTINGS.muteReelsByDefault,
+    muteAppAudio: typeof src.muteAppAudio === "boolean" ? src.muteAppAudio : DEFAULT_SETTINGS.muteAppAudio,
+    appearance,
+    autoCheckUpdates: typeof src.autoCheckUpdates === "boolean" ? src.autoCheckUpdates : DEFAULT_SETTINGS.autoCheckUpdates,
+    lastUpdateCheckAt: Number.isFinite(ts) && ts >= 0 ? Math.floor(ts) : 0,
+  };
+}
+
 module.exports = {
   DEFAULT_UA,
+  DEFAULT_SETTINGS,
+  sanitizeSettings,
   RustBackendClient,
   rpc,
   shutdown,

@@ -54,7 +54,10 @@ enum MenuRow {
 ///                    Copy page URL / Open page in browser / ─ /
 ///                    Compact memory and cache / Test message notification /
 ///                    Developer tools / ─ / Launch on Startup)
-///   How to IG-Now ▸ (seven concise gesture & shortcut hints)
+///   How to IG-Now ▸ (eight concise gesture & shortcut hints)
+///   ──────────────────
+///   Settings...
+///   Check for Updates...
 ///   ──────────────────
 ///   About IG-Now
 ///   ──────────────────
@@ -154,6 +157,9 @@ const MENU_LAYOUT: &[MenuRow] = &[
         ],
     ),
     MenuRow::Separator,
+    MenuRow::Item("open_settings", "Settings..."),
+    MenuRow::Item("check_updates", "Check for Updates..."),
+    MenuRow::Separator,
     MenuRow::Item("about", "About IG-Now"),
     MenuRow::Separator,
     MenuRow::Item("quit", "Quit IG-Now"),
@@ -184,6 +190,8 @@ const HANDLED_MENU_IDS: &[&str] = &[
     "copy_url",
     "open_browser",
     "cobalt_guide",
+    "open_settings",
+    "check_updates",
     "test_notification",
     "autostart",
     "about",
@@ -760,6 +768,18 @@ pub fn setup_tray(app: &AppHandle) -> Result<(), Box<dyn Error>> {
                     }
                 });
             }
+            "open_settings" => {
+                if let Some(window) = open_instagram_window(app) {
+                    let _ = window.eval("if (window.__ignowOpenSettings) window.__ignowOpenSettings();");
+                }
+            }
+            "check_updates" => {
+                if let Some(window) = open_instagram_window(app) {
+                    let _ = window.eval(
+                        "if (window.__ignowOpenSettings) window.__ignowOpenSettings({ checkUpdates: true });",
+                    );
+                }
+            }
             "test_notification" => {
                 if let Err(error) = crate::notifications::test_message_notification(app.clone()) {
                     eprintln!("[IG-Now] Notification test failed: {error}");
@@ -875,6 +895,9 @@ mod menu_tests {
                 Some("View"),
                 Some("Tools"),
                 Some("How to IG-Now"),
+                None,
+                Some("Settings..."),
+                Some("Check for Updates..."),
                 None,
                 Some("About IG-Now"),
                 None,
@@ -1131,5 +1154,34 @@ mod menu_tests {
             .and_then(|r| label_of(r));
         assert_eq!(following_label, Some("Following"));
         assert!(HANDLED_MENU_IDS.contains(&"ig_following"));
+    }
+
+    #[test]
+    fn settings_and_updates_are_top_level_menu_items() {
+        let top_ids: Vec<_> = MENU_LAYOUT.iter().filter_map(|r| id_of(r)).collect();
+        let how_to_idx = top_ids
+            .iter()
+            .position(|id| *id == "how_to")
+            .expect("how_to");
+        let settings_idx = top_ids
+            .iter()
+            .position(|id| *id == "open_settings")
+            .expect("open_settings must be top-level");
+        let updates_idx = top_ids
+            .iter()
+            .position(|id| *id == "check_updates")
+            .expect("check_updates must be top-level");
+        let about_idx = top_ids.iter().position(|id| *id == "about").expect("about");
+        assert!(how_to_idx < settings_idx && settings_idx < updates_idx && updates_idx < about_idx);
+
+        let tools = MENU_LAYOUT
+            .iter()
+            .find_map(|row| match row {
+                MenuRow::Submenu("tools", _, rows) => Some(*rows),
+                _ => None,
+            })
+            .expect("tools submenu present");
+        assert!(!tools.iter().any(|r| id_of(r) == Some("open_settings")));
+        assert!(!tools.iter().any(|r| id_of(r) == Some("check_updates")));
     }
 }

@@ -10,10 +10,27 @@
 
   const invoke = window.__TAURI__?.core?.invoke;
   const mediaCacheMap = new Map();
+  const DEFAULT_SETTINGS = {
+    borderlessTitlebar: false,
+    showImageDownloadButton: true,
+    showSidebarFollowingButton: true,
+    muteReelsByDefault: false,
+    muteAppAudio: false,
+    appearance: "match",
+    autoCheckUpdates: true,
+    lastUpdateCheckAt: 0
+  };
+  const initialSettings = {
+    ...DEFAULT_SETTINGS,
+    ...(window.__IG_SETTINGS__ && typeof window.__IG_SETTINGS__ === "object" ? window.__IG_SETTINGS__ : {})
+  };
   const state = {
     menu: null,
     toast: null,
     viewer: null,
+    settingsModal: null,
+    settings: initialSettings,
+    userAudioPreference: initialSettings.muteReelsByDefault ? "muted" : "auto",
     activeVideo: null,
     videoAudioUnlocked: false,
     // True while IG-Now itself is assigning `video.muted` — the volumechange
@@ -602,7 +619,7 @@
       position: absolute !important;
       right: 12px !important;
       bottom: 12px !important;
-      z-index: 2147483646 !important;
+      z-index: 2147483642 !important;
       display: inline-flex !important;
       align-items: center !important;
       justify-content: center !important;
@@ -988,7 +1005,403 @@
       backdrop-filter: none !important;
       -webkit-backdrop-filter: none !important;
       background: rgba(0, 0, 0, 0.9) !important;
+    }
+    .ignow-settings-modal {
+      backdrop-filter: none !important;
+      -webkit-backdrop-filter: none !important;
+      background: rgba(0, 0, 0, 0.9) !important;
     }` : ""}
+
+    html.ignow-hide-image-dl .ignow-image-download-btn {
+      display: none !important;
+    }
+
+    html[data-ignow-appearance="graphite"] body,
+    html[data-ignow-appearance="graphite"] main,
+    html[data-ignow-appearance="graphite"] [role="navigation"] {
+      background-color: #16171a !important;
+    }
+    html[data-ignow-appearance="graphite"] .ignow-media-menu,
+    html[data-ignow-appearance="graphite"] .ignow-settings-panel {
+      background: #1b1d22;
+      border-color: rgba(255, 255, 255, 0.14);
+    }
+
+    html[data-ignow-appearance="amoled"] body,
+    html[data-ignow-appearance="amoled"] main,
+    html[data-ignow-appearance="amoled"] [role="navigation"] {
+      background-color: #000 !important;
+    }
+    html[data-ignow-appearance="amoled"] .ignow-media-menu,
+    html[data-ignow-appearance="amoled"] .ignow-settings-panel {
+      background: #050506;
+      border-color: rgba(255, 255, 255, 0.18);
+    }
+
+    .ignow-sidebar-following {
+      display: flex;
+      align-items: center;
+      gap: 16px;
+      width: 100%;
+      min-height: 44px;
+      margin: 2px 0;
+      padding: 10px 12px;
+      border: 0;
+      border-radius: 8px;
+      background: transparent;
+      color: inherit;
+      font: 400 15px/20px -apple-system, BlinkMacSystemFont, "Segoe UI", Arial, sans-serif;
+      text-align: left;
+      cursor: pointer;
+      transition: background-color 140ms cubic-bezier(0.23, 1, 0.32, 1);
+    }
+    .ignow-sidebar-following:hover {
+      background: rgba(128, 128, 128, 0.14);
+    }
+    .ignow-sidebar-following:focus-visible {
+      outline: 2px solid #4a90ff;
+      outline-offset: -2px;
+    }
+    .ignow-sidebar-following__icon {
+      width: 24px;
+      height: 24px;
+      flex: 0 0 24px;
+    }
+    .ignow-sidebar-following--compact {
+      justify-content: center;
+      gap: 0;
+      padding: 10px 0;
+    }
+    .ignow-sidebar-following--compact .ignow-sidebar-following__label {
+      display: none;
+    }
+
+    html.ignow-borderless .ignow-media-viewer {
+      padding-top: 44px;
+    }
+
+    #ignow-titlebar-overlay,
+    #ignow-titlebar-overlay * {
+      box-sizing: border-box;
+    }
+    #ignow-titlebar-overlay {
+      position: fixed;
+      top: 0;
+      left: 0;
+      right: 0;
+      height: 32px;
+      z-index: 2147483647;
+      display: flex;
+      align-items: stretch;
+      justify-content: flex-end;
+      pointer-events: none;
+      font: 12px/1 "Segoe UI", -apple-system, BlinkMacSystemFont, sans-serif;
+    }
+    #ignow-titlebar-overlay .ignow-titlebar-drag {
+      flex: 1 1 auto;
+      height: 12px;
+      pointer-events: auto;
+      -webkit-app-region: drag;
+      cursor: default;
+    }
+    #ignow-titlebar-overlay .ignow-titlebar-controls {
+      display: inline-flex;
+      align-items: stretch;
+      height: 32px;
+      pointer-events: auto;
+      -webkit-app-region: no-drag;
+      background: rgba(20, 20, 24, 0.88);
+      ${window.__ignowDisableBackdropBlur ? "" : "backdrop-filter: blur(8px);"}
+      border-bottom-left-radius: 10px;
+      border-left: 1px solid rgba(255, 255, 255, 0.14);
+      border-bottom: 1px solid rgba(255, 255, 255, 0.14);
+      box-shadow: 0 4px 16px rgba(0, 0, 0, 0.28);
+      overflow: hidden;
+    }
+    #ignow-titlebar-overlay[data-theme="light"] .ignow-titlebar-controls {
+      background: rgba(248, 249, 251, 0.92);
+      border-color: rgba(0, 0, 0, 0.14);
+      box-shadow: 0 4px 16px rgba(0, 0, 0, 0.12);
+      color: #141417;
+    }
+    #ignow-titlebar-overlay .ignow-titlebar-btn {
+      width: 44px;
+      height: 32px;
+      padding: 0;
+      border: 0;
+      background: transparent;
+      color: #f5f5f5;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      cursor: pointer;
+      transition: background-color 120ms cubic-bezier(0.23, 1, 0.32, 1);
+    }
+    #ignow-titlebar-overlay .ignow-titlebar-btn svg {
+      width: 12px;
+      height: 12px;
+      display: block;
+      pointer-events: none;
+    }
+    #ignow-titlebar-overlay[data-theme="light"] .ignow-titlebar-btn {
+      color: #141417;
+    }
+    #ignow-titlebar-overlay .ignow-titlebar-btn:hover {
+      background: rgba(255, 255, 255, 0.14);
+    }
+    #ignow-titlebar-overlay .ignow-titlebar-btn:active {
+      background: rgba(255, 255, 255, 0.22);
+    }
+    #ignow-titlebar-overlay[data-theme="light"] .ignow-titlebar-btn:hover {
+      background: rgba(0, 0, 0, 0.08);
+    }
+    #ignow-titlebar-overlay[data-theme="light"] .ignow-titlebar-btn:active {
+      background: rgba(0, 0, 0, 0.16);
+    }
+    #ignow-titlebar-overlay .ignow-titlebar-btn--close:hover {
+      background: #e11d48;
+      color: #fff;
+    }
+    #ignow-titlebar-overlay .ignow-titlebar-btn--close:active {
+      background: #be123c;
+      color: #fff;
+    }
+    #ignow-titlebar-overlay .ignow-titlebar-btn:focus-visible {
+      outline: 2px solid #4a90ff;
+      outline-offset: -2px;
+    }
+
+    .ignow-settings-modal,
+    .ignow-settings-modal * {
+      box-sizing: border-box;
+    }
+    .ignow-settings-modal {
+      position: fixed;
+      inset: 0;
+      z-index: 2147483647;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      padding: 20px;
+      background: rgba(0, 0, 0, 0.72);
+      backdrop-filter: blur(10px);
+      font: 13px/1.45 -apple-system, BlinkMacSystemFont, "Segoe UI", Arial, sans-serif;
+    }
+    .ignow-settings-panel {
+      width: min(500px, 95vw);
+      max-height: min(86vh, 720px);
+      overflow-y: auto;
+      border-radius: 16px;
+      border: 1px solid rgba(255, 255, 255, 0.15);
+      background: #141418;
+      color: #f5f5f5;
+      box-shadow: 0 24px 64px rgba(0, 0, 0, 0.6);
+      padding: 18px 20px 20px;
+    }
+    .ignow-settings-head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      margin-bottom: 14px;
+    }
+    .ignow-settings-title {
+      margin: 0;
+      font-size: 16px;
+      font-weight: 700;
+      letter-spacing: -0.01em;
+    }
+    .ignow-settings-close {
+      width: 30px;
+      height: 30px;
+      border: 0;
+      border-radius: 8px;
+      background: rgba(255, 255, 255, 0.08);
+      color: #f5f5f5;
+      font-size: 18px;
+      line-height: 1;
+      cursor: pointer;
+      transition: background-color 140ms cubic-bezier(0.23, 1, 0.32, 1), transform 140ms cubic-bezier(0.23, 1, 0.32, 1);
+    }
+    .ignow-settings-close:hover {
+      background: rgba(255, 255, 255, 0.18);
+    }
+    .ignow-settings-close:active {
+      transform: scale(0.95);
+    }
+    .ignow-settings-group-title {
+      margin: 14px 0 4px;
+      padding-top: 12px;
+      border-top: 1px solid rgba(255, 255, 255, 0.09);
+      font-size: 12px;
+      font-weight: 600;
+      color: rgba(245, 245, 245, 0.72);
+    }
+    .ignow-settings-group-title--first {
+      margin-top: 0;
+      padding-top: 4px;
+      border-top: 0;
+    }
+    .ignow-settings-section {
+      border-top: 1px solid rgba(255, 255, 255, 0.09);
+      padding-top: 12px;
+      margin-top: 12px;
+    }
+    .ignow-settings-row {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 14px;
+      padding: 8px 0;
+    }
+    .ignow-settings-label strong {
+      display: block;
+      font-size: 13px;
+      font-weight: 600;
+      color: #f5f5f5;
+    }
+    .ignow-settings-label span {
+      display: block;
+      font-size: 11.5px;
+      color: rgba(245, 245, 245, 0.64);
+    }
+    .ignow-settings-toggle {
+      position: relative;
+      width: 40px;
+      height: 22px;
+      flex: 0 0 40px;
+      appearance: none;
+      border-radius: 999px;
+      background: rgba(255, 255, 255, 0.18);
+      cursor: pointer;
+      transition: background-color 160ms cubic-bezier(0.23, 1, 0.32, 1);
+    }
+    .ignow-settings-toggle::after {
+      content: "";
+      position: absolute;
+      top: 3px;
+      left: 3px;
+      width: 16px;
+      height: 16px;
+      border-radius: 50%;
+      background: #fff;
+      transition: transform 160ms cubic-bezier(0.23, 1, 0.32, 1);
+    }
+    .ignow-settings-toggle:checked {
+      background: #e1306c;
+    }
+    .ignow-settings-toggle:checked::after {
+      transform: translateX(18px);
+    }
+    .ignow-settings-select {
+      padding: 6px 10px;
+      border-radius: 8px;
+      border: 1px solid rgba(255, 255, 255, 0.18);
+      background: #1f2026;
+      color: #f5f5f5;
+      font: 500 12.5px/1.2 inherit;
+    }
+    .ignow-settings-btn {
+      padding: 7px 12px;
+      border: 1px solid rgba(255, 255, 255, 0.16);
+      border-radius: 8px;
+      background: rgba(255, 255, 255, 0.08);
+      color: #f5f5f5;
+      font: 600 12px/1.2 inherit;
+      cursor: pointer;
+      transition: background-color 140ms cubic-bezier(0.23, 1, 0.32, 1), transform 140ms cubic-bezier(0.23, 1, 0.32, 1);
+    }
+    .ignow-settings-btn:hover:not(:disabled) {
+      background: rgba(255, 255, 255, 0.16);
+    }
+    .ignow-settings-btn:active:not(:disabled) {
+      transform: scale(0.97);
+    }
+    .ignow-settings-btn:disabled,
+    .ignow-settings-select:disabled {
+      opacity: 0.55;
+      cursor: not-allowed;
+    }
+    .ignow-settings-btn--primary {
+      border-color: #e1306c;
+      background: #e1306c;
+      color: #fff;
+    }
+    .ignow-settings-btn--primary:hover:not(:disabled) {
+      background: #cc255f;
+    }
+    .ignow-settings-close:focus-visible,
+    .ignow-settings-toggle:focus-visible,
+    .ignow-settings-select:focus-visible,
+    .ignow-settings-btn:focus-visible {
+      outline: 2px solid #4a90ff;
+      outline-offset: 2px;
+    }
+    .ignow-settings-update-box {
+      margin-top: 8px;
+      padding: 10px 12px;
+      border-radius: 10px;
+      border: 1px solid rgba(255, 255, 255, 0.1);
+      background: rgba(255, 255, 255, 0.04);
+      font-size: 12px;
+      color: rgba(245, 245, 245, 0.85);
+    }
+    .ignow-settings-update-actions {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 8px;
+      margin-top: 8px;
+    }
+    .ignow-settings-note {
+      margin-top: 10px;
+      font-size: 11px;
+      color: rgba(245, 245, 245, 0.56);
+    }
+    .ignow-audio-status {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      margin-top: 6px;
+      padding: 8px 10px;
+      border-radius: 10px;
+      border: 1px solid rgba(255, 255, 255, 0.1);
+      background: rgba(255, 255, 255, 0.04);
+      font-size: 11.5px;
+      color: rgba(245, 245, 245, 0.84);
+      font-variant-numeric: tabular-nums;
+    }
+    .ignow-audio-status__label {
+      flex: 0 0 132px;
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      font-variant-numeric: tabular-nums;
+    }
+    .ignow-audio-meter {
+      flex: 1 1 auto;
+      height: 6px;
+      border-radius: 999px;
+      background: rgba(255, 255, 255, 0.12);
+      overflow: hidden;
+    }
+    .ignow-audio-meter__fill {
+      height: 100%;
+      width: 100%;
+      background: #4ade80;
+      transform-origin: left center;
+      transform: scaleX(0);
+      transition: transform 120ms linear;
+    }
+    @media (prefers-reduced-motion: reduce) {
+      .ignow-sidebar-following,
+      .ignow-titlebar-btn,
+      .ignow-settings-close,
+      .ignow-settings-toggle,
+      .ignow-settings-toggle::after,
+      .ignow-settings-btn,
+      .ignow-audio-meter__fill {
+        transition: none !important;
+      }
+    }
   `;
 
   function appendStyle() {
@@ -1045,7 +1458,8 @@
     return Boolean(
       state.viewer
       || state.menu
-      || elementFromTarget(target)?.closest?.(".ignow-media-menu, .ignow-media-viewer, .ignow-note-clip-modal")
+      || state.settingsModal
+      || elementFromTarget(target)?.closest?.(".ignow-media-menu, .ignow-media-viewer, .ignow-note-clip-modal, .ignow-settings-modal, #ignow-titlebar-overlay")
     );
   }
 
@@ -1676,7 +2090,7 @@
     if (!nativeBtn) return;
     const nativeMuted = readNativeButtonMuted(nativeBtn);
     if (nativeMuted !== null && nativeMuted !== desiredMuted) {
-      video.dataset.ignowNativeToggleAt = String(Date.now());
+      video.dataset.ignowAutoNativeSyncAt = String(Date.now());
       nativeBtn.click();
     }
   }
@@ -1715,7 +2129,8 @@
       if (userExplicit) {
         cancelPendingNativeMuteSync();
         markAudioUserControlled(video);
-      } else if (!desiredMuted) {
+        state.userAudioPreference = desiredMuted ? "muted" : "unmuted";
+      } else if (!desiredMuted && state.userAudioPreference !== "muted") {
         video.dataset.ignowAudioUserActivated = "";
       }
       video.dataset.ignowMutedByIgnow = desiredMuted ? "1" : "";
@@ -1738,11 +2153,22 @@
     }
   }
 
+  function shouldKeepVideoMuted(video) {
+    if (state.settings?.muteAppAudio) return true;
+    if (state.userAudioPreference === "muted") return true;
+    if (state.settings?.muteReelsByDefault && state.userAudioPreference !== "unmuted") return true;
+    if (video?.dataset?.ignowAudioUserActivated === "1" && video?.dataset?.ignowMutedByIgnow === "1") return true;
+    return false;
+  }
+
   function activateVideoAudio(video) {
     if (!(video instanceof HTMLVideoElement)) return;
     try {
       state.videoAudioUnlocked = true;
-      if (video.dataset.ignowAudioUserActivated === "1" && video.dataset.ignowMutedByIgnow === "1") return;
+      if (shouldKeepVideoMuted(video)) {
+        if (!video.muted) setVideoMuted(video, true);
+        return;
+      }
       setMediaMuteSynced(video, false, false);
     } catch (error) {
       console.warn("IG-Now could not enable video audio after the user gesture:", error);
@@ -1870,8 +2296,43 @@
     const vh = window.innerHeight || 0;
     if (rect.width <= 0 || rect.height <= 0) return null;
     if (rect.bottom <= 0 || rect.right <= 0 || rect.top >= vh || rect.left >= vw) return null;
-    if (getComputedStyle(video).visibility === "hidden") return null;
+    const cs = getComputedStyle(video);
+    if (cs.visibility === "hidden" || cs.opacity === "0") return null;
     return rect;
+  }
+
+  function isVideoActivelyOnScreen(video) {
+    const rect = videoElementRectIfOnScreen(video);
+    if (!rect) return false;
+    const vw = window.innerWidth || 0;
+    const vh = window.innerHeight || 0;
+    if (vw <= 0 || vh <= 0) return true;
+    const visW = Math.max(0, Math.min(rect.right, vw) - Math.max(rect.left, 0));
+    const visH = Math.max(0, Math.min(rect.bottom, vh) - Math.max(rect.top, 0));
+    const visArea = visW * visH;
+    const totalArea = rect.width * rect.height;
+    return visH >= 180 || (totalArea > 0 && visArea / totalArea >= 0.35);
+  }
+
+  function findActiveOnScreenVideo() {
+    const videos = document.querySelectorAll("video");
+    let best = null;
+    let bestArea = 0;
+    const vw = window.innerWidth || 0;
+    const vh = window.innerHeight || 0;
+    for (let i = 0; i < videos.length; i += 1) {
+      const v = videos[i];
+      if (!v.isConnected || v.paused || isSearchCardVideo(v) || !isVideoActivelyOnScreen(v)) continue;
+      const r = v.getBoundingClientRect();
+      const visW = vw > 0 ? Math.max(0, Math.min(r.right, vw) - Math.max(r.left, 0)) : r.width;
+      const visH = vh > 0 ? Math.max(0, Math.min(r.bottom, vh) - Math.max(r.top, 0)) : r.height;
+      const area = visW * visH;
+      if (area > bestArea) {
+        bestArea = area;
+        best = v;
+      }
+    }
+    return best;
   }
 
   function isVideoOnScreen(video) {
@@ -4314,6 +4775,9 @@
         && fwdBtn.nextElementSibling === backBtn
         && dlBtn.nextElementSibling === fwdBtn) {
         updateSidebarBackButtonState();
+        if (state.settings?.showSidebarFollowingButton && !document.querySelector(".ignow-sidebar-following")) {
+          installSidebarFollowingButton(null, backBtn.classList.contains("ignow-sidebar-back--compact"));
+        }
         return backBtn;
       }
     }
@@ -4351,6 +4815,7 @@
       const refColorEl = labelNodes.find(el => getComputedStyle(el).color) || moreInfo.control;
       applySidebarButtonsColor([dlBtn, fwdBtn, backBtn], refColorEl);
       updateSidebarBackButtonState();
+      installSidebarFollowingButton(sidebar, compact);
       return backBtn;
     }
 
@@ -4369,10 +4834,612 @@
       setSidebarButtonsCompact(dlBtn, fwdBtn, backBtn, compact);
       applySidebarButtonsColor([dlBtn, fwdBtn, backBtn], null);
       updateSidebarBackButtonState();
+      installSidebarFollowingButton(sidebar, compact);
       return backBtn;
     }
+    installSidebarFollowingButton(sidebar, false);
     return null;
   }
+
+  function findSidebarHomeRow(sidebar) {
+    const scope = sidebar || findSidebarContainer();
+    if (!scope) return null;
+    const links = Array.from(scope.querySelectorAll("a[href]"));
+    const home = links.find(a => {
+      if (a.closest(".ignow-sidebar-following, .ignow-sidebar-back, .ignow-sidebar-forward, .ignow-sidebar-downloader")) return false;
+      try {
+        const u = new URL(a.getAttribute("href") || "", window.location.href);
+        if (u.pathname !== "/" || u.searchParams.get("variant") === "following") return false;
+      } catch {
+        return false;
+      }
+      const aria = `${a.getAttribute("aria-label") || ""} ${a.querySelector("svg[aria-label]")?.getAttribute("aria-label") || ""} ${a.querySelector("svg title")?.textContent || ""} ${a.textContent || ""}`;
+      return !/instagram/i.test(aria) || /home/i.test(aria);
+    });
+    if (!home) return null;
+    let row = home;
+    while (row.parentElement && row.parentElement !== scope && row.parentElement.children.length === 1) {
+      row = row.parentElement;
+    }
+    return { row, control: home };
+  }
+
+  function installSidebarFollowingButton(sidebar, compactHint = false) {
+    const existing = document.querySelector(".ignow-sidebar-following");
+    if (!state.settings?.showSidebarFollowingButton) {
+      existing?.remove();
+      return null;
+    }
+    const homeInfo = findSidebarHomeRow(sidebar);
+    if (!homeInfo || !homeInfo.row.parentElement) return existing || null;
+    let btn = existing;
+    if (!btn) {
+      btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = "ignow-sidebar-following";
+      btn.setAttribute("aria-label", "Following");
+      btn.title = "Following feed";
+      btn.innerHTML =
+        '<svg class="ignow-sidebar-following__icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">' +
+        '<path d="M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2"></path>' +
+        '<circle cx="9" cy="7" r="4"></circle>' +
+        '<path d="M22 21v-2a4 4 0 0 0-3-3.87"></path>' +
+        '<path d="M16 3.13a4 4 0 0 1 0 7.75"></path></svg>' +
+        '<span class="ignow-sidebar-following__label">Following</span>';
+      btn.addEventListener("click", event => {
+        event.preventDefault();
+        event.stopPropagation();
+        window.location.href = "https://www.instagram.com/?variant=following";
+      });
+    }
+    if (btn.nextElementSibling !== homeInfo.row) {
+      homeInfo.row.parentElement.insertBefore(btn, homeInfo.row);
+    }
+    const homeRect = homeInfo.control.getBoundingClientRect();
+    const compact = Boolean(compactHint) || (homeRect.width > 0 && homeRect.width < 90);
+    btn.classList.toggle("ignow-sidebar-following--compact", compact);
+    applySidebarButtonsColor([btn], homeInfo.control);
+    return btn;
+  }
+
+  let settingsDomHooked = false;
+  let titlebarResizeHooked = false;
+  let titlebarResizeRaf = 0;
+
+  function applySettingsClasses() {
+    const docEl = document.documentElement;
+    if (!docEl) return;
+    docEl.classList.toggle("ignow-hide-image-dl", !state.settings.showImageDownloadButton);
+    docEl.classList.toggle("ignow-borderless", Boolean(state.settings.borderlessTitlebar));
+    docEl.setAttribute("data-ignow-appearance", state.settings.appearance || "match");
+    if (!state.settings.showImageDownloadButton) {
+      document.querySelectorAll(".ignow-image-download-btn").forEach(btn => btn.remove());
+    }
+    if (!document.body && !settingsDomHooked) {
+      settingsDomHooked = true;
+      document.addEventListener("DOMContentLoaded", () => {
+        settingsDomHooked = false;
+        applySettingsClasses();
+      }, { once: true });
+    }
+    syncTitlebarOverlay();
+    installSidebarFollowingButton(findSidebarContainer(), false);
+  }
+
+  function titlebarSvgIcon(kind) {
+    if (kind === "minimize") {
+      return '<svg viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="1.2" aria-hidden="true"><line x1="2" y1="6.5" x2="10" y2="6.5"/></svg>';
+    }
+    if (kind === "restore") {
+      return '<svg viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="1.15" aria-hidden="true"><rect x="2" y="3.5" width="6.5" height="6.5" rx="0.6"/><path d="M4 3.5V2.3a.3.3 0 0 1 .3-.3h5.4a.3.3 0 0 1 .3.3v5.4a.3.3 0 0 1-.3.3H8.5"/></svg>';
+    }
+    if (kind === "maximize") {
+      return '<svg viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="1.2" aria-hidden="true"><rect x="2" y="2" width="8" height="8" rx="0.6"/></svg>';
+    }
+    return '<svg viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="1.2" stroke-linecap="round" aria-hidden="true"><line x1="2.2" y1="2.2" x2="9.8" y2="9.8"/><line x1="9.8" y1="2.2" x2="2.2" y2="9.8"/></svg>';
+  }
+
+  function setTitlebarMaximizeState(bar, maximized) {
+    const maxBtn = bar?.querySelector?.("[data-action='toggle_maximize']");
+    if (!maxBtn) return;
+    const isMax = Boolean(maximized);
+    maxBtn.dataset.maximized = String(isMax);
+    const label = isMax ? "Restore window" : "Maximize window";
+    maxBtn.setAttribute("aria-label", label);
+    maxBtn.title = label;
+    maxBtn.innerHTML = titlebarSvgIcon(isMax ? "restore" : "maximize");
+  }
+
+  function queryTitlebarMaximizeState(bar) {
+    const invoke = getInvoke();
+    if (!invoke || !bar) return;
+    invoke("window_control", { action: "is_maximized" })
+      .then(res => {
+        if (typeof res?.maximized === "boolean") setTitlebarMaximizeState(bar, res.maximized);
+      })
+      .catch(() => {});
+  }
+
+  function syncTitlebarOverlay() {
+    const existing = document.getElementById("ignow-titlebar-overlay");
+    if (!state.settings?.borderlessTitlebar) {
+      existing?.remove();
+      document.documentElement?.classList?.remove("ignow-borderless");
+      return;
+    }
+    document.documentElement?.classList?.add("ignow-borderless");
+    let bar = existing;
+    if (!bar && document.body) {
+      bar = document.createElement("div");
+      bar.id = "ignow-titlebar-overlay";
+      const drag = document.createElement("div");
+      drag.className = "ignow-titlebar-drag";
+      drag.setAttribute("data-tauri-drag-region", "");
+      drag.addEventListener("mousedown", event => {
+        if (event.button === 0 && event.detail === 1) {
+          getInvoke()?.("window_control", { action: "drag" }).catch(() => {});
+        }
+      });
+      drag.addEventListener("dblclick", () => {
+        getInvoke()?.("window_control", { action: "toggle_maximize" })
+          .then(res => {
+            if (typeof res?.maximized === "boolean") setTitlebarMaximizeState(bar, res.maximized);
+          })
+          .catch(() => {});
+      });
+
+      const controls = document.createElement("div");
+      controls.className = "ignow-titlebar-controls";
+      const makeBtn = (action, iconKind, label, extraClass = "") => {
+        const b = document.createElement("button");
+        b.type = "button";
+        b.className = `ignow-titlebar-btn ${extraClass}`.trim();
+        b.dataset.action = action;
+        b.innerHTML = titlebarSvgIcon(iconKind);
+        b.setAttribute("aria-label", label);
+        b.title = label;
+        b.addEventListener("click", event => {
+          event.preventDefault();
+          event.stopPropagation();
+          const invoke = getInvoke();
+          if (!invoke) return;
+          invoke("window_control", { action })
+            .then(res => {
+              if (action === "toggle_maximize" && typeof res?.maximized === "boolean") {
+                setTitlebarMaximizeState(bar, res.maximized);
+              }
+            })
+            .catch(() => {});
+        });
+        return b;
+      };
+      const maxBtn = makeBtn("toggle_maximize", "maximize", "Maximize window");
+      maxBtn.dataset.maximized = "false";
+      controls.append(
+        makeBtn("minimize", "minimize", "Minimize"),
+        maxBtn,
+        makeBtn("close", "close", "Hide to tray", "ignow-titlebar-btn--close")
+      );
+      bar.append(drag, controls);
+      document.body.appendChild(bar);
+      queryTitlebarMaximizeState(bar);
+    }
+    if (!titlebarResizeHooked) {
+      titlebarResizeHooked = true;
+      window.addEventListener("resize", () => {
+        if (titlebarResizeRaf) return;
+        titlebarResizeRaf = requestAnimationFrame(() => {
+          titlebarResizeRaf = 0;
+          const activeBar = document.getElementById("ignow-titlebar-overlay");
+          if (activeBar && state.settings?.borderlessTitlebar) queryTitlebarMaximizeState(activeBar);
+        });
+      }, { passive: true });
+    }
+    if (bar) {
+      const parseOpaqueBg = el => {
+        if (!el) return null;
+        const m = (getComputedStyle(el).backgroundColor || "").match(/rgba?\((\d+),\s*(\d+),\s*(\d+)(?:,\s*([0-9.]+))?\)/);
+        if (!m) return null;
+        if (m[4] !== undefined && Number(m[4]) <= 0.05) return null;
+        return (Number(m[1]) + Number(m[2]) + Number(m[3])) / 3;
+      };
+      const lum = parseOpaqueBg(document.body) ?? parseOpaqueBg(document.documentElement);
+      bar.setAttribute("data-theme", lum !== null && lum > 160 ? "light" : "dark");
+    }
+  }
+
+  function closeSettingsModal() {
+    const current = state.settingsModal;
+    if (!current) return;
+    if (current.audioTimer !== null && current.audioTimer !== undefined) {
+      window.clearInterval(current.audioTimer);
+    }
+    current.overlay.remove();
+    state.settingsModal = null;
+    const prev = current.previousFocus;
+    if (prev && typeof prev.focus === "function" && prev.isConnected) {
+      try { prev.focus({ preventScroll: true }); } catch {
+        try { prev.focus(); } catch {}
+      }
+    }
+  }
+
+  async function saveSettingsPatch(patch) {
+    const invoke = getInvoke();
+    const prevSettings = state.settings;
+    const prevAudioPref = state.userAudioPreference;
+    state.settings = { ...state.settings, ...patch };
+    if (typeof patch.muteReelsByDefault === "boolean") {
+      if (patch.muteReelsByDefault) {
+        state.userAudioPreference = "muted";
+        document.querySelectorAll("video").forEach(v => {
+          if (!v.paused) setMediaMuteSynced(v, true, false);
+        });
+      } else if (state.userAudioPreference === "muted") {
+        state.userAudioPreference = "auto";
+      }
+    }
+    const mutedByThisPatch = [];
+    if (typeof patch.muteAppAudio === "boolean") {
+      if (patch.muteAppAudio) {
+        document.querySelectorAll("video").forEach(v => {
+          if (!v.muted) {
+            mutedByThisPatch.push(v);
+            setVideoMuted(v, true);
+          }
+        });
+      } else if (!state.settings.muteReelsByDefault && state.userAudioPreference !== "muted") {
+        document.querySelectorAll("video").forEach(v => {
+          if (!v.paused && isWindowForeground() && v.muted && v.dataset.ignowMutedByIgnow !== "1") {
+            setMediaMuteSynced(v, false, false);
+          }
+        });
+      }
+    }
+    applySettingsClasses();
+    if (!invoke) return { settings: state.settings, requiresRestart: false };
+    try {
+      const res = await invoke("update_settings", { patch });
+      if (res?.settings) {
+        state.settings = { ...DEFAULT_SETTINGS, ...res.settings };
+        applySettingsClasses();
+      }
+      return res || { settings: state.settings, requiresRestart: false };
+    } catch (err) {
+      state.settings = prevSettings;
+      state.userAudioPreference = prevAudioPref;
+      mutedByThisPatch.forEach(v => { if (v.isConnected) setVideoMuted(v, false); });
+      applySettingsClasses();
+      throw err;
+    }
+  }
+
+  function openSettingsModal(opts = {}) {
+    closeMenu(false);
+    closeSettingsModal();
+    const previousFocus = document.activeElement;
+    const overlay = document.createElement("div");
+    overlay.className = "ignow-settings-modal";
+    overlay.setAttribute("role", "dialog");
+    overlay.setAttribute("aria-modal", "true");
+    overlay.setAttribute("aria-label", "IG-Now Settings");
+
+    const panel = document.createElement("section");
+    panel.className = "ignow-settings-panel";
+
+    const head = document.createElement("div");
+    head.className = "ignow-settings-head";
+    const title = document.createElement("h2");
+    title.className = "ignow-settings-title";
+    title.textContent = "IG-Now Settings";
+    const closeBtn = document.createElement("button");
+    closeBtn.type = "button";
+    closeBtn.className = "ignow-settings-close";
+    closeBtn.textContent = "\u00d7";
+    closeBtn.setAttribute("aria-label", "Close settings");
+    closeBtn.addEventListener("click", closeSettingsModal);
+    head.append(title, closeBtn);
+    panel.appendChild(head);
+
+    const restartRow = document.createElement("div");
+    restartRow.className = "ignow-settings-update-box";
+    restartRow.style.display = "none";
+    const restartMsg = document.createElement("div");
+    restartMsg.textContent = "Restart IG-Now to apply the title bar change.";
+    const restartBtn = document.createElement("button");
+    restartBtn.type = "button";
+    restartBtn.className = "ignow-settings-btn ignow-settings-btn--primary";
+    restartBtn.textContent = "Restart Now";
+    restartBtn.style.marginTop = "8px";
+    restartBtn.addEventListener("click", () => {
+      getInvoke()?.("restart_app").catch(() => {});
+    });
+    restartRow.append(restartMsg, restartBtn);
+
+    const addToggleRow = (parent, key, heading, desc) => {
+      const row = document.createElement("div");
+      row.className = "ignow-settings-row";
+      const label = document.createElement("label");
+      label.className = "ignow-settings-label";
+      const id = `ignow-opt-${key}`;
+      label.setAttribute("for", id);
+      const strong = document.createElement("strong");
+      strong.textContent = heading;
+      const span = document.createElement("span");
+      span.textContent = desc;
+      label.append(strong, span);
+      const input = document.createElement("input");
+      input.id = id;
+      input.type = "checkbox";
+      input.className = "ignow-settings-toggle";
+      input.checked = Boolean(state.settings[key]);
+      input.addEventListener("change", async () => {
+        const nextVal = input.checked;
+        try {
+          const res = await saveSettingsPatch({ [key]: nextVal });
+          if (res?.requiresRestart) restartRow.style.display = "block";
+        } catch (err) {
+          input.checked = !nextVal;
+          showToast(err?.message || "Could not save setting.");
+        }
+      });
+      row.append(label, input);
+      parent.appendChild(row);
+    };
+
+    const addGroupTitle = (text, first = false) => {
+      const h = document.createElement("h3");
+      h.className = first ? "ignow-settings-group-title ignow-settings-group-title--first" : "ignow-settings-group-title";
+      h.textContent = text;
+      panel.appendChild(h);
+    };
+
+    addGroupTitle("Window & Navigation", true);
+    addToggleRow(panel, "borderlessTitlebar", "Borderless title bar", "Hide OS title bar and overlay compact window controls.");
+    addToggleRow(panel, "showImageDownloadButton", "Show corner download button", "Show the floating button on photos. Right-click stays available.");
+    addToggleRow(panel, "showSidebarFollowingButton", "Show Following in sidebar", "Place a Following shortcut button right above Home.");
+
+    addGroupTitle("Audio");
+    addToggleRow(panel, "muteReelsByDefault", "Start videos muted", "Keep Reels and feed videos muted until you unmute them.");
+    addToggleRow(panel, "muteAppAudio", "Mute IG-Now audio", "Mute IG-Now's own OS audio session so no video can leak sound.");
+
+    const audioStatusRow = document.createElement("div");
+    audioStatusRow.className = "ignow-audio-status";
+    const audioStatusText = document.createElement("span");
+    audioStatusText.className = "ignow-audio-status__label";
+    audioStatusText.textContent = "Audio: checking...";
+    const audioMeter = document.createElement("div");
+    audioMeter.className = "ignow-audio-meter";
+    audioMeter.setAttribute("aria-hidden", "true");
+    const audioMeterFill = document.createElement("div");
+    audioMeterFill.className = "ignow-audio-meter__fill";
+    audioMeter.appendChild(audioMeterFill);
+    audioStatusRow.append(audioStatusText, audioMeter);
+    panel.appendChild(audioStatusRow);
+
+    addGroupTitle("Appearance");
+
+    const appearanceRow = document.createElement("div");
+    appearanceRow.className = "ignow-settings-row";
+    const appLabel = document.createElement("label");
+    appLabel.className = "ignow-settings-label";
+    appLabel.setAttribute("for", "ignow-opt-appearance");
+    const appStrong = document.createElement("strong");
+    appStrong.textContent = "Appearance";
+    const appDesc = document.createElement("span");
+    appDesc.textContent = "Choose chrome tint around Instagram.";
+    appLabel.append(appStrong, appDesc);
+    const select = document.createElement("select");
+    select.id = "ignow-opt-appearance";
+    select.className = "ignow-settings-select";
+    [["match", "Match IG"], ["graphite", "Dark Graphite"], ["amoled", "AMOLED Black"]].forEach(([val, text]) => {
+      const opt = document.createElement("option");
+      opt.value = val;
+      opt.textContent = text;
+      select.appendChild(opt);
+    });
+    select.value = state.settings.appearance || "match";
+    select.addEventListener("change", async () => {
+      const prev = state.settings.appearance || "match";
+      try {
+        await saveSettingsPatch({ appearance: select.value });
+      } catch (err) {
+        select.value = prev;
+        showToast(err?.message || "Could not save setting.");
+      }
+    });
+    appearanceRow.append(appLabel, select);
+    panel.appendChild(appearanceRow);
+    panel.appendChild(restartRow);
+
+    const updSection = document.createElement("div");
+    updSection.className = "ignow-settings-section";
+    addToggleRow(updSection, "autoCheckUpdates", "Check for updates automatically", "Check GitHub Releases once per day on startup.");
+    const updRow = document.createElement("div");
+    updRow.className = "ignow-settings-row";
+    const updLabel = document.createElement("div");
+    updLabel.className = "ignow-settings-label";
+    const updStrong = document.createElement("strong");
+    updStrong.textContent = "Updates";
+    const updDesc = document.createElement("span");
+    updDesc.textContent = "Verified against GitHub release SHA-256 checksums.";
+    updLabel.append(updStrong, updDesc);
+    const checkBtn = document.createElement("button");
+    checkBtn.type = "button";
+    checkBtn.className = "ignow-settings-btn";
+    checkBtn.textContent = "Check for Updates";
+    updRow.append(updLabel, checkBtn);
+    updSection.appendChild(updRow);
+
+    const updBox = document.createElement("div");
+    updBox.className = "ignow-settings-update-box";
+    updBox.style.display = "none";
+    updSection.appendChild(updBox);
+
+    const runUpdateCheck = async () => {
+      const invoke = getInvoke();
+      updBox.style.display = "block";
+      if (!invoke) {
+        updBox.textContent = "Updater requires the IG-Now desktop bridge.";
+        return;
+      }
+      checkBtn.disabled = true;
+      updBox.textContent = "Checking GitHub Releases...";
+      try {
+        const res = await invoke("check_for_updates");
+        updBox.textContent = "";
+        if (!res?.hasUpdate) {
+          updBox.textContent = `You are up to date (v${res?.currentVersion || ""}).`;
+          return;
+        }
+        const msg = document.createElement("div");
+        msg.textContent = `Update available: v${res.latestVersion} (current v${res.currentVersion}).`;
+        updBox.appendChild(msg);
+        if (res.notesSummary) {
+          const notes = document.createElement("div");
+          notes.style.cssText = "margin-top:6px;white-space:pre-line;opacity:0.78;";
+          notes.textContent = res.notesSummary;
+          updBox.appendChild(notes);
+        }
+        const actions = document.createElement("div");
+        actions.className = "ignow-settings-update-actions";
+        if (res.assetUrl && res.assetName) {
+          const dlBtn = document.createElement("button");
+          dlBtn.type = "button";
+          dlBtn.className = "ignow-settings-btn ignow-settings-btn--primary";
+          dlBtn.textContent = `Download ${res.assetName}`;
+          dlBtn.addEventListener("click", async () => {
+            dlBtn.disabled = true;
+            dlBtn.textContent = "Downloading & verifying...";
+            try {
+              const dl = await invoke("download_update", {
+                assetUrl: res.assetUrl,
+                assetName: res.assetName,
+                expectedSha256: res.expectedSha256 || null,
+                checksumsUrl: res.checksumsUrl || null
+              });
+              dlBtn.textContent = "Verified & Opened";
+              showToast(`Verified update saved: ${dl?.path || res.assetName}`);
+            } catch (err) {
+              dlBtn.disabled = false;
+              dlBtn.textContent = `Retry ${res.assetName}`;
+              showToast(err?.message || "Update download failed.");
+            }
+          });
+          actions.appendChild(dlBtn);
+        }
+        const openBtn = document.createElement("button");
+        openBtn.type = "button";
+        openBtn.className = "ignow-settings-btn";
+        openBtn.textContent = "Open Release Page";
+        openBtn.addEventListener("click", () => openDefaultBrowser(res.releaseUrl));
+        actions.appendChild(openBtn);
+        updBox.appendChild(actions);
+      } catch (err) {
+        updBox.textContent = err?.message || "Could not check for updates.";
+      } finally {
+        checkBtn.disabled = false;
+      }
+    };
+    checkBtn.addEventListener("click", runUpdateCheck);
+    panel.appendChild(updSection);
+
+    const note = document.createElement("div");
+    note.className = "ignow-settings-note";
+    note.textContent = "Tip: Open Settings anytime with Ctrl+, (Cmd+, on macOS) or Tray > Settings... Read receipts can be toggled in Instagram's own Messages settings.";
+    panel.appendChild(note);
+
+    overlay.appendChild(panel);
+    overlay.addEventListener("keydown", event => {
+      if (event.key !== "Tab") return;
+      const focusable = Array.from(
+        panel.querySelectorAll("button:not([disabled]), input:not([disabled]), select:not([disabled]), [tabindex]:not([tabindex='-1'])")
+      );
+      if (!focusable.length) return;
+      const first = focusable[0];
+      const last = focusable[focusable.length - 1];
+      if (event.shiftKey && document.activeElement === first) {
+        event.preventDefault();
+        last.focus();
+      } else if (!event.shiftKey && document.activeElement === last) {
+        event.preventDefault();
+        first.focus();
+      }
+    });
+    ["pointerdown", "mousedown", "mouseup", "pointerup", "dblclick"].forEach(t => {
+      overlay.addEventListener(t, event => event.stopPropagation());
+    });
+    overlay.addEventListener("contextmenu", event => {
+      event.preventDefault();
+      event.stopPropagation();
+    });
+    overlay.addEventListener("wheel", event => {
+      event.stopPropagation();
+      if (event.target === overlay) event.preventDefault();
+    }, { passive: false });
+    overlay.addEventListener("click", event => {
+      event.stopPropagation();
+      if (event.target === overlay) closeSettingsModal();
+    });
+    const pollAudioStatus = async () => {
+      const invoke = getInvoke();
+      if (!invoke || !state.settingsModal || state.settingsModal.overlay !== overlay) return;
+      try {
+        const s = await invoke("get_audio_status");
+        if (!state.settingsModal || state.settingsModal.overlay !== overlay) return;
+        const activeVid = findActiveOnScreenVideo();
+        const pct = Math.round(Math.max(0, Math.min(1, Number(s?.peak || 0))) * 100);
+        let label = "Idle (no video)";
+        let barColor = "rgba(255, 255, 255, 0.3)";
+        let barScale = 0;
+        if (s?.muted) {
+          label = s.userMuted ? "Muted (app)" : (s.hiddenMuted ? "Muted (hidden)" : "Muted (OS mixer)");
+          barColor = "#f87171";
+        } else if (!activeVid && pct === 0) {
+          label = "Idle (no video)";
+        } else if (activeVid && activeVid.muted) {
+          label = "Video muted";
+          barColor = "#fbbf24";
+          barScale = 0.15;
+        } else {
+          label = s?.supported ? `Active ${pct}%` : "Active";
+          barColor = "#4ade80";
+          barScale = Math.max(0, Math.min(1, Number(s?.peak || 0)));
+        }
+        audioStatusText.textContent = `Audio: ${label}`;
+        audioMeterFill.style.transform = `scaleX(${barScale})`;
+        audioMeterFill.style.background = barColor;
+      } catch {
+        if (state.settingsModal?.overlay === overlay) audioStatusText.textContent = "Audio: unavailable";
+      }
+    };
+    const audioTimer = getInvoke() ? window.setInterval(pollAudioStatus, 600) : null;
+    document.body.appendChild(overlay);
+    state.settingsModal = { overlay, previousFocus, audioTimer };
+    if (getInvoke()) pollAudioStatus();
+    try { closeBtn.focus({ preventScroll: true }); } catch {}
+    if (opts.checkUpdates) runUpdateCheck();
+  }
+
+  window.__ignowApplySettings = function (next) {
+    if (next && typeof next === "object") {
+      state.settings = { ...DEFAULT_SETTINGS, ...next };
+      if (state.settings.muteAppAudio) {
+        document.querySelectorAll("video").forEach(v => {
+          if (!v.muted) setVideoMuted(v, true);
+        });
+      }
+      if (state.settings.muteReelsByDefault && state.userAudioPreference === "auto") {
+        state.userAudioPreference = "muted";
+      } else if (!state.settings.muteReelsByDefault && state.userAudioPreference === "muted") {
+        state.userAudioPreference = "auto";
+      }
+      applySettingsClasses();
+    }
+  };
+  window.__ignowOpenSettings = openSettingsModal;
+  window.__ignowSyncTitlebar = syncTitlebarOverlay;
+  window.__ignowActiveOnScreenVideo = findActiveOnScreenVideo;
 
   function closeInstagramVideo() {
     if (document.fullscreenElement) {
@@ -4511,6 +5578,13 @@
 
   window.addEventListener("keydown", event => {
     const target = elementFromTarget(event.target);
+    if ((event.ctrlKey || event.metaKey) && !event.altKey && !event.shiftKey && event.key === ",") {
+      event.preventDefault();
+      event.stopImmediatePropagation();
+      openSettingsModal();
+      return;
+    }
+    if (state.settingsModal) return;
     if (state.viewer) {
       const viewerAction = zoomShortcutAction(event, !isTextEditableTarget(target));
       if (viewerAction) {
@@ -4585,8 +5659,14 @@
     if (event.key !== "Escape") return;
     const target = elementFromTarget(event.target);
     if (target?.matches?.("input, textarea, [contenteditable=true]")
-      && !target.closest?.(".ignow-video-controls, .ignow-note-clip-modal, .ignow-media-viewer")) return;
+      && !target.closest?.(".ignow-video-controls, .ignow-note-clip-modal, .ignow-media-viewer, .ignow-settings-modal")) return;
 
+    if (state.settingsModal) {
+      event.preventDefault();
+      event.stopImmediatePropagation();
+      closeSettingsModal();
+      return;
+    }
     if (state.viewer) {
       event.preventDefault();
       event.stopImmediatePropagation();
@@ -4653,8 +5733,10 @@
     if (video.dataset.ignowNativeControls === "1") {
       applyDefaultVideoAudio(video);
       if (!video.paused && isStandaloneVideo(video)) {
-        if (state.videoAudioUnlocked && video.muted && video.dataset.ignowMutedByIgnow !== "1") {
+        if (state.videoAudioUnlocked && video.muted && !shouldKeepVideoMuted(video)) {
           activateVideoAudio(video);
+        } else if (shouldKeepVideoMuted(video) && !video.muted) {
+          setVideoMuted(video, true);
         }
         if (video !== state.activeVideo) {
           state.activeVideo = video;
@@ -4800,8 +5882,12 @@
 
     applyDefaultVideoAudio(video);
     if (!video.paused) {
-      if (!isSearchCardVideo(video) && isWindowForeground() && video.dataset.ignowMutedByIgnow !== "1") {
-        activateVideoAudio(video);
+      if (!isSearchCardVideo(video) && isWindowForeground()) {
+        if (shouldKeepVideoMuted(video)) {
+          if (!video.muted) setVideoMuted(video, true);
+        } else if (isVideoActivelyOnScreen(video)) {
+          activateVideoAudio(video);
+        }
       }
       if (isStandaloneVideo(video)) pauseOtherVideos(video);
     }
@@ -4987,8 +6073,13 @@
       },
       seek: fraction => {
         try {
-          setVideoVolume(video, Math.max(0, Math.min(1, fraction)));
-          markAudioUserControlled(video);
+          const nextVol = Math.max(0, Math.min(1, fraction));
+          setVideoVolume(video, nextVol);
+          if (nextVol > 0.005 && video.muted && !state.settings?.muteAppAudio) {
+            setMediaMuteSynced(video, false, true);
+          } else {
+            markAudioUserControlled(video);
+          }
           state.videoAudioUnlocked = true;
         } catch (error) {
           console.warn("IG-Now could not set the video volume:", error);
@@ -5088,8 +6179,13 @@
     volumeSlider.addEventListener("input", () => {
       state.activeVideo = video;
       try {
-        setVideoVolume(video, Math.max(0, Math.min(1, Number(volumeSlider.value) / 100)));
-        markAudioUserControlled(video);
+        const nextVol = Math.max(0, Math.min(1, Number(volumeSlider.value) / 100));
+        setVideoVolume(video, nextVol);
+        if (nextVol > 0.005 && video.muted && !state.settings?.muteAppAudio) {
+          setMediaMuteSynced(video, false, true);
+        } else {
+          markAudioUserControlled(video);
+        }
         state.videoAudioUnlocked = true;
       } catch (error) {
         console.warn("IG-Now could not set the video volume:", error);
@@ -5108,11 +6204,14 @@
     video.addEventListener("volumechange", () => {
       try {
         if (!state.volumeGuardSuppressed && !isSearchCardVideo(video)) {
-          const fromNativeBtn = Date.now() - Number(video.dataset.ignowNativeToggleAt || 0) < 500;
+          const now = Date.now();
+          const fromAutoSync = now - Number(video.dataset.ignowAutoNativeSyncAt || 0) < 500;
+          const fromNativeBtn = !fromAutoSync && now - Number(video.dataset.ignowNativeToggleAt || 0) < 500;
           if (fromNativeBtn) {
             video.dataset.ignowMutedByIgnow = video.muted ? "1" : "";
+            state.userAudioPreference = video.muted ? "muted" : "unmuted";
             markAudioUserControlled(video);
-          } else if (video.dataset.ignowAudioUserActivated === "1") {
+          } else if (!fromAutoSync && video.dataset.ignowAudioUserActivated === "1") {
             if (video.muted && video.dataset.ignowMutedByIgnow !== "1") {
               video.muted = false;
             } else if (!video.muted && video.dataset.ignowMutedByIgnow === "1") {
@@ -5134,8 +6233,12 @@
         video.pause();
         return;
       }
-      if (!isSearchCardVideo(video) && isWindowForeground() && video.dataset.ignowMutedByIgnow !== "1") {
-        activateVideoAudio(video);
+      if (!isSearchCardVideo(video) && isWindowForeground()) {
+        if (shouldKeepVideoMuted(video)) {
+          if (!video.muted) setVideoMuted(video, true);
+        } else if (isVideoActivelyOnScreen(video)) {
+          activateVideoAudio(video);
+        }
       }
       pauseOtherVideos(video);
       state.activeVideo = video;
@@ -5285,6 +6388,7 @@
   }
 
   function installNativeImageControls(image, checkedStages = null) {
+    if (!state.settings?.showImageDownloadButton) return;
     if (!(image instanceof HTMLImageElement)) return;
     if (image.getAttribute("aria-hidden") === "true" || image.src?.startsWith("data:")) return;
     if (image.naturalWidth > 0 && (image.naturalWidth < 120 || image.naturalHeight < 120)) return;
@@ -5515,12 +6619,21 @@
   function scanVideos() {
     ensureLinuxPerfBaseStyle();
     scheduleLinuxBlurScan();
+    if (state.settings?.borderlessTitlebar && document.body && !document.getElementById("ignow-titlebar-overlay")) {
+      syncTitlebarOverlay();
+    }
     if (state.activeVideo && !state.activeVideo.isConnected) state.activeVideo = null;
     if (_ignowPlayingVideo && !_ignowPlayingVideo.isConnected) _ignowPlayingVideo = null;
     if (_ignowPlayingAudio && !_ignowPlayingAudio.isConnected) _ignowPlayingAudio = null;
     if (_ignowMutedVideo && !_ignowMutedVideo.isConnected) _ignowMutedVideo = null;
     document.querySelectorAll("video").forEach(v => installNativeVideoControls(v, false));
     capOffscreenVideos(state.activeVideo);
+    if (isWindowForeground() && !state.settings?.muteAppAudio && !state.settings?.muteReelsByDefault && state.userAudioPreference === "auto") {
+      const onScreenPlaying = findActiveOnScreenVideo();
+      if (onScreenPlaying && onScreenPlaying.muted && onScreenPlaying.dataset.ignowMutedByIgnow !== "1" && !shouldKeepVideoMuted(onScreenPlaying)) {
+        activateVideoAudio(onScreenPlaying);
+      }
+    }
     const checkedStages = new Set();
     document.querySelectorAll(".ignow-image-download-btn").forEach(btn => {
       const stage = btn.parentElement;
@@ -6727,7 +7840,7 @@
 
     const isOwnNode = node => node instanceof Element
       && Boolean(
-        node.closest?.(".ignow-sidebar-back, .ignow-sidebar-forward, .ignow-sidebar-downloader, .ignow-sidebar-floating-nav, .ignow-video-controls, .ignow-image-download-btn, .ignow-media-menu, .ignow-toast, .ignow-media-viewer, .ignow-note-clip-btn, .ignow-note-clip-modal")
+        node.closest?.(".ignow-sidebar-back, .ignow-sidebar-forward, .ignow-sidebar-downloader, .ignow-sidebar-following, .ignow-sidebar-floating-nav, .ignow-video-controls, .ignow-image-download-btn, .ignow-media-menu, .ignow-toast, .ignow-media-viewer, .ignow-note-clip-btn, .ignow-note-clip-modal, .ignow-settings-modal, #ignow-titlebar-overlay")
       );
     const hasRelevantSubtree = node => node instanceof Element
       && !isOwnNode(node)
@@ -6958,9 +8071,13 @@
       for (const v of videos) {
         if (!v.isConnected || v.paused || isSearchCardVideo(v) || v === _ignowMutedVideo) continue;
         if (v.dataset.ignowMutedByIgnow === "1") continue;
+        if (shouldKeepVideoMuted(v)) {
+          if (!v.muted) setVideoMuted(v, true);
+          continue;
+        }
         if (v.dataset.ignowAudioUserActivated === "1" && v.volume <= 0.005) continue;
-        const onScreen = !v.paused || (isVisible(v) && isVideoOnScreen(v));
-        if (onScreen && (v.muted || v.volume <= 0.005 || readNativeButtonMuted(findNativeMuteButton(v)) === true)) {
+        const onScreen = isVideoActivelyOnScreen(v);
+        if (onScreen && (v.muted || v.volume <= 0.005)) {
           setMediaMuteSynced(v, false, false);
           unmutedCount += 1;
         }
@@ -7020,6 +8137,25 @@
     }
   });
 
+
+  applySettingsClasses();
+  if (state.settings.autoCheckUpdates && getInvoke()) {
+    const nowSec = Math.floor(Date.now() / 1000);
+    if (nowSec - Number(state.settings.lastUpdateCheckAt || 0) >= 86400) {
+      window.setTimeout(() => {
+        const invoke = getInvoke();
+        if (!invoke || !state.settings.autoCheckUpdates) return;
+        invoke("check_for_updates")
+          .then(res => {
+            invoke("update_settings", { patch: { lastUpdateCheckAt: nowSec } }).catch(() => {});
+            if (res?.hasUpdate) {
+              showToast(`IG-Now v${res.latestVersion} is available. Open Settings to update.`);
+            }
+          })
+          .catch(() => {});
+      }, 6000);
+    }
+  }
 
   if (document.documentElement) observeVideoChanges();
   else document.addEventListener("DOMContentLoaded", observeVideoChanges, { once: true });

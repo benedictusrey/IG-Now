@@ -19,6 +19,13 @@
     "allow-report-dm-unread",
     "allow-open-downloader-window",
     "allow-submit-downloader-probe",
-    "allow-adjust-zoom"
+    "allow-adjust-zoom",
+    "allow-get-settings",
+    "allow-update-settings",
+    "allow-window-control",
+    "allow-check-for-updates",
+    "allow-download-update",
+    "allow-restart-app",
+    "allow-get-audio-status"
   ]
 }

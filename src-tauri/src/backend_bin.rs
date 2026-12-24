@@ -7,7 +7,7 @@ use std::{
 use ig_now_lib::{
     build_target_path, carousel_slide_stem, compute_centered_work_area_frame, downloader,
     fetch_audio_only_to_path, fetch_media_with_fallbacks, media_detect, sanitize_header_value,
-    sanitize_path_segment, single_selection_file_stem, zoom,
+    sanitize_path_segment, settings, single_selection_file_stem, updater, zoom,
 };
 use serde_json::{json, Value};
 
@@ -312,6 +312,45 @@ pub fn handle_op(op: &str, params: &Value) -> Result<Value, String> {
             )?;
             Ok(json!({ "path": final_path.to_string_lossy().into_owned() }))
         }
+        "get_settings" => {
+            let dir =
+                opt_str(params, "configDir").ok_or_else(|| "Missing configDir".to_string())?;
+            let current = settings::load_settings(Path::new(dir));
+            serde_json::to_value(current).map_err(|e| e.to_string())
+        }
+        "update_settings" => {
+            let dir =
+                opt_str(params, "configDir").ok_or_else(|| "Missing configDir".to_string())?;
+            let patch_val = params.get("patch").cloned().unwrap_or_else(|| json!({}));
+            let patch: settings::SettingsPatch =
+                serde_json::from_value(patch_val).map_err(|e| e.to_string())?;
+            let current = settings::load_settings(Path::new(dir));
+            let next = settings::apply_patch(current, patch);
+            settings::save_settings(Path::new(dir), &next)?;
+            serde_json::to_value(next).map_err(|e| e.to_string())
+        }
+        "check_for_updates" => {
+            let current_version =
+                opt_str(params, "currentVersion").unwrap_or(env!("CARGO_PKG_VERSION"));
+            let res = updater::check_for_updates(current_version)?;
+            serde_json::to_value(res).map_err(|e| e.to_string())
+        }
+        "download_update" => {
+            let asset_url =
+                opt_str(params, "assetUrl").ok_or_else(|| "Missing assetUrl".to_string())?;
+            let asset_name =
+                opt_str(params, "assetName").ok_or_else(|| "Missing assetName".to_string())?;
+            let updates_dir =
+                opt_str(params, "updatesDir").ok_or_else(|| "Missing updatesDir".to_string())?;
+            let res = updater::download_verified_update(
+                asset_url,
+                asset_name,
+                opt_str(params, "expectedSha256"),
+                opt_str(params, "checksumsUrl"),
+                Path::new(updates_dir),
+            )?;
+            serde_json::to_value(res).map_err(|e| e.to_string())
+        }
         other => Err(format!("Unknown backend op: {other}")),
     }
 }
@@ -397,5 +436,36 @@ mod tests {
         let bad: Value =
             serde_json::from_str(&handle_rpc_line(r#"{"id":4,"op":"no_such_op"}"#)).unwrap();
         assert_eq!(bad["ok"], false);
+    }
+
+    #[test]
+    fn rpc_settings_roundtrip() {
+        let dir = std::env::temp_dir().join(format!("ignow-rpc-settings-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let patch_req = json!({
+            "id": 5,
+            "op": "update_settings",
+            "params": {
+                "configDir": dir.to_string_lossy(),
+                "patch": { "showImageDownloadButton": false, "appearance": "amoled" }
+            }
+        })
+        .to_string();
+        let patched: Value = serde_json::from_str(&handle_rpc_line(&patch_req)).unwrap();
+        assert_eq!(patched["ok"], true);
+        assert_eq!(patched["value"]["showImageDownloadButton"], false);
+        assert_eq!(patched["value"]["appearance"], "amoled");
+
+        let get_req = json!({
+            "id": 6,
+            "op": "get_settings",
+            "params": { "configDir": dir.to_string_lossy() }
+        })
+        .to_string();
+        let got: Value = serde_json::from_str(&handle_rpc_line(&get_req)).unwrap();
+        let _ = fs::remove_dir_all(&dir);
+        assert_eq!(got["ok"], true);
+        assert_eq!(got["value"]["showImageDownloadButton"], false);
+        assert_eq!(got["value"]["appearance"], "amoled");
     }
 }

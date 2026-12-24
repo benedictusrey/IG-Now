@@ -4,6 +4,20 @@ All notable changes to **IG-Now** are documented here. The format follows [Keep 
 
 ---
 
+## [2.5.6] - 2026-12-24
+
+### Added
+- **Unified Settings Modal & Main Tray Menu (`frontend/instagram-tools.js`, `src-tauri/src/settings.rs`, `src-tauri/src/tray.rs`, `electron-linux/main.js`):** Added an atomic `settings.json` store shared by Tauri and Electron-for-Linux (via `ig-now-backend`), accessible from `Ctrl+,` / `Cmd+,` or directly from the main tray menu (**Settings...** and **Check for Updates...** promoted above **About IG-Now**). Includes accessible focus trap, `Esc` close from focused inputs, backdrop wheel isolation, rollback on failed saves, sentence-case groupings, and `prefers-reduced-motion` support.
+- **Borderless Title Bar with SVG Window Controls ([issue #15](https://github.com/benedictusrey/IG-Now/issues/15)):** Optional borderless mode (`decorations: false` / `frame: false`) overlaying Windows-style `44x32` SVG minimize, maximize/restore (synced to live window state), and close (hide to tray) controls plus a thin top drag strip, mounting reliably across cold launches, SPA hydrations, and `View Image`.
+- **Built-In GitHub Release Updater ([issue #12](https://github.com/benedictusrey/IG-Now/issues/12), `src-tauri/src/updater.rs`):** Pure-Rust FIPS 180-4 SHA-256 verification against release digests and `checksums.txt`, strict HTTPS GitHub allowlist (including `objects.githubusercontent.com` and `release-assets.githubusercontent.com`), atomic file placement in `Downloads/IG-Now/Updates`, and optional 24h startup check (stamped only on successful check).
+- **Hide Corner Photo Download Button ([issue #13](https://github.com/benedictusrey/IG-Now/issues/13)):** Toggleable `showImageDownloadButton` setting immediately hides/removes `.ignow-image-download-btn` while keeping the right-click menu intact.
+- **Sidebar Following Shortcut ([issue #10](https://github.com/benedictusrey/IG-Now/issues/10)):** Toggleable **Following** button mounted right above **Home** in expanded and compact sidebars (skips Instagram logo SVG `<title>` nodes).
+- **App-Level Mute, Live Audio Monitor & Appearance Modes ([issue #14](https://github.com/benedictusrey/IG-Now/issues/14)):** Added **Start videos muted**, **Mute IG-Now audio** (Windows Core Audio session mute, Electron `webContents.setAudioMuted`, JS fallback), live peak meter inside Settings (polled only while open, distinguishing `Idle`, `Video muted`, `Muted`, and `Active N%`), and `Match IG` / `Dark Graphite` / `AMOLED Black` chrome themes.
+
+### Fixed
+- **Windows Audio Watchdog Overriding User/EarTrumpet Mutes (`src-tauri/src/audio.rs`, `src-tauri/src/lib.rs`):** Replaced unconditional 800 ms `SetMute(false)` unmuting with separate `HIDDEN_MUTED` / `USER_MUTED` state tracking so OS mixer and EarTrumpet mutes are respected permanently, and slowed endpoint hotplug polling from 800 ms to ~4 s.
+- **Smart On-Screen Active Audio Detection (`frontend/instagram-tools.js`):** Fixed stuck muted icons in auto mode, stopped unmuting offscreen/preloaded videos, separated programmatic native button clicks (`ignowAutoNativeSyncAt`) from user clicks (`ignowNativeToggleAt`), and auto-unmuted when dragging the volume slider above `0%`.
+
 ## [2.5.5] — 2026-12-20
 
 ### Added

@@ -8,7 +8,10 @@
 use std::collections::HashSet;
 use std::ffi::OsStr;
 use std::os::windows::ffi::OsStrExt;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::OnceLock;
+
+use serde::Serialize;
 
 use windows::core::{w, Interface, GUID, PCWSTR};
 use windows::Win32::Foundation::{CloseHandle, RPC_E_CHANGED_MODE};
@@ -28,6 +31,54 @@ use windows::Win32::System::Diagnostics::ToolHelp::{
 
 const APP_DISPLAY_NAME: &str = "IG-Now";
 const IG_NOW_AUDIO_GROUP: GUID = GUID::from_u128(0x9e4d2f10_6a7b_4c88_a1e9_72c3d8b12301);
+
+static HIDDEN_MUTED: AtomicBool = AtomicBool::new(false);
+static USER_MUTED: AtomicBool = AtomicBool::new(false);
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AudioStatus {
+    pub supported: bool,
+    pub muted: bool,
+    pub user_muted: bool,
+    pub hidden_muted: bool,
+    pub volume: f32,
+    pub peak: f32,
+    pub active_sessions: u32,
+}
+
+pub fn should_unmute_on_restore(hidden_muted: bool, user_muted: bool) -> bool {
+    hidden_muted && !user_muted
+}
+
+pub fn is_user_muted() -> bool {
+    USER_MUTED.load(Ordering::Relaxed)
+}
+
+pub fn set_hidden_muted(hidden: bool) -> bool {
+    if hidden {
+        HIDDEN_MUTED.store(true, Ordering::Relaxed);
+        set_app_audio_mute(true)
+    } else {
+        let was_hidden = HIDDEN_MUTED.swap(false, Ordering::Relaxed);
+        if should_unmute_on_restore(was_hidden, is_user_muted()) {
+            set_app_audio_mute(false)
+        } else {
+            false
+        }
+    }
+}
+
+pub fn set_user_muted(muted: bool) -> bool {
+    USER_MUTED.store(muted, Ordering::Relaxed);
+    if muted {
+        set_app_audio_mute(true)
+    } else if !HIDDEN_MUTED.load(Ordering::Relaxed) {
+        set_app_audio_mute(false)
+    } else {
+        false
+    }
+}
 
 fn exe_icon_utf16() -> Option<&'static [u16]> {
     static ICON_W: OnceLock<Option<Vec<u16>>> = OnceLock::new();
@@ -289,13 +340,17 @@ pub fn set_app_audio_mute(mute: bool) -> bool {
 }
 
 /// Ensures every audio session in IG-Now's process tree stays labeled
-/// `"IG-Now"` with the app icon/group and unmuted while foreground/visible.
+/// `"IG-Now"` with the app icon/group. Only unmutes when IG-Now itself had
+/// muted the session for a hide/minimize transition, so user mutes in Windows
+/// Volume Mixer, EarTrumpet, or IG-Now Settings are respected permanently.
 pub fn ensure_foreground_audio_ready() -> bool {
+    let should_clear_hide_mute =
+        should_unmute_on_restore(HIDDEN_MUTED.swap(false, Ordering::Relaxed), is_user_muted());
     let mut unmuted_any = false;
     unsafe {
         enumerate_app_sessions(|_, session, volume| {
             brand_audio_session(session);
-            if matches!(volume.GetMute(), Ok(m) if m.as_bool()) {
+            if should_clear_hide_mute && matches!(volume.GetMute(), Ok(m) if m.as_bool()) {
                 if volume.SetMute(false, std::ptr::null()).is_ok() {
                     unmuted_any = true;
                 }
@@ -303,6 +358,46 @@ pub fn ensure_foreground_audio_ready() -> bool {
         });
     }
     unmuted_any
+}
+
+/// Snapshot current Core Audio session state and peak level for live monitoring.
+pub fn get_audio_status() -> AudioStatus {
+    let mut active_sessions = 0u32;
+    let mut any_muted = false;
+    let mut max_volume = 0.0f32;
+    let mut max_peak = 0.0f32;
+    unsafe {
+        enumerate_app_sessions(|_, session, volume| {
+            brand_audio_session(session);
+            active_sessions += 1;
+            if matches!(volume.GetMute(), Ok(m) if m.as_bool()) {
+                any_muted = true;
+            }
+            if let Ok(level) = volume.GetMasterVolume() {
+                if level > max_volume {
+                    max_volume = level;
+                }
+            }
+            if let Ok(meter) = session.cast::<IAudioMeterInformation>() {
+                if let Ok(peak) = meter.GetPeakValue() {
+                    if peak > max_peak {
+                        max_peak = peak;
+                    }
+                }
+            }
+        });
+    }
+    let user_muted = is_user_muted();
+    let hidden_muted = HIDDEN_MUTED.load(Ordering::Relaxed);
+    AudioStatus {
+        supported: true,
+        muted: any_muted || user_muted || hidden_muted,
+        user_muted,
+        hidden_muted,
+        volume: if active_sessions > 0 { max_volume } else { 1.0 },
+        peak: max_peak.clamp(0.0, 1.0),
+        active_sessions,
+    }
 }
 
 /// Diagnostic: print every audio session owned by this app's process tree.
@@ -365,11 +460,21 @@ mod tests {
     #[test]
     fn audio_session_keepalive_safe_on_uninitialized_worker_thread() {
         std::thread::spawn(|| {
-            let mut keepalive = super::register_app_sessions();
-            keepalive = super::register_app_sessions_with_mute(true);
-            drop(keepalive);
+            let _keepalive = super::register_app_sessions();
+            let keepalive_muted = super::register_app_sessions_with_mute(true);
+            drop(keepalive_muted);
         })
         .join()
         .expect("worker thread COM keepalive drop must not fail or panic");
+    }
+
+    #[test]
+    fn restore_respects_user_mute_and_tracks_hidden_mute() {
+        assert!(!super::should_unmute_on_restore(false, false));
+        assert!(super::should_unmute_on_restore(true, false));
+        assert!(!super::should_unmute_on_restore(true, true));
+        assert!(!super::should_unmute_on_restore(false, true));
+        let status = super::get_audio_status();
+        assert!(status.supported);
     }
 }

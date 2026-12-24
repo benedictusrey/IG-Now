@@ -20,6 +20,13 @@ fn main() {
             "save_caption_file",
             "open_downloads_folder",
             "adjust_zoom",
+            "get_settings",
+            "update_settings",
+            "window_control",
+            "check_for_updates",
+            "download_update",
+            "restart_app",
+            "get_audio_status",
         ]),
     ))
     .expect("failed to run tauri-build");

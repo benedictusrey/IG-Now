@@ -10,7 +10,9 @@ pub mod downloader;
 pub mod media_detect;
 pub mod memory;
 pub mod notifications;
+pub mod settings;
 mod tray;
+pub mod updater;
 pub mod zoom;
 
 use std::{
@@ -495,7 +497,7 @@ fn pause_media_for_hidden(w: &tauri::WebviewWindow) {
         });
     }
     #[cfg(windows)]
-    if audio::set_app_audio_mute(true) {
+    if audio::set_hidden_muted(true) {
         eprintln!("[IG-Now] Watchdog: audio sessions muted");
     } else {
         eprintln!("[IG-Now] Watchdog: no audio session found to mute");
@@ -512,7 +514,7 @@ fn resume_media_for_visible(w: &tauri::WebviewWindow) {
         eprintln!("[IG-Now] Watchdog visible report: {}", report);
     });
     #[cfg(windows)]
-    if audio::set_app_audio_mute(false) {
+    if audio::set_hidden_muted(false) {
         eprintln!("[IG-Now] Watchdog: audio sessions unmuted");
     }
 }
@@ -541,6 +543,8 @@ fn watch_instagram_window(w: tauri::WebviewWindow) {
     let mut last_foreground = !last_hidden && w.is_focused().unwrap_or(false);
     let mut startup_ticks = 0u32;
     let mut startup_reported = false;
+    #[cfg(windows)]
+    let mut endpoint_tick = 0u32;
     loop {
         std::thread::sleep(std::time::Duration::from_millis(800));
         if w.app_handle()
@@ -550,20 +554,24 @@ fn watch_instagram_window(w: tauri::WebviewWindow) {
             break;
         }
         let hidden = state_hidden();
-        // While focused in foreground on Windows, refresh sessions on device
-        // hotplug and keep IG-Now audio sessions branded and unmuted.
+        // While focused in foreground on Windows, check device hotplugs every
+        // ~4 s (instead of 800 ms) and refresh branding without fighting user mutes.
         #[cfg(windows)]
         {
             let in_foreground = !hidden && w.is_focused().unwrap_or(false);
-            let endpoints = audio::active_render_endpoint_ids();
-            if endpoints != last_endpoints {
-                _audio_keepalive = audio::register_app_sessions_with_mute(hidden);
-                last_endpoints = endpoints;
-            }
-            if in_foreground && audio::ensure_foreground_audio_ready() {
-                eprintln!("[IG-Now] Watchdog: foreground audio session unmuted");
+            endpoint_tick = endpoint_tick.wrapping_add(1);
+            if endpoint_tick % 5 == 0 {
+                let endpoints = audio::active_render_endpoint_ids();
+                if endpoints != last_endpoints {
+                    _audio_keepalive =
+                        audio::register_app_sessions_with_mute(hidden || audio::is_user_muted());
+                    last_endpoints = endpoints;
+                }
             }
             if in_foreground && !last_foreground {
+                if audio::ensure_foreground_audio_ready() {
+                    eprintln!("[IG-Now] Watchdog: foreground audio session unmuted");
+                }
                 let _ = w.eval(
                     "if (window.__ignowEnsureForegroundAudio) window.__ignowEnsureForegroundAudio();",
                 );
@@ -657,6 +665,18 @@ pub fn launch_instagram_internal(app: &AppHandle, start_minimized: bool) -> Resu
         zoom_state.set(INSTAGRAM_WINDOW_LABEL, saved_zoom);
     }
 
+    let saved_settings = app
+        .path()
+        .app_data_dir()
+        .map(|dir| settings::load_settings(&dir))
+        .unwrap_or_default();
+    if let Some(settings_state) = app.try_state::<settings::SettingsState>() {
+        settings_state.set(saved_settings.clone());
+    }
+    #[cfg(windows)]
+    let _ = audio::set_user_muted(saved_settings.mute_app_audio);
+    let settings_script = settings::settings_init_js(&saved_settings);
+
     let browser_app = app.clone();
     let page_load_app = app.clone();
     let window = WebviewWindowBuilder::new(
@@ -665,6 +685,7 @@ pub fn launch_instagram_internal(app: &AppHandle, start_minimized: bool) -> Resu
         WebviewUrl::External(initial_url.parse().unwrap()),
     )
     .title("IG-Now")
+    .decorations(!saved_settings.borderless_titlebar)
     .inner_size(DEFAULT_WINDOW_WIDTH, DEFAULT_WINDOW_HEIGHT)
     .min_inner_size(MIN_WINDOW_WIDTH, MIN_WINDOW_HEIGHT)
     .resizable(true)
@@ -676,6 +697,7 @@ pub fn launch_instagram_internal(app: &AppHandle, start_minimized: bool) -> Resu
     .background_color(Color(18, 18, 18, 255))
     .visible(start_visible_now)
     .data_directory(profile_data_dir)
+    .initialization_script(settings_script)
     .initialization_script(DIRECT_MESSAGES_SCRIPT)
     .initialization_script(INSTAGRAM_HELPER_SCRIPT)
     .on_page_load(move |window, payload| {
@@ -700,7 +722,7 @@ pub fn launch_instagram_internal(app: &AppHandle, start_minimized: bool) -> Resu
             #[cfg(windows)]
             let _ = audio::ensure_foreground_audio_ready();
             let _ = window.eval(
-                "if (window.__ignowEnsureForegroundAudio) window.__ignowEnsureForegroundAudio();",
+                "if (window.__ignowSyncTitlebar) window.__ignowSyncTitlebar(); if (window.__ignowEnsureForegroundAudio) window.__ignowEnsureForegroundAudio();",
             );
         }
     })
@@ -830,6 +852,194 @@ fn adjust_zoom(
         }
     }
     zoom::apply_window_zoom(&window, next, parsed != zoom::ZoomAction::Get)
+}
+
+#[derive(Debug, Clone, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+struct UpdateSettingsResponse {
+    settings: settings::AppSettings,
+    requires_restart: bool,
+}
+
+#[tauri::command]
+fn get_settings(
+    settings_state: tauri::State<'_, settings::SettingsState>,
+) -> settings::AppSettings {
+    settings_state.get()
+}
+
+#[tauri::command]
+fn update_settings(
+    app: AppHandle,
+    window: tauri::WebviewWindow,
+    settings_state: tauri::State<'_, settings::SettingsState>,
+    patch: settings::SettingsPatch,
+) -> Result<UpdateSettingsResponse, String> {
+    let prev = settings_state.get();
+    let next = settings_state.patch(patch);
+    if let Ok(dir) = app.path().app_data_dir() {
+        settings::save_settings(&dir, &next)?;
+    }
+    let mut requires_restart = false;
+    if prev.borderless_titlebar != next.borderless_titlebar {
+        if window.set_decorations(!next.borderless_titlebar).is_err() {
+            requires_restart = true;
+        }
+    }
+    #[cfg(windows)]
+    if prev.mute_app_audio != next.mute_app_audio {
+        let _ = audio::set_user_muted(next.mute_app_audio);
+    }
+    let mut prev_ui = prev.clone();
+    prev_ui.last_update_check_at = next.last_update_check_at;
+    if prev_ui != next {
+        let init_js = settings::settings_init_js(&next);
+        let _ = window.eval(&format!(
+            "{init_js} if (window.__ignowApplySettings) window.__ignowApplySettings(window.__IG_SETTINGS__);"
+        ));
+    }
+    Ok(UpdateSettingsResponse {
+        settings: next,
+        requires_restart,
+    })
+}
+
+#[derive(Debug, Clone, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+struct WindowControlResponse {
+    maximized: bool,
+}
+
+#[tauri::command]
+fn window_control(
+    window: tauri::WebviewWindow,
+    action: String,
+) -> Result<WindowControlResponse, String> {
+    match action.trim().to_ascii_lowercase().as_str() {
+        "minimize" => {
+            window.minimize().map_err(|e| e.to_string())?;
+            Ok(WindowControlResponse {
+                maximized: window.is_maximized().unwrap_or(false),
+            })
+        }
+        "toggle_maximize" | "maximize" => {
+            let max = window.is_maximized().unwrap_or(false);
+            if max {
+                window.unmaximize().map_err(|e| e.to_string())?;
+            } else {
+                window.maximize().map_err(|e| e.to_string())?;
+            }
+            Ok(WindowControlResponse { maximized: !max })
+        }
+        "is_maximized" => Ok(WindowControlResponse {
+            maximized: window.is_maximized().unwrap_or(false),
+        }),
+        "close" => {
+            if window.label() == INSTAGRAM_WINDOW_LABEL {
+                let _ = window.eval("if (window.__onWindowHidden) window.__onWindowHidden();");
+                memory::set_webview_low_memory_mode(&window, true);
+                window.hide().map_err(|e| e.to_string())?;
+            } else {
+                window.close().map_err(|e| e.to_string())?;
+            }
+            Ok(WindowControlResponse {
+                maximized: window.is_maximized().unwrap_or(false),
+            })
+        }
+        "drag" => {
+            window.start_dragging().map_err(|e| e.to_string())?;
+            Ok(WindowControlResponse {
+                maximized: window.is_maximized().unwrap_or(false),
+            })
+        }
+        other => Err(format!("Unsupported window action: {other}")),
+    }
+}
+
+#[tauri::command]
+async fn check_for_updates() -> Result<updater::UpdateCheckResult, String> {
+    tokio::task::spawn_blocking(|| updater::check_for_updates(env!("CARGO_PKG_VERSION")))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn download_update(
+    app: AppHandle,
+    asset_url: String,
+    asset_name: String,
+    expected_sha256: Option<String>,
+    checksums_url: Option<String>,
+) -> Result<updater::DownloadedUpdate, String> {
+    let updates_dir = app
+        .path()
+        .download_dir()
+        .map_err(|e| e.to_string())?
+        .join("IG-Now")
+        .join("Updates");
+    let result = tokio::task::spawn_blocking(move || {
+        updater::download_verified_update(
+            &asset_url,
+            &asset_name,
+            expected_sha256.as_deref(),
+            checksums_url.as_deref(),
+            &updates_dir,
+        )
+    })
+    .await
+    .map_err(|e| e.to_string())??;
+    let _ = app.shell().open(result.path.clone(), None);
+    Ok(result)
+}
+
+#[tauri::command]
+fn restart_app(app: AppHandle) {
+    app.restart();
+}
+
+#[derive(Debug, Clone, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+struct AudioStatusResponse {
+    supported: bool,
+    muted: bool,
+    user_muted: bool,
+    hidden_muted: bool,
+    volume: f32,
+    peak: f32,
+    active_sessions: u32,
+}
+
+#[tauri::command]
+fn get_audio_status(
+    settings_state: tauri::State<'_, settings::SettingsState>,
+) -> AudioStatusResponse {
+    #[cfg(windows)]
+    {
+        let _ = settings_state;
+        let s = audio::get_audio_status();
+        AudioStatusResponse {
+            supported: s.supported,
+            muted: s.muted,
+            user_muted: s.user_muted,
+            hidden_muted: s.hidden_muted,
+            volume: s.volume,
+            peak: s.peak,
+            active_sessions: s.active_sessions,
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        let user_muted = settings_state.get().mute_app_audio;
+        AudioStatusResponse {
+            supported: false,
+            muted: user_muted,
+            user_muted,
+            hidden_muted: false,
+            volume: 1.0,
+            peak: 0.0,
+            active_sessions: 0,
+        }
+    }
 }
 
 #[tauri::command]
@@ -2078,6 +2288,7 @@ pub fn run() {
         .plugin(tauri_plugin_notification::init())
         .manage(notifications::MessageNotifications::default())
         .manage(downloader::DownloaderProbeState::default())
+        .manage(settings::SettingsState::default())
         .manage(zoom::ZoomState::default())
         .plugin(tauri_plugin_shell::init())
         // Launch-on-startup support; the app reads the `--minimized` argument
@@ -2100,7 +2311,14 @@ pub fn run() {
             submit_downloader_probe,
             download_post_selection,
             save_caption_file,
-            adjust_zoom
+            adjust_zoom,
+            get_settings,
+            update_settings,
+            window_control,
+            check_for_updates,
+            download_update,
+            restart_app,
+            get_audio_status
         ])
         .setup(|app| {
             if let Err(error) = tray::setup_tray(app.handle()) {
