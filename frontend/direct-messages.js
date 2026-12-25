@@ -10,11 +10,13 @@
   }
   function extractLinks(payload, fallbackThread = "") {
     const links = [];
+    const seen = typeof WeakSet === "function" ? new WeakSet() : null;
     const stack = [{ node: payload, text: "", thread: fallbackThread, item: "", depth: 0 }];
     let visited = 0;
     while (stack.length && visited++ < 20000) {
       const { node, text, thread, item, depth } = stack.pop();
-      if (!node || typeof node !== "object" || depth > 40) continue;
+      if (!node || typeof node !== "object" || depth > 40 || seen?.has(node)) continue;
+      seen?.add(node);
       const nextThread = String(node.thread_v2_id || node.thread_id || thread);
       const nextItem = String(node.item_id || node.message_id || item);
       const nextText = typeof (node.title_text || node.text) === "string" ? (node.title_text || node.text).trim() : text;
@@ -37,9 +39,13 @@
       try { return [JSON.parse(line)]; } catch { return []; }
     });
   }
-  function badgeCount(text) {
+  function readBadgeDetail(text) {
     const match = String(text).trim().match(/^(\d{1,4})(\+)?$/);
-    return match ? Math.min(9999, Number(match[1])) : null;
+    return match ? { count: Math.min(9999, Number(match[1])), capped: Boolean(match[2]) } : null;
+  }
+  function badgeCount(text) {
+    const detail = readBadgeDetail(text);
+    return detail ? detail.count : null;
   }
   if (typeof module === "object" && module.exports) {
     module.exports = { safeUrl, extractLinks, parsePayload, badgeCount };
@@ -50,6 +56,7 @@
   const document = root.document;
   const invoke = root.__TAURI__?.core?.invoke;
   const cache = new Map();
+  const linksByThread = new Map();
   let timer = null, lastCount = null, lastRoute = "", observer;
   let inboxCount = null;
   let inboxFailures = 0;
@@ -58,15 +65,49 @@
   const threadId = () => root.location.pathname.match(/^\/direct\/t\/([^/]+)/)?.[1] || "";
   const isDirect = () => /^\/direct(?:\/|$)/.test(root.location.pathname);
   const normalize = text => String(text).replace(/\s+/g, " ").trim();
-  function capture(text, requestThread) {
-    for (const payload of parsePayload(text)) {
-      const fallback = requestThread === threadId() ? requestThread : "";
-      for (const link of extractLinks(payload, fallback)) {
-        cache.set(`${link.thread}\0${link.item}\0${link.text}\0${link.url}`, link);
-        while (cache.size > 250) cache.delete(cache.keys().next().value);
+  function addCachedLink(key, link) {
+    if (cache.has(key)) cache.delete(key);
+    cache.set(key, link);
+    let bucket = linksByThread.get(link.thread);
+    if (!bucket) {
+      bucket = new Map();
+      linksByThread.set(link.thread, bucket);
+    }
+    bucket.set(key, link);
+    while (cache.size > 250) {
+      const oldestKey = cache.keys().next().value;
+      const oldest = cache.get(oldestKey);
+      cache.delete(oldestKey);
+      if (oldest) {
+        const oldBucket = linksByThread.get(oldest.thread);
+        if (oldBucket) {
+          oldBucket.delete(oldestKey);
+          if (!oldBucket.size) linksByThread.delete(oldest.thread);
+        }
       }
     }
-    if (isDirect()) schedule();
+  }
+  function captureObject(payload, requestThread) {
+    if (!payload || typeof payload !== "object") return;
+    const fallback = requestThread === threadId() ? requestThread : "";
+    let added = false;
+    for (const link of extractLinks(payload, fallback)) {
+      addCachedLink(`${link.thread}\0${link.item}\0${link.text}\0${link.url}`, link);
+      added = true;
+    }
+    if (added && isDirect()) schedule();
+  }
+  function capture(text, requestThread) {
+    if (typeof text !== "string" || !text.includes("xma_web_url")) return;
+    const fallback = requestThread === threadId() ? requestThread : "";
+    let added = false;
+    for (const payload of parsePayload(text)) {
+      for (const link of extractLinks(payload, fallback)) {
+        addCachedLink(`${link.thread}\0${link.item}\0${link.text}\0${link.url}`, link);
+        added = true;
+      }
+    }
+    if (added && isDirect()) schedule();
   }
   function readUnreadCount() {
     if (inboxCount !== null) return inboxCount;
@@ -74,11 +115,17 @@
     if (!anchor) return null;
     for (const node of anchor.querySelectorAll("span, div")) {
       if (node.children.length) continue;
-      const count = badgeCount(node.textContent);
-      if (count !== null) return count;
+      const detail = readBadgeDetail(node.textContent);
+      if (detail !== null) {
+        if (detail.capped && lastCount !== null && lastCount > detail.count) return lastCount;
+        return detail.count;
+      }
     }
-    const count = (anchor.getAttribute("aria-label") || "").match(/(\d+)\+?\s*(?:unread|new)/i);
-    return count ? Number(count[1]) : 0;
+    const match = (anchor.getAttribute("aria-label") || "").match(/(\d+)(\+)?\s*(?:unread|new)/i);
+    if (!match) return 0;
+    const count = Number(match[1]);
+    if (match[2] && lastCount !== null && lastCount > count) return lastCount;
+    return count;
   }
   function render() {
     timer = null;
@@ -96,16 +143,17 @@
         invoke("report_dm_unread", { count, viewingInbox: isDirect() }).catch(() => {});
       }
       const thread = threadId();
-      if (!thread || !cache.size) return;
+      const threadLinks = thread ? linksByThread.get(thread) : null;
+      if (!threadLinks || !threadLinks.size) return;
       const candidates = Array.from(document.querySelectorAll('[role="row"] [dir="auto"], main [dir="auto"]'))
         .filter(node => !node.closest(".ignow-dmlinks"))
         .map(node => ({ node, text: normalize(node.textContent) }));
-      for (const link of cache.values()) {
-        if (link.thread !== thread) continue;
+      for (const link of threadLinks.values()) {
         const targetText = normalize(link.text);
         const matches = candidates.filter(c => c.text === targetText);
         if (matches.length !== 1) continue;
         const row = matches[0].node.closest('[role="row"]') || matches[0].node.parentElement;
+        if (!row) continue;
         if (Array.from(row.querySelectorAll(".ignow-dmlink")).some(button => button.dataset.url === link.url)) continue;
         let box = row.querySelector(".ignow-dmlinks");
         if (!box) { box = document.createElement("div"); box.className = "ignow-dmlinks"; row.appendChild(box); }
@@ -136,10 +184,18 @@
       return parsed.origin === root.location.origin && (/\/direct\//.test(parsed.pathname) || /graphql/i.test(parsed.pathname));
     } catch { return false; }
   }
+  function scheduleInbox(delay) {
+    if (inboxTimer !== null) {
+      root.clearTimeout(inboxTimer);
+      inboxTimer = null;
+    }
+    if (!disposed) inboxTimer = root.setTimeout(refreshInbox, delay);
+  }
   const originalFetch = root.fetch;
   // The badge is capped at 9+; the signed-in inbox response provides the
   // uncapped unseen count. One sequential request per 30 s also works in tray.
   async function refreshInbox() {
+    inboxTimer = null;
     try {
       const response = await originalFetch.call(root, "/api/v1/direct_v2/inbox/?limit=20", {
         credentials: "same-origin", headers: { "X-IG-App-ID": "936619743392459" },
@@ -151,13 +207,14 @@
         inboxCount = payload.inbox.unseen_count;
         schedule();
       }
-      if (isDirect()) capture(JSON.stringify(payload), "");
+      if (isDirect()) captureObject(payload, "");
       inboxFailures = 0;
     } catch {
       inboxCount = null;
       inboxFailures = Math.min(inboxFailures + 1, 4);
+      schedule();
     } finally {
-      if (!disposed) inboxTimer = root.setTimeout(refreshInbox, Math.min(300000, 30000 * (2 ** inboxFailures)));
+      scheduleInbox(Math.min(300000, 30000 * (2 ** inboxFailures)));
     }
   }
   root.fetch = function (...args) {
@@ -176,7 +233,10 @@
     if (!requestContext.has(this)) this.addEventListener("load", () => {
       const context = requestContext.get(this);
       if (!context?.capture || !isDirect()) return;
-      try { capture(this.responseType === "json" ? JSON.stringify(this.response) : this.responseText, context.thread); }
+      try {
+        if (this.responseType === "json") captureObject(this.response, context.thread);
+        else capture(this.responseText, context.thread);
+      }
       catch { /* Binary and failed responses are not DM payloads. */ }
     });
     requestContext.set(this, { capture: isDmResponse(url), thread: threadId() });
@@ -222,13 +282,28 @@
       root.history[method] = function (...args) { const result = original.apply(this, args); schedule(); return result; };
     }
     render();
-    inboxTimer = root.setTimeout(refreshInbox, 5000);
-    root.addEventListener("pagehide", () => {
+    scheduleInbox(5000);
+    function teardown() {
       disposed = true;
-      observer.disconnect();
-      root.clearTimeout(timer);
-      root.clearTimeout(inboxTimer);
-    }, { once: true });
+      observer?.disconnect();
+      root.removeEventListener("popstate", schedule);
+      if (timer !== null) {
+        root.clearTimeout(timer);
+        timer = null;
+      }
+      if (inboxTimer !== null) {
+        root.clearTimeout(inboxTimer);
+        inboxTimer = null;
+      }
+    }
+    root.addEventListener("pagehide", teardown);
+    root.addEventListener("pageshow", event => {
+      if (!event?.persisted || !disposed) return;
+      disposed = false;
+      root.addEventListener("popstate", schedule);
+      render();
+      scheduleInbox(5000);
+    });
   }
   if (document.documentElement) start();
   else document.addEventListener("DOMContentLoaded", start, { once: true });

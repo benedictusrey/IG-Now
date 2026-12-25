@@ -12,7 +12,7 @@ pub struct UnreadTracker {
 }
 
 impl UnreadTracker {
-    fn update(&mut self, count: u32, suppress: bool, now: Instant) -> bool {
+    pub fn update(&mut self, count: u32, suppress: bool, now: Instant) -> bool {
         let count = count.min(9999);
         let previous = self.count.replace(count);
         let increased = previous.is_some_and(|value| count > value);
@@ -74,7 +74,6 @@ pub fn report_dm_unread(
     Ok(())
 }
 
-#[tauri::command]
 pub fn test_message_notification(app: AppHandle) -> Result<(), String> {
     app.notification().builder().title("IG-Now")
         .body("Message notifications are ready. Your operating system controls notification delivery.")

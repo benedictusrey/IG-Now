@@ -76,7 +76,12 @@ pub fn detect_image_format(bytes: &[u8]) -> Option<ImageFormat> {
             "avif", "avis", "heic", "heix", "hevc", "hevx", "mif1", "msf1",
         ];
         let mut brands = vec![String::from_utf8_lossy(&bytes[8..12]).to_ascii_lowercase()];
-        let limit = bytes.len().min(64);
+        let ftyp_end = u32::from_be_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]) as usize;
+        let limit = if ftyp_end >= 16 {
+            ftyp_end.min(bytes.len()).min(64)
+        } else {
+            bytes.len().min(64)
+        };
         let mut i = 16;
         while i + 4 <= limit {
             brands.push(String::from_utf8_lossy(&bytes[i..i + 4]).to_ascii_lowercase());
@@ -276,8 +281,11 @@ pub fn seed_has_unresolved_video(
                     if let Some(children) = map.get("carousel_media").and_then(|v| v.as_array()) {
                         for (idx, child) in children.iter().enumerate() {
                             if infer_node_media_kind(child, None) == NodeMediaHint::Video {
-                                let resolved =
-                                    post.items.get(idx).is_some_and(|item| item.kind == "video");
+                                let resolved = post
+                                    .items
+                                    .iter()
+                                    .find(|item| item.index == idx)
+                                    .is_some_and(|item| item.kind == "video");
                                 if !resolved {
                                     return true;
                                 }
@@ -295,7 +303,8 @@ pub fn seed_has_unresolved_video(
                                 if infer_node_media_kind(child, None) == NodeMediaHint::Video {
                                     let resolved = post
                                         .items
-                                        .get(idx)
+                                        .iter()
+                                        .find(|item| item.index == idx)
                                         .is_some_and(|item| item.kind == "video");
                                     if !resolved {
                                         return true;
@@ -374,10 +383,12 @@ mod tests {
             taken_at: String::new(),
             caption: String::new(),
             ffmpeg_available: true,
+            output_stem_preview: String::new(),
             items: vec![MediaItemSpec {
                 index: 0,
                 kind: "image".to_string(),
                 thumbnail_url: None,
+                output_filename_preview: String::new(),
                 formats: vec![VideoFormat {
                     id: "img-0".to_string(),
                     label: "720x1280 JPG".to_string(),
@@ -424,5 +435,57 @@ mod tests {
             infer_node_media_kind(&carousel_node, None),
             NodeMediaHint::Carousel
         );
+    }
+
+    #[test]
+    fn seed_has_unresolved_video_matches_sparse_carousel_by_item_index() {
+        let sparse_carousel = serde_json::json!({
+            "code": "C9Sparse",
+            "carousel_media": [
+                { "media_type": 1, "image_versions2": { "candidates": [{ "url": "https://cdn.instagram.com/0.jpg" }] } },
+                { "media_type": 1 },
+                { "media_type": 2, "video_versions": [{ "url": "https://cdn.instagram.com/2.mp4" }] }
+            ]
+        });
+        let post = InspectedPost {
+            shortcode: "C9Sparse".to_string(),
+            pk: "1".to_string(),
+            username: "creator".to_string(),
+            post_url: "https://www.instagram.com/p/C9Sparse/".to_string(),
+            taken_at: String::new(),
+            caption: String::new(),
+            ffmpeg_available: true,
+            output_stem_preview: String::new(),
+            items: vec![
+                MediaItemSpec {
+                    index: 0,
+                    kind: "image".to_string(),
+                    thumbnail_url: None,
+                    output_filename_preview: String::new(),
+                    formats: vec![],
+                },
+                MediaItemSpec {
+                    index: 2,
+                    kind: "video".to_string(),
+                    thumbnail_url: None,
+                    output_filename_preview: String::new(),
+                    formats: vec![],
+                },
+            ],
+        };
+        assert!(
+            !seed_has_unresolved_video(&sparse_carousel, &post, None),
+            "item at carousel index 2 is already resolved as video"
+        );
+    }
+
+    #[test]
+    fn detect_image_format_bounds_ftyp_scan_to_box_size() {
+        // 20-byte ftyp box (size=0x14, major="isom", minor=0, compat="mp41"),
+        // followed immediately by a free box whose payload contains "hevc" and "mif1".
+        let mp4_with_free =
+            b"\x00\x00\x00\x14ftypisom\x00\x00\x02\x00mp41\x00\x00\x00\x10freehevcmif1";
+        assert_eq!(detect_image_format(mp4_with_free), None);
+        assert!(is_valid_mp4_header(mp4_with_free));
     }
 }

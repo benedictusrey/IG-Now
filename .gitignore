@@ -38,6 +38,8 @@ IG-Now_v*.md
 # Local per-platform codebase snapshots & development truths (excluded from releases)
 /codebases/
 /electron-linux/bin/
+/anti-slop/
+/docs/superpowers/
 
 # Windows/macOS metadata
 Thumbs.db

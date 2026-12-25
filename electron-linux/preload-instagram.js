@@ -18,6 +18,8 @@ const ALLOWED_COMMANDS = new Set([
   "download_update",
   "restart_app",
   "get_audio_status",
+  "inspect_instagram_post",
+  "download_post_selection",
 ]);
 
 async function invoke(command, args = {}) {
@@ -31,16 +33,15 @@ async function invoke(command, args = {}) {
   return result.value;
 }
 
-contextBridge.exposeInMainWorld("__TAURI__", {
-  core: { invoke },
-});
-
 try {
   const isTop = window.top === window;
   const proto = window.location?.protocol || "";
   const host = (window.location?.hostname || "").toLowerCase();
-  const isIg = proto === "https:" && (host === "instagram.com" || host.endsWith(".instagram.com"));
+  const isIg = proto === "https:" && (host === "www.instagram.com" || host === "instagram.com");
   if (isTop && isIg) {
+    contextBridge.exposeInMainWorld("__TAURI__", {
+      core: { invoke },
+    });
     const scripts = ipcRenderer.sendSync("ignow:get-init-scripts");
     if (scripts?.settings) {
       contextBridge.exposeInMainWorld("__IG_SETTINGS__", scripts.settings);

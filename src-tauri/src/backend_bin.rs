@@ -1,13 +1,32 @@
 use std::{
     fs,
     io::{self, BufRead, Read, Write},
-    path::Path,
+    path::{Path, PathBuf},
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc, Mutex, OnceLock,
+    },
+    time::{Duration, Instant},
 };
 
+static SETTINGS_WRITE_LOCK: Mutex<()> = Mutex::new(());
+static UNREAD_STATE: OnceLock<(Instant, Mutex<ig_now_lib::notifications::UnreadTracker>)> =
+    OnceLock::new();
+
+fn unread_state() -> &'static (Instant, Mutex<ig_now_lib::notifications::UnreadTracker>) {
+    UNREAD_STATE.get_or_init(|| {
+        (
+            Instant::now(),
+            Mutex::new(ig_now_lib::notifications::UnreadTracker::default()),
+        )
+    })
+}
+
 use ig_now_lib::{
-    build_target_path, carousel_slide_stem, compute_centered_work_area_frame, downloader,
-    fetch_audio_only_to_path, fetch_media_with_fallbacks, media_detect, sanitize_header_value,
-    sanitize_path_segment, settings, single_selection_file_stem, updater, zoom,
+    build_target_path, carousel_slide_stem, compute_centered_work_area_frame,
+    download_post_selection_core, downloader, fetch_audio_only_to_path, fetch_media_with_fallbacks,
+    media_detect, sanitize_header_value, save_caption_file_core, save_media_bytes_core, settings,
+    single_selection_file_stem, tray, updater, zoom,
 };
 use serde_json::{json, Value};
 
@@ -44,7 +63,93 @@ fn classify_kind_json(kind: media_detect::DetectedMediaKind) -> Value {
     }
 }
 
-pub fn handle_op(op: &str, params: &Value) -> Result<Value, String> {
+const MAX_SAVE_MEDIA_BYTES: usize = 128 * 1024 * 1024;
+
+fn decode_base64_with_limit(input: &str, max_bytes: usize) -> Result<Vec<u8>, String> {
+    let max_b64_len = max_bytes.div_ceil(3) * 4;
+    if input.len() > max_b64_len {
+        return Err("Media payload exceeds maximum allowed size (128 MiB).".to_string());
+    }
+    fn val(b: u8) -> Option<u32> {
+        match b {
+            b'A'..=b'Z' => Some((b - b'A') as u32),
+            b'a'..=b'z' => Some((b - b'a' + 26) as u32),
+            b'0'..=b'9' => Some((b - b'0' + 52) as u32),
+            b'+' => Some(62),
+            b'/' => Some(63),
+            _ => None,
+        }
+    }
+    let mut out = Vec::with_capacity(input.len() * 3 / 4);
+    let mut acc: u32 = 0;
+    let mut bits: u32 = 0;
+    for b in input.bytes() {
+        if b == b'=' || b.is_ascii_whitespace() {
+            continue;
+        }
+        let v = val(b).ok_or_else(|| "Invalid base64 media payload.".to_string())?;
+        acc = (acc << 6) | v;
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            if out.len() >= max_bytes {
+                return Err("Media payload exceeds maximum allowed size (128 MiB).".to_string());
+            }
+            out.push(((acc >> bits) & 0xff) as u8);
+        }
+    }
+    Ok(out)
+}
+
+fn parse_media_bytes_param(params: &Value, max_bytes: usize) -> Result<Vec<u8>, String> {
+    if let Some(b64) = opt_str(params, "dataBase64") {
+        decode_base64_with_limit(b64, max_bytes)
+    } else if let Some(arr) = params.get("data").and_then(|v| v.as_array()) {
+        if arr.len() > max_bytes {
+            return Err("Media payload exceeds maximum allowed size (128 MiB).".to_string());
+        }
+        let mut bytes = Vec::with_capacity(arr.len());
+        for v in arr {
+            let byte = v
+                .as_u64()
+                .and_then(|n| u8::try_from(n).ok())
+                .ok_or_else(|| "Invalid byte in data array.".to_string())?;
+            bytes.push(byte);
+        }
+        Ok(bytes)
+    } else {
+        Err("dataBase64 or data is required".to_string())
+    }
+}
+
+fn parse_cookie_pairs(params: &Value) -> Vec<(String, String)> {
+    params
+        .get("pairs")
+        .and_then(|v| v.as_array())
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|item| {
+                    if let Some(pair) = item.as_array() {
+                        Some((
+                            pair.first()?.as_str()?.to_string(),
+                            pair.get(1)?.as_str()?.to_string(),
+                        ))
+                    } else {
+                        Some((
+                            item.get("name")?.as_str()?.to_string(),
+                            item.get("value")?.as_str()?.to_string(),
+                        ))
+                    }
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+pub fn handle_op_with_emit<F>(op: &str, params: &Value, mut emit: F) -> Result<Value, String>
+where
+    F: FnMut(&str, Value),
+{
     match op {
         "ping" => Ok(json!({ "version": env!("CARGO_PKG_VERSION") })),
         "find_ffmpeg" => Ok(json!(
@@ -54,21 +159,66 @@ pub fn handle_op(op: &str, params: &Value) -> Result<Value, String> {
             let input = opt_str(params, "url").unwrap_or("");
             Ok(json!(downloader::shortcode_from_url(input)))
         }
-        "shortcode_to_media_id" => {
-            let code = opt_str(params, "shortcode").unwrap_or("");
-            Ok(json!(downloader::shortcode_to_media_id(code)))
+        "build_about_js" => {
+            let runtime_label = opt_str(params, "runtimeLabel").unwrap_or("Electron Linux");
+            let subtitle = opt_str(params, "subtitle")
+                .unwrap_or("Desktop client for Instagram powered by a shared Rust downloader.");
+            let version = opt_str(params, "version").unwrap_or(env!("CARGO_PKG_VERSION"));
+            let disable_blur = opt_bool(params, "disableBackdropBlur").unwrap_or(false);
+            Ok(json!(tray::build_about_js(
+                runtime_label,
+                subtitle,
+                version,
+                disable_blur
+            )))
         }
-        "media_id_to_shortcode" => {
-            let id = opt_str(params, "mediaId").unwrap_or("");
-            Ok(json!(downloader::media_id_to_shortcode(id)))
+        "load_zoom" => {
+            let dir =
+                opt_str(params, "configDir").ok_or_else(|| "Missing configDir".to_string())?;
+            Ok(json!(zoom::load_saved_zoom(Path::new(dir))))
         }
-        "strip_media_range_params" => {
-            let url = opt_str(params, "url").unwrap_or("");
-            Ok(json!(downloader::strip_media_range_params(url)))
+        "save_zoom" => {
+            let dir =
+                opt_str(params, "configDir").ok_or_else(|| "Missing configDir".to_string())?;
+            let factor = opt_f64(params, "factor").unwrap_or(zoom::DEFAULT_ZOOM);
+            let clamped = zoom::clamp_zoom(factor);
+            zoom::save_zoom(Path::new(dir), clamped);
+            Ok(json!(clamped))
         }
-        "sanitize_path_segment" => {
-            let raw = opt_str(params, "raw").unwrap_or("");
-            Ok(json!(sanitize_path_segment(raw)))
+        "check_dm_unread" => {
+            let count = opt_u64(params, "count").unwrap_or(0).min(9999) as u32;
+            let (started, tracker) = unread_state();
+            let now_ms = opt_u64(params, "nowMs");
+            let (suppress, now) = match now_ms {
+                Some(ms) => (
+                    opt_bool(params, "suppress").unwrap_or(false),
+                    *started + Duration::from_millis(ms),
+                ),
+                None => {
+                    let now = Instant::now();
+                    let apply_grace = opt_bool(params, "applyGrace").unwrap_or(true);
+                    let grace =
+                        apply_grace && now.duration_since(*started) < Duration::from_secs(10);
+                    (grace || opt_bool(params, "suppress").unwrap_or(false), now)
+                }
+            };
+            let notify = tracker
+                .lock()
+                .map_err(|_| "Notification state unavailable".to_string())?
+                .update(count, suppress, now);
+            Ok(json!({ "notify": notify }))
+        }
+        "cookie_header_and_csrf_from_pairs" => {
+            let pairs = parse_cookie_pairs(params);
+            let (header, csrf) = downloader::cookie_header_and_csrf_from_pairs(&pairs);
+            if header.is_some() {
+                return Ok(json!({ "cookieHeader": header, "csrfToken": csrf }));
+            }
+            let fallback = opt_str(params, "fallbackCookie")
+                .map(sanitize_header_value)
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty());
+            Ok(json!({ "cookieHeader": fallback, "csrfToken": Value::Null }))
         }
         "build_target_path" => {
             let base =
@@ -126,7 +276,7 @@ pub fn handle_op(op: &str, params: &Value) -> Result<Value, String> {
             let action = zoom::parse_action(opt_str(params, "action").unwrap_or("get"))?;
             Ok(json!(zoom::step_zoom(current, action)))
         }
-        "compute_frame" => {
+        "compute_centered_work_area_frame" => {
             let frame = compute_centered_work_area_frame(
                 params.get("workX").and_then(|v| v.as_i64()).unwrap_or(0) as i32,
                 params.get("workY").and_then(|v| v.as_i64()).unwrap_or(0) as i32,
@@ -166,6 +316,91 @@ pub fn handle_op(op: &str, params: &Value) -> Result<Value, String> {
                 .unwrap_or_else(|| downloader::find_ffmpeg_binary().is_some());
             let post = downloader::extract_post_from_html(html, shortcode, has_ffmpeg);
             serde_json::to_value(post).map_err(|e| e.to_string())
+        }
+        "extract_post_from_probe" => {
+            let payload = opt_str(params, "payload").unwrap_or("");
+            let shortcode = opt_str(params, "shortcode");
+            let has_ffmpeg = opt_bool(params, "hasFfmpeg")
+                .unwrap_or_else(|| downloader::find_ffmpeg_binary().is_some());
+            let post = downloader::extract_post_from_json_text(payload, shortcode, has_ffmpeg)
+                .or_else(|| downloader::extract_post_from_html(payload, shortcode, has_ffmpeg));
+            serde_json::to_value(post).map_err(|e| e.to_string())
+        }
+        "save_media_bytes" => {
+            let base_dir =
+                opt_str(params, "baseDir").ok_or_else(|| "baseDir is required".to_string())?;
+            let media_type = opt_str(params, "mediaType").unwrap_or("image");
+            let subfolder = opt_str(params, "subfolder");
+            let file_stem = opt_str(params, "fileStem");
+            let data = parse_media_bytes_param(params, MAX_SAVE_MEDIA_BYTES)?;
+            let saved =
+                save_media_bytes_core(Path::new(base_dir), data, media_type, subfolder, file_stem)?;
+            Ok(json!(saved))
+        }
+        "save_caption_file" => {
+            let base_dir =
+                opt_str(params, "baseDir").ok_or_else(|| "baseDir is required".to_string())?;
+            let post: downloader::InspectedPost = serde_json::from_value(
+                params
+                    .get("post")
+                    .cloned()
+                    .ok_or_else(|| "post is required".to_string())?,
+            )
+            .map_err(|e| e.to_string())?;
+            let custom_caption = opt_str(params, "customCaption").map(str::to_string);
+            let subfolder = opt_str(params, "subfolder");
+            let file_stem = opt_str(params, "fileStem");
+            let saved = save_caption_file_core(
+                Path::new(base_dir),
+                post,
+                custom_caption,
+                subfolder,
+                file_stem,
+            )?;
+            Ok(json!(saved))
+        }
+        "download_post_selection" => {
+            let base_dir = PathBuf::from(
+                opt_str(params, "baseDir").ok_or_else(|| "baseDir is required".to_string())?,
+            );
+            let post: downloader::InspectedPost = serde_json::from_value(
+                params
+                    .get("post")
+                    .cloned()
+                    .ok_or_else(|| "post is required".to_string())?,
+            )
+            .map_err(|e| e.to_string())?;
+            let item_index = opt_u64(params, "itemIndex").unwrap_or(0) as usize;
+            let format_id = opt_str(params, "formatId").map(str::to_string);
+            let mode = opt_str(params, "mode").unwrap_or("single").to_string();
+            let custom_caption = opt_str(params, "customCaption").map(str::to_string);
+            let cookie_header = opt_str(params, "cookieHeader").map(str::to_string);
+            let ua = opt_str(params, "userAgent").unwrap_or(DEFAULT_UA);
+            let fut = download_post_selection_core(
+                base_dir,
+                post,
+                item_index,
+                format_id,
+                mode,
+                custom_caption,
+                cookie_header,
+                ua,
+                |completed, total| {
+                    emit(
+                        "downloader-progress",
+                        json!({ "completed": completed, "total": total }),
+                    );
+                },
+            );
+            let outcome = match tokio::runtime::Handle::try_current() {
+                Ok(handle) => handle.block_on(fut)?,
+                Err(_) => tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .map_err(|e| e.to_string())?
+                    .block_on(fut)?,
+            };
+            serde_json::to_value(outcome).map_err(|e| e.to_string())
         }
         "is_complete_seed" => {
             let seed_json = opt_str(params, "seedJson").unwrap_or("");
@@ -324,6 +559,9 @@ pub fn handle_op(op: &str, params: &Value) -> Result<Value, String> {
             let patch_val = params.get("patch").cloned().unwrap_or_else(|| json!({}));
             let patch: settings::SettingsPatch =
                 serde_json::from_value(patch_val).map_err(|e| e.to_string())?;
+            let _guard = SETTINGS_WRITE_LOCK
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
             let current = settings::load_settings(Path::new(dir));
             let next = settings::apply_patch(current, patch);
             settings::save_settings(Path::new(dir), &next)?;
@@ -355,7 +593,14 @@ pub fn handle_op(op: &str, params: &Value) -> Result<Value, String> {
     }
 }
 
-pub fn handle_rpc_line(line: &str) -> String {
+pub fn handle_op(op: &str, params: &Value) -> Result<Value, String> {
+    handle_op_with_emit(op, params, |_, _| {})
+}
+
+pub fn handle_rpc_line_with_emit<F>(line: &str, mut emit: F) -> String
+where
+    F: FnMut(Value),
+{
     let parsed: Result<Value, _> = serde_json::from_str(line);
     let req = match parsed {
         Ok(v) => v,
@@ -367,29 +612,78 @@ pub fn handle_rpc_line(line: &str) -> String {
     let id = req.get("id").cloned().unwrap_or(Value::Null);
     let op = req.get("op").and_then(|v| v.as_str()).unwrap_or("");
     let params = req.get("params").unwrap_or(&Value::Null);
-    match handle_op(op, params) {
+    let id_for_emit = id.clone();
+    match handle_op_with_emit(op, params, |event_name, payload| {
+        emit(json!({ "id": id_for_emit, "event": event_name, "payload": payload }));
+    }) {
         Ok(value) => json!({ "id": id, "ok": true, "value": value }).to_string(),
         Err(error) => json!({ "id": id, "ok": false, "error": error }).to_string(),
     }
 }
 
-fn main() {
-    let stdin = io::stdin();
-    let stdout = io::stdout();
-    let mut out = io::BufWriter::new(stdout.lock());
-    for line in stdin.lock().lines() {
+pub fn handle_rpc_line(line: &str) -> String {
+    handle_rpc_line_with_emit(line, |_| {})
+}
+
+pub async fn dispatch_rpc_stream<R, W, F>(reader: R, writer: W, handler: F)
+where
+    R: BufRead,
+    W: Write + Send + 'static,
+    F: Fn(&str, &mut dyn FnMut(Value)) -> String + Send + Sync + 'static,
+{
+    let out = Arc::new(Mutex::new(io::BufWriter::new(writer)));
+    let write_failed = Arc::new(AtomicBool::new(false));
+    let handler = Arc::new(handler);
+    let mut in_flight = tokio::task::JoinSet::new();
+
+    for line in reader.lines() {
+        while in_flight.try_join_next().is_some() {}
+        if write_failed.load(Ordering::Relaxed) {
+            break;
+        }
         let Ok(raw) = line else {
             break;
         };
-        let trimmed = raw.trim();
+        let trimmed = raw.trim().to_string();
         if trimmed.is_empty() {
             continue;
         }
-        let resp = handle_rpc_line(trimmed);
-        if writeln!(out, "{resp}").is_err() || out.flush().is_err() {
-            break;
-        }
+        let out = Arc::clone(&out);
+        let write_failed = Arc::clone(&write_failed);
+        let handler = Arc::clone(&handler);
+        in_flight.spawn_blocking(move || {
+            let out_emit = Arc::clone(&out);
+            let wf_emit = Arc::clone(&write_failed);
+            let mut emit = move |ev: Value| {
+                let mut guard = out_emit.lock().unwrap_or_else(|p| p.into_inner());
+                if writeln!(guard, "{ev}").is_err() || guard.flush().is_err() {
+                    wf_emit.store(true, Ordering::Relaxed);
+                }
+            };
+            let resp = handler(&trimmed, &mut emit);
+            let mut guard = out.lock().unwrap_or_else(|p| p.into_inner());
+            if writeln!(guard, "{resp}").is_err() || guard.flush().is_err() {
+                write_failed.store(true, Ordering::Relaxed);
+            }
+        });
     }
+
+    while in_flight.join_next().await.is_some() {}
+}
+
+fn main() {
+    let _ = unread_state();
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .expect("failed to initialize Tokio runtime");
+    rt.block_on(async {
+        let stdin = io::stdin();
+        dispatch_rpc_stream(stdin.lock(), io::stdout(), |line, emit| {
+            handle_rpc_line_with_emit(line, emit)
+        })
+        .await;
+    });
 }
 
 #[cfg(test)]
@@ -467,5 +761,245 @@ mod tests {
         assert_eq!(got["ok"], true);
         assert_eq!(got["value"]["showImageDownloadButton"], false);
         assert_eq!(got["value"]["appearance"], "amoled");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn rpc_handles_concurrent_requests_without_hol_blocking() {
+        use std::sync::{Condvar, Mutex};
+
+        let input = "{\"id\":1,\"op\":\"slow\"}\n{\"id\":2,\"op\":\"fast\"}\n";
+        let shared_buf = Arc::new(Mutex::new(Vec::<u8>::new()));
+        struct SharedWriter(Arc<Mutex<Vec<u8>>>);
+        impl Write for SharedWriter {
+            fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(buf);
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let gate = Arc::new((Mutex::new(false), Condvar::new()));
+        let gate_for_handler = Arc::clone(&gate);
+        dispatch_rpc_stream(
+            io::Cursor::new(input),
+            SharedWriter(Arc::clone(&shared_buf)),
+            move |line, emit| {
+                let req: Value = serde_json::from_str(line).unwrap();
+                let id = req["id"].as_u64().unwrap();
+                if id == 1 {
+                    let (lock, cvar) = &*gate_for_handler;
+                    let guard = lock.lock().unwrap();
+                    let (_guard, timeout) = cvar
+                        .wait_timeout_while(guard, std::time::Duration::from_secs(2), |done| !*done)
+                        .unwrap();
+                    assert!(
+                        !timeout.timed_out(),
+                        "op 1 waited for op 2: head-of-line blocking detected"
+                    );
+                    emit(json!({ "id": 1, "event": "downloader-progress", "payload": { "completed": 1, "total": 1 } }));
+                    json!({ "id": 1, "ok": true, "value": "slow-done" }).to_string()
+                } else {
+                    let (lock, cvar) = &*gate_for_handler;
+                    *lock.lock().unwrap() = true;
+                    cvar.notify_all();
+                    json!({ "id": 2, "ok": true, "value": "fast-done" }).to_string()
+                }
+            },
+        )
+        .await;
+
+        let out = String::from_utf8(shared_buf.lock().unwrap().clone()).unwrap();
+        let messages: Vec<Value> = out
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        let events: Vec<&Value> = messages
+            .iter()
+            .filter(|v| v.get("event").is_some())
+            .collect();
+        let responses: Vec<&Value> = messages.iter().filter(|v| v.get("ok").is_some()).collect();
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0]["event"], "downloader-progress");
+        assert_eq!(responses.len(), 2);
+        let ids: Vec<u64> = responses
+            .iter()
+            .map(|v| v["id"].as_u64().unwrap())
+            .collect();
+        assert!(ids.contains(&1) && ids.contains(&2));
+        for resp in &responses {
+            assert_eq!(resp["ok"], true);
+        }
+    }
+
+    #[test]
+    fn rpc_build_about_js_and_zoom_persistence_roundtrip() {
+        let ver = env!("CARGO_PKG_VERSION");
+        let about_req = json!({
+            "id": 10,
+            "op": "build_about_js",
+            "params": {
+                "runtimeLabel": "Electron Linux",
+                "subtitle": "Desktop client for Instagram powered by a shared Rust downloader.",
+                "version": ver,
+                "disableBackdropBlur": true
+            }
+        })
+        .to_string();
+        let about_res: Value = serde_json::from_str(&handle_rpc_line(&about_req)).unwrap();
+        assert_eq!(about_res["ok"], true, "build_about_js failed: {about_res}");
+        let js = about_res["value"].as_str().unwrap();
+        assert!(js.contains("Electron Linux"));
+        assert!(js.contains(&format!("v{ver}")));
+        assert!(!js.contains("backdrop-filter:blur("));
+        assert!(js.contains("var(--ab-scrim-solid)"));
+
+        let dir = std::env::temp_dir().join(format!("ignow-rpc-zoom-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let save_req = json!({
+            "id": 11,
+            "op": "save_zoom",
+            "params": { "configDir": dir.to_string_lossy(), "factor": 1.3 }
+        })
+        .to_string();
+        let saved: Value = serde_json::from_str(&handle_rpc_line(&save_req)).unwrap();
+        assert_eq!(saved["ok"], true, "save_zoom failed: {saved}");
+        assert_eq!(saved["value"], 1.3);
+
+        let load_req = json!({
+            "id": 12,
+            "op": "load_zoom",
+            "params": { "configDir": dir.to_string_lossy() }
+        })
+        .to_string();
+        let loaded: Value = serde_json::from_str(&handle_rpc_line(&load_req)).unwrap();
+        let _ = fs::remove_dir_all(&dir);
+        assert_eq!(loaded["ok"], true, "load_zoom failed: {loaded}");
+        assert_eq!(loaded["value"], 1.3);
+
+        let cookie_req = json!({
+            "id": 13,
+            "op": "cookie_header_and_csrf_from_pairs",
+            "params": {
+                "pairs": [
+                    { "name": "sessionid", "value": "abc123\r\n" },
+                    { "name": "csrftoken", "value": "tok999" },
+                    { "name": "sessionid", "value": "dup" }
+                ]
+            }
+        })
+        .to_string();
+        let cookie_res: Value = serde_json::from_str(&handle_rpc_line(&cookie_req)).unwrap();
+        assert_eq!(cookie_res["ok"], true, "cookie RPC failed: {cookie_res}");
+        assert_eq!(
+            cookie_res["value"]["cookieHeader"],
+            "sessionid=abc123; csrftoken=tok999"
+        );
+        assert_eq!(cookie_res["value"]["csrfToken"], "tok999");
+
+        let cap_dir =
+            std::env::temp_dir().join(format!("ignow-rpc-caption-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&cap_dir);
+        let cap_req = json!({
+            "id": 14,
+            "op": "save_caption_file",
+            "params": {
+                "baseDir": cap_dir.to_string_lossy(),
+                "post": {
+                    "shortcode": "C9TestCap",
+                    "pk": "123",
+                    "username": "author",
+                    "postUrl": "https://www.instagram.com/p/C9TestCap/",
+                    "takenAt": "2026-12-25T00:00:00Z",
+                    "caption": "hello rust",
+                    "ffmpegAvailable": false,
+                    "items": []
+                },
+                "fileStem": "cap_out"
+            }
+        })
+        .to_string();
+        let cap_res: Value = serde_json::from_str(&handle_rpc_line(&cap_req)).unwrap();
+        assert_eq!(cap_res["ok"], true, "save_caption_file failed: {cap_res}");
+        let cap_path = cap_res["value"].as_str().unwrap();
+        assert!(fs::read_to_string(cap_path).unwrap().contains("hello rust"));
+        let _ = fs::remove_dir_all(&cap_dir);
+
+        let unread = |id, count, suppress, now_ms| -> Value {
+            let req = json!({
+                "id": id,
+                "op": "check_dm_unread",
+                "params": { "count": count, "suppress": suppress, "nowMs": now_ms }
+            })
+            .to_string();
+            serde_json::from_str(&handle_rpc_line(&req)).unwrap()
+        };
+        assert_eq!(unread(15, 4, false, 1000)["value"]["notify"], false);
+        assert_eq!(unread(16, 4, false, 2000)["value"]["notify"], false);
+        assert_eq!(unread(17, 0, false, 3000)["value"]["notify"], false);
+        assert_eq!(unread(18, 1, true, 4000)["value"]["notify"], false);
+        assert_eq!(unread(19, 2, false, 5000)["value"]["notify"], true);
+        assert_eq!(unread(20, 3, false, 6000)["value"]["notify"], false);
+        assert_eq!(unread(21, 4, false, 11000)["value"]["notify"], true);
+
+        for removed in [
+            "shortcode_to_media_id",
+            "media_id_to_shortcode",
+            "strip_media_range_params",
+            "sanitize_path_segment",
+        ] {
+            let req = json!({ "id": 99, "op": removed }).to_string();
+            let res: Value = serde_json::from_str(&handle_rpc_line(&req)).unwrap();
+            assert_eq!(res["ok"], false, "unused op {removed} should be pruned");
+        }
+    }
+
+    #[test]
+    fn rpc_save_media_bytes_rejects_invalid_bytes_and_oversize_payload() {
+        assert_eq!(
+            MAX_SAVE_MEDIA_BYTES.div_ceil(3) * 4,
+            (MAX_SAVE_MEDIA_BYTES + 2) / 3 * 4
+        );
+        let dir = std::env::temp_dir().join(format!("ignow-rpc-cap-{}", std::process::id()));
+        for bad_data in [json!([256]), json!([-1]), json!(["x"])] {
+            let req = json!({
+                "id": 100,
+                "op": "save_media_bytes",
+                "params": {
+                    "baseDir": dir.to_string_lossy(),
+                    "mediaType": "text",
+                    "data": bad_data
+                }
+            })
+            .to_string();
+            let res: Value = serde_json::from_str(&handle_rpc_line(&req)).unwrap();
+            assert_eq!(res["ok"], false, "invalid data {bad_data} must fail: {res}");
+        }
+
+        let oversize_arr = json!({ "data": vec![0u8; 17] });
+        assert!(parse_media_bytes_param(&oversize_arr, 16).is_err());
+
+        let oversize_b64 = json!({ "dataBase64": "A".repeat(25) });
+        assert!(parse_media_bytes_param(&oversize_b64, 16).is_err());
+
+        let oversize_decoded_b64 = json!({ "dataBase64": "A".repeat(24) });
+        assert!(parse_media_bytes_param(&oversize_decoded_b64, 16).is_err());
+
+        let bad_b64_req = json!({
+            "id": 101,
+            "op": "save_media_bytes",
+            "params": {
+                "baseDir": dir.to_string_lossy(),
+                "mediaType": "text",
+                "dataBase64": "!!!"
+            }
+        })
+        .to_string();
+        let bad_b64_res: Value = serde_json::from_str(&handle_rpc_line(&bad_b64_req)).unwrap();
+        assert_eq!(bad_b64_res["ok"], false);
+
+        let valid_b64 = json!({ "dataBase64": "aGVsbG8=" });
+        assert_eq!(parse_media_bytes_param(&valid_b64, 16).unwrap(), b"hello");
     }
 }

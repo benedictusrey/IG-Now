@@ -11,7 +11,7 @@
   const invoke = window.__TAURI__?.core?.invoke;
   const mediaCacheMap = new Map();
   const DEFAULT_SETTINGS = {
-    borderlessTitlebar: false,
+    borderlessTitlebar: true,
     showImageDownloadButton: true,
     showSidebarFollowingButton: true,
     muteReelsByDefault: false,
@@ -29,6 +29,7 @@
     toast: null,
     viewer: null,
     settingsModal: null,
+    noteClipModal: null,
     settings: initialSettings,
     userAudioPreference: initialSettings.muteReelsByDefault ? "muted" : "auto",
     activeVideo: null,
@@ -36,11 +37,57 @@
     // True while IG-Now itself is assigning `video.muted` — the volumechange
     // guard must not fight our own assignments (they fire synchronously).
     volumeGuardSuppressed: false,
+    // True while IG-Now itself is clicking Instagram's native mute toggle —
+    // prevents neighbor video volumechange events from flipping global pref.
+    autoNativeSyncActive: false,
     navHistory: [window.location.href],
     navIndex: 0,
     mediaCache: mediaCacheMap,
     rawNodeCache: mediaCacheMap
   };
+  const REFRESH_STATE_KEY = "__ignow_refresh_state";
+  const REFRESH_STATE_MAX_AGE_MS = 30000;
+  const DRAFT_WARNING_WINDOW_MS = 3000;
+  const isMacPlatform = () => /Mac|iPhone|iPad|iPod/i.test(
+    navigator.userAgentData?.platform || navigator.platform || navigator.userAgent || ""
+  );
+  const modKeyLabel = () => (isMacPlatform() ? "Cmd" : "Ctrl");
+  let activeBorderless = Boolean(state.settings.borderlessTitlebar);
+  let borderlessRestartPending = false;
+  let pendingBorderlessPatch = false;
+  let settingsSaveQueue = Promise.resolve();
+  let lastDraftWarnAt = 0;
+  let refreshSpinTimer = null;
+
+  (function restoreRefreshState() {
+    try {
+      const raw = window.sessionStorage?.getItem(REFRESH_STATE_KEY);
+      if (!raw) return;
+      window.sessionStorage.removeItem(REFRESH_STATE_KEY);
+      const saved = JSON.parse(raw);
+      if (!saved || typeof saved !== "object") return;
+      if (typeof saved.ts !== "number" || !Number.isFinite(saved.ts) || Date.now() - saved.ts > REFRESH_STATE_MAX_AGE_MS || saved.ts - Date.now() > 5000) {
+        return;
+      }
+      if (Array.isArray(saved.navHistory) && saved.navHistory.length > 0) {
+        const allValid = saved.navHistory.filter(u => typeof u === "string" && u.length > 0);
+        const trimmedCount = Math.max(0, allValid.length - 60);
+        const cleaned = trimmedCount > 0 ? allValid.slice(-60) : allValid;
+        if (cleaned.length > 0) {
+          state.navHistory = cleaned;
+          const idx = typeof saved.navIndex === "number" && Number.isFinite(saved.navIndex)
+            ? Math.trunc(saved.navIndex) - trimmedCount
+            : cleaned.length - 1;
+          state.navIndex = Math.max(0, Math.min(idx, cleaned.length - 1));
+        }
+      }
+      if (saved.userAudioPreference === "muted" || saved.userAudioPreference === "unmuted" || saved.userAudioPreference === "auto") {
+        state.userAudioPreference = saved.userAudioPreference;
+      }
+    } catch {
+      // Ignore storage restrictions or malformed snapshots.
+    }
+  })();
   const controlActions = new WeakMap();
   const videoControllers = new WeakMap();
 
@@ -215,7 +262,7 @@
       right: 0 !important;
       bottom: 0 !important;
       left: 0 !important;
-      z-index: 2147483647 !important;
+      z-index: 2147483642 !important;
       display: flex !important;
       align-items: center !important;
       gap: 4px !important;
@@ -408,6 +455,7 @@
       height: 26px !important;
     }
 
+    .ignow-sidebar-refresh,
     .ignow-sidebar-back,
     .ignow-sidebar-forward,
     .ignow-sidebar-downloader {
@@ -429,18 +477,21 @@
       transition: background-color 140ms ease, opacity 140ms ease;
     }
 
+    .ignow-sidebar-refresh:hover,
     .ignow-sidebar-back:hover:not([aria-disabled="true"]),
     .ignow-sidebar-forward:hover:not([aria-disabled="true"]),
     .ignow-sidebar-downloader:hover {
       background: rgba(128, 128, 128, 0.16);
     }
 
+    .ignow-sidebar-refresh:active,
     .ignow-sidebar-back:active:not([aria-disabled="true"]),
     .ignow-sidebar-forward:active:not([aria-disabled="true"]),
     .ignow-sidebar-downloader:active {
       transform: scale(0.98);
     }
 
+    .ignow-sidebar-refresh:focus-visible,
     .ignow-sidebar-back:focus-visible,
     .ignow-sidebar-forward:focus-visible,
     .ignow-sidebar-downloader:focus-visible {
@@ -453,6 +504,7 @@
       opacity: 0.42;
     }
 
+    .ignow-sidebar-refresh__icon,
     .ignow-sidebar-back__icon,
     .ignow-sidebar-forward__icon,
     .ignow-sidebar-downloader__icon {
@@ -460,6 +512,15 @@
       width: 24px;
       height: 24px;
       transition: transform 140ms ease;
+    }
+
+    @keyframes ignow-refresh-spin {
+      from { transform: rotate(0deg); }
+      to { transform: rotate(360deg); }
+    }
+
+    .ignow-sidebar-refresh--spinning .ignow-sidebar-refresh__icon {
+      animation: ignow-refresh-spin 320ms cubic-bezier(0.23, 1, 0.32, 1);
     }
 
     .ignow-sidebar-back:hover:not([aria-disabled="true"]) .ignow-sidebar-back__icon {
@@ -470,6 +531,7 @@
       transform: translateX(2px);
     }
 
+    .ignow-sidebar-refresh__label,
     .ignow-sidebar-back__label,
     .ignow-sidebar-forward__label,
     .ignow-sidebar-downloader__label {
@@ -479,6 +541,7 @@
       white-space: nowrap;
     }
 
+    .ignow-sidebar-refresh--compact,
     .ignow-sidebar-back--compact,
     .ignow-sidebar-forward--compact,
     .ignow-sidebar-downloader--compact {
@@ -488,6 +551,7 @@
       gap: 0;
     }
 
+    .ignow-sidebar-refresh--compact .ignow-sidebar-refresh__label,
     .ignow-sidebar-back--compact .ignow-sidebar-back__label,
     .ignow-sidebar-forward--compact .ignow-sidebar-forward__label,
     .ignow-sidebar-downloader--compact .ignow-sidebar-downloader__label {
@@ -658,13 +722,18 @@
     @media (prefers-reduced-motion: reduce) {
       .ignow-image-download-btn,
       .ignow-video-controls__volume-slider,
+      .ignow-sidebar-refresh,
       .ignow-sidebar-back,
       .ignow-sidebar-forward,
       .ignow-sidebar-downloader,
+      .ignow-sidebar-refresh__icon,
       .ignow-sidebar-back__icon,
       .ignow-sidebar-forward__icon,
       .ignow-sidebar-downloader__icon {
         transition: none !important;
+      }
+      .ignow-sidebar-refresh--spinning .ignow-sidebar-refresh__icon {
+        animation: none !important;
       }
     }
 
@@ -720,11 +789,197 @@
       white-space: nowrap;
       z-index: 2;
     }
+    ${window.__ignowDisableBackdropBlur ? `
+    .ignow-media-viewer,
+    .ignow-note-clip-modal {
+      backdrop-filter: none !important;
+      -webkit-backdrop-filter: none !important;
+      background: rgba(0, 0, 0, 0.9) !important;
+    }` : ""}
 
+    html.ignow-hide-image-dl .ignow-image-download-btn {
+      display: none !important;
+    }
+
+    html[data-ignow-appearance="graphite"] body,
+    html[data-ignow-appearance="graphite"] main,
+    html[data-ignow-appearance="graphite"] [role="navigation"] {
+      background-color: #16171a !important;
+    }
+    html[data-ignow-appearance="graphite"] .ignow-media-menu {
+      --st-surface: #16171a;
+      --st-bg: #111215;
+      --st-surface-alt: #1b1d22;
+      --st-border-strong: rgba(255, 255, 255, 0.16);
+    }
+
+    html[data-ignow-appearance="amoled"] body,
+    html[data-ignow-appearance="amoled"] main,
+    html[data-ignow-appearance="amoled"] [role="navigation"] {
+      background-color: #000 !important;
+    }
+    html[data-ignow-appearance="amoled"] .ignow-media-menu {
+      --st-surface: #050506;
+      --st-bg: #000000;
+      --st-surface-alt: #0a0a0c;
+      --st-border-strong: rgba(255, 255, 255, 0.20);
+    }
+
+    .ignow-sidebar-following {
+      display: flex;
+      align-items: center;
+      gap: 16px;
+      width: 100%;
+      min-height: 44px;
+      margin: 2px 0;
+      padding: 10px 12px;
+      border: 0;
+      border-radius: 8px;
+      background: transparent;
+      color: inherit;
+      font: 400 15px/20px -apple-system, BlinkMacSystemFont, "Segoe UI", Arial, sans-serif;
+      text-align: left;
+      cursor: pointer;
+      transition: background-color 140ms cubic-bezier(0.23, 1, 0.32, 1);
+    }
+    .ignow-sidebar-following:hover {
+      background: rgba(128, 128, 128, 0.14);
+    }
+    .ignow-sidebar-following:focus-visible {
+      outline: 2px solid #4a90ff;
+      outline-offset: -2px;
+    }
+    .ignow-sidebar-following__icon {
+      width: 24px;
+      height: 24px;
+      flex: 0 0 24px;
+    }
+    .ignow-sidebar-following--compact {
+      justify-content: center;
+      gap: 0;
+      padding: 10px 0;
+    }
+    .ignow-sidebar-following--compact .ignow-sidebar-following__label {
+      display: none;
+    }
+
+    html.ignow-borderless .ignow-media-viewer {
+      padding-top: 44px;
+    }
+
+    #ignow-titlebar-overlay,
+    #ignow-titlebar-overlay * {
+      box-sizing: border-box;
+    }
+    #ignow-titlebar-overlay {
+      position: fixed;
+      top: 0;
+      left: 0;
+      right: 0;
+      height: 32px;
+      z-index: 2147483647;
+      display: flex;
+      align-items: stretch;
+      justify-content: flex-end;
+      pointer-events: none;
+      font: 12px/1 "Segoe UI", -apple-system, BlinkMacSystemFont, sans-serif;
+    }
+    #ignow-titlebar-overlay .ignow-titlebar-drag {
+      flex: 1 1 auto;
+      height: 12px;
+      pointer-events: auto;
+      -webkit-app-region: drag;
+      cursor: default;
+    }
+    #ignow-titlebar-overlay .ignow-titlebar-controls {
+      display: inline-flex;
+      align-items: stretch;
+      height: 32px;
+      pointer-events: auto;
+      -webkit-app-region: no-drag;
+      background: rgba(20, 20, 24, 0.88);
+      ${window.__ignowDisableBackdropBlur ? "" : "backdrop-filter: blur(8px);"}
+      border-bottom-left-radius: 10px;
+      border-left: 1px solid rgba(255, 255, 255, 0.14);
+      border-bottom: 1px solid rgba(255, 255, 255, 0.14);
+      box-shadow: 0 4px 16px rgba(0, 0, 0, 0.28);
+      overflow: hidden;
+    }
+    #ignow-titlebar-overlay[data-theme="light"] .ignow-titlebar-controls {
+      background: rgba(248, 249, 251, 0.92);
+      border-color: rgba(0, 0, 0, 0.14);
+      box-shadow: 0 4px 16px rgba(0, 0, 0, 0.12);
+      color: #141417;
+    }
+    #ignow-titlebar-overlay .ignow-titlebar-btn {
+      width: 44px;
+      height: 32px;
+      padding: 0;
+      border: 0;
+      background: transparent;
+      color: #f5f5f5;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      cursor: pointer;
+      transition: background-color 120ms cubic-bezier(0.23, 1, 0.32, 1);
+    }
+    #ignow-titlebar-overlay .ignow-titlebar-btn svg {
+      width: 12px;
+      height: 12px;
+      display: block;
+      pointer-events: none;
+    }
+    #ignow-titlebar-overlay[data-theme="light"] .ignow-titlebar-btn {
+      color: #141417;
+    }
+    #ignow-titlebar-overlay .ignow-titlebar-btn:hover {
+      background: rgba(255, 255, 255, 0.14);
+    }
+    #ignow-titlebar-overlay .ignow-titlebar-btn:active {
+      background: rgba(255, 255, 255, 0.22);
+    }
+    #ignow-titlebar-overlay[data-theme="light"] .ignow-titlebar-btn:hover {
+      background: rgba(0, 0, 0, 0.08);
+    }
+    #ignow-titlebar-overlay[data-theme="light"] .ignow-titlebar-btn:active {
+      background: rgba(0, 0, 0, 0.16);
+    }
+    #ignow-titlebar-overlay .ignow-titlebar-btn--close:hover {
+      background: #e11d48;
+      color: #fff;
+    }
+    #ignow-titlebar-overlay .ignow-titlebar-btn--close:active {
+      background: #be123c;
+      color: #fff;
+    }
+    #ignow-titlebar-overlay .ignow-titlebar-btn:focus-visible {
+      outline: 2px solid #4a90ff;
+      outline-offset: -2px;
+    }
+    @media (prefers-reduced-motion: reduce) {
+      .ignow-sidebar-following,
+      .ignow-titlebar-btn {
+        transition: none !important;
+      }
+    }
+  `;
+
+  let noteClipStyleEl = null;
+  function ensureNoteClipStyle() {
+    if (noteClipStyleEl?.isConnected) return noteClipStyleEl;
+    const existing = document.getElementById("ignow-note-clip-style");
+    if (existing) {
+      noteClipStyleEl = existing;
+      return existing;
+    }
+    const el = document.createElement("style");
+    el.id = "ignow-note-clip-style";
+    el.textContent = `
     .ignow-note-clip-modal {
       position: fixed;
       inset: 0;
-      z-index: 2147483647;
+      z-index: 2147483646;
       display: flex;
       align-items: center;
       justify-content: center;
@@ -1000,409 +1255,805 @@
       outline-offset: 2px;
     }
     ${window.__ignowDisableBackdropBlur ? `
-    .ignow-media-viewer,
     .ignow-note-clip-modal {
       backdrop-filter: none !important;
       -webkit-backdrop-filter: none !important;
       background: rgba(0, 0, 0, 0.9) !important;
+    }` : ""}
+    `;
+    (document.head || document.documentElement)?.appendChild(el);
+    noteClipStyleEl = el;
+    return el;
+  }
+
+  let settingsStyleEl = null;
+  function ensureSettingsStyle() {
+    if (settingsStyleEl?.isConnected) return settingsStyleEl;
+    const existing = document.getElementById("ignow-settings-style");
+    if (existing) {
+      settingsStyleEl = existing;
+      return existing;
     }
+    const el = document.createElement("style");
+    el.id = "ignow-settings-style";
+    el.textContent = `
+    html[data-ignow-appearance="graphite"] .ignow-settings-modal {
+      --st-surface: #16171a;
+      --st-bg: #111215;
+      --st-surface-alt: #1b1d22;
+      --st-border-strong: rgba(255, 255, 255, 0.16);
+    }
+    html[data-ignow-appearance="amoled"] .ignow-settings-modal {
+      --st-surface: #050506;
+      --st-bg: #000000;
+      --st-surface-alt: #0a0a0c;
+      --st-border-strong: rgba(255, 255, 255, 0.20);
+    }
+    ${window.__ignowDisableBackdropBlur ? `
     .ignow-settings-modal {
       backdrop-filter: none !important;
       -webkit-backdrop-filter: none !important;
       background: rgba(0, 0, 0, 0.9) !important;
     }` : ""}
 
-    html.ignow-hide-image-dl .ignow-image-download-btn {
-      display: none !important;
-    }
-
-    html[data-ignow-appearance="graphite"] body,
-    html[data-ignow-appearance="graphite"] main,
-    html[data-ignow-appearance="graphite"] [role="navigation"] {
-      background-color: #16171a !important;
-    }
-    html[data-ignow-appearance="graphite"] .ignow-media-menu,
-    html[data-ignow-appearance="graphite"] .ignow-settings-panel {
-      background: #1b1d22;
-      border-color: rgba(255, 255, 255, 0.14);
-    }
-
-    html[data-ignow-appearance="amoled"] body,
-    html[data-ignow-appearance="amoled"] main,
-    html[data-ignow-appearance="amoled"] [role="navigation"] {
-      background-color: #000 !important;
-    }
-    html[data-ignow-appearance="amoled"] .ignow-media-menu,
-    html[data-ignow-appearance="amoled"] .ignow-settings-panel {
-      background: #050506;
-      border-color: rgba(255, 255, 255, 0.18);
-    }
-
-    .ignow-sidebar-following {
-      display: flex;
-      align-items: center;
-      gap: 16px;
-      width: 100%;
-      min-height: 44px;
-      margin: 2px 0;
-      padding: 10px 12px;
-      border: 0;
-      border-radius: 8px;
-      background: transparent;
-      color: inherit;
-      font: 400 15px/20px -apple-system, BlinkMacSystemFont, "Segoe UI", Arial, sans-serif;
-      text-align: left;
-      cursor: pointer;
-      transition: background-color 140ms cubic-bezier(0.23, 1, 0.32, 1);
-    }
-    .ignow-sidebar-following:hover {
-      background: rgba(128, 128, 128, 0.14);
-    }
-    .ignow-sidebar-following:focus-visible {
-      outline: 2px solid #4a90ff;
-      outline-offset: -2px;
-    }
-    .ignow-sidebar-following__icon {
-      width: 24px;
-      height: 24px;
-      flex: 0 0 24px;
-    }
-    .ignow-sidebar-following--compact {
-      justify-content: center;
-      gap: 0;
-      padding: 10px 0;
-    }
-    .ignow-sidebar-following--compact .ignow-sidebar-following__label {
-      display: none;
-    }
-
-    html.ignow-borderless .ignow-media-viewer {
-      padding-top: 44px;
-    }
-
-    #ignow-titlebar-overlay,
-    #ignow-titlebar-overlay * {
-      box-sizing: border-box;
-    }
-    #ignow-titlebar-overlay {
-      position: fixed;
-      top: 0;
-      left: 0;
-      right: 0;
-      height: 32px;
-      z-index: 2147483647;
-      display: flex;
-      align-items: stretch;
-      justify-content: flex-end;
-      pointer-events: none;
-      font: 12px/1 "Segoe UI", -apple-system, BlinkMacSystemFont, sans-serif;
-    }
-    #ignow-titlebar-overlay .ignow-titlebar-drag {
-      flex: 1 1 auto;
-      height: 12px;
-      pointer-events: auto;
-      -webkit-app-region: drag;
-      cursor: default;
-    }
-    #ignow-titlebar-overlay .ignow-titlebar-controls {
-      display: inline-flex;
-      align-items: stretch;
-      height: 32px;
-      pointer-events: auto;
-      -webkit-app-region: no-drag;
-      background: rgba(20, 20, 24, 0.88);
-      ${window.__ignowDisableBackdropBlur ? "" : "backdrop-filter: blur(8px);"}
-      border-bottom-left-radius: 10px;
-      border-left: 1px solid rgba(255, 255, 255, 0.14);
-      border-bottom: 1px solid rgba(255, 255, 255, 0.14);
-      box-shadow: 0 4px 16px rgba(0, 0, 0, 0.28);
-      overflow: hidden;
-    }
-    #ignow-titlebar-overlay[data-theme="light"] .ignow-titlebar-controls {
-      background: rgba(248, 249, 251, 0.92);
-      border-color: rgba(0, 0, 0, 0.14);
-      box-shadow: 0 4px 16px rgba(0, 0, 0, 0.12);
-      color: #141417;
-    }
-    #ignow-titlebar-overlay .ignow-titlebar-btn {
-      width: 44px;
-      height: 32px;
-      padding: 0;
-      border: 0;
-      background: transparent;
-      color: #f5f5f5;
-      display: inline-flex;
-      align-items: center;
-      justify-content: center;
-      cursor: pointer;
-      transition: background-color 120ms cubic-bezier(0.23, 1, 0.32, 1);
-    }
-    #ignow-titlebar-overlay .ignow-titlebar-btn svg {
-      width: 12px;
-      height: 12px;
-      display: block;
-      pointer-events: none;
-    }
-    #ignow-titlebar-overlay[data-theme="light"] .ignow-titlebar-btn {
-      color: #141417;
-    }
-    #ignow-titlebar-overlay .ignow-titlebar-btn:hover {
-      background: rgba(255, 255, 255, 0.14);
-    }
-    #ignow-titlebar-overlay .ignow-titlebar-btn:active {
-      background: rgba(255, 255, 255, 0.22);
-    }
-    #ignow-titlebar-overlay[data-theme="light"] .ignow-titlebar-btn:hover {
-      background: rgba(0, 0, 0, 0.08);
-    }
-    #ignow-titlebar-overlay[data-theme="light"] .ignow-titlebar-btn:active {
-      background: rgba(0, 0, 0, 0.16);
-    }
-    #ignow-titlebar-overlay .ignow-titlebar-btn--close:hover {
-      background: #e11d48;
-      color: #fff;
-    }
-    #ignow-titlebar-overlay .ignow-titlebar-btn--close:active {
-      background: #be123c;
-      color: #fff;
-    }
-    #ignow-titlebar-overlay .ignow-titlebar-btn:focus-visible {
-      outline: 2px solid #4a90ff;
-      outline-offset: -2px;
-    }
-
+    /* Hallmark · shape: modal · theme: sunset-studio (custom) · v2.5.7 */
+    /* critique: 2-pane 680x332 Settings dialog (180px rail + aligned 52px cross-pane header hairline, Sunset top key light, 16-seg LED meter, SVG theme check badges) */
     .ignow-settings-modal,
     .ignow-settings-modal * {
       box-sizing: border-box;
     }
+    .ignow-settings-modal ::selection {
+      background: var(--st-sel);
+      color: var(--st-ink);
+    }
     .ignow-settings-modal {
+      color-scheme: dark;
+      --st-bg: #09070b;
+      --st-surface: #0e0b12;
+      --st-surface-alt: #130f18;
+      --st-rail-bg: rgba(9, 7, 11, 0.24);
+      --st-well: #1a1522;
+      --st-well-alt: #231d2e;
+      --st-well-hover: #2d253b;
+      --st-border: rgba(255, 244, 248, 0.085);
+      --st-border-strong: rgba(255, 244, 248, 0.16);
+      --st-border-control: rgba(255, 244, 248, 0.40);
+      --st-border-hover: rgba(255, 244, 248, 0.50);
+      --st-toggle-border: rgba(255, 244, 248, 0.42);
+      --st-toggle-border-hover: rgba(255, 244, 248, 0.58);
+      --st-scrim: rgba(7, 5, 9, 0.84);
+      --st-scrim-solid: rgba(7, 5, 9, 0.94);
+      --st-bloom-amber: rgba(245, 166, 35, 0.11);
+      --st-bloom-rose: rgba(244, 63, 126, 0.075);
+      --st-inset-bevel: rgba(255, 244, 248, 0.14);
+      --st-shadow-panel: 0 32px 80px rgba(0, 0, 0, 0.84);
+      --st-shadow-btn: inset 0 1px 0 rgba(255, 255, 255, 0.16), 0 1px 3px rgba(0, 0, 0, 0.48);
+      --st-shadow-thumb: 0 1px 2px rgba(0, 0, 0, 0.45);
+      --st-shadow-check: 0 2px 6px rgba(0, 0, 0, 0.52);
+      --st-led-off: rgba(255, 244, 248, 0.11);
+      --st-led-border: rgba(255, 244, 248, 0.07);
+      --st-led-sheen: inset 0 1px 0 rgba(255, 255, 255, 0.22);
+      --st-swatch-match-bg: #0e0b12;
+      --st-swatch-match-nav: #1c1625;
+      --st-swatch-match-main: linear-gradient(135deg, rgba(245, 166, 35, 0.34), rgba(249, 115, 22, 0.28), rgba(244, 63, 126, 0.38));
+      --st-swatch-graphite-bg: #16171a;
+      --st-swatch-graphite-nav: #111215;
+      --st-swatch-graphite-main: #2b2e35;
+      --st-swatch-amoled-bg: #000000;
+      --st-swatch-amoled-nav: #070709;
+      --st-swatch-amoled-main: #0f0f13;
+      --st-ink: #faf5f7;
+      --st-ink-contrast: #fff6f9;
+      --st-muted: #c2b6c9;
+      --st-dim: #9d90a6;
+      --st-amber: #f5a623;
+      --st-accent: #c91f5c;
+      --st-accent-hover: #b51b53;
+      --st-accent-grad: linear-gradient(135deg, #c91f5c 0%, #a8184e 100%);
+      --st-accent-grad-hover: linear-gradient(135deg, #b51b53 0%, #961444 100%);
+      --st-accent-soft: rgba(244, 63, 126, 0.14);
+      --st-accent-border: rgba(244, 63, 126, 0.42);
+      --st-accent-text: #ff7aa8;
+      --st-focus: #f5a623;
+      --st-ok: #34d399;
+      --st-warn: #fbbf24;
+      --st-err: #fb7185;
+      --st-disabled-bg: #15111b;
+      --st-disabled-line: rgba(255, 244, 248, 0.10);
+      --st-disabled-ink: #8a7e94;
+      --st-sel: rgba(244, 63, 126, 0.28);
+      --st-scroll: rgba(194, 182, 201, 0.30);
+      --st-scroll-hover: rgba(244, 63, 126, 0.48);
+      --st-sans: "Segoe UI Variable Text", "Segoe UI", "SF Pro Text", -apple-system, BlinkMacSystemFont, Roboto, sans-serif;
+      --st-mono: ui-monospace, "Cascadia Mono", SFMono-Regular, Menlo, Consolas, monospace;
+      --st-ease: cubic-bezier(0.23, 1, 0.32, 1);
       position: fixed;
       inset: 0;
-      z-index: 2147483647;
+      z-index: 2147483646;
       display: flex;
       align-items: center;
       justify-content: center;
       padding: 20px;
-      background: rgba(0, 0, 0, 0.72);
-      backdrop-filter: blur(10px);
-      font: 13px/1.45 -apple-system, BlinkMacSystemFont, "Segoe UI", Arial, sans-serif;
+      text-align: left;
+      background: ${window.__ignowDisableBackdropBlur ? "var(--st-scrim-solid)" : "var(--st-scrim)"};
+      ${window.__ignowDisableBackdropBlur ? "" : "backdrop-filter: blur(12px); -webkit-backdrop-filter: blur(12px);"}
+      font: 13px/1.5 var(--st-sans);
+      opacity: 0;
+      transition: opacity 180ms var(--st-ease);
+      -webkit-font-smoothing: antialiased;
+    }
+    .ignow-settings-modal[data-open="1"] {
+      opacity: 1;
     }
     .ignow-settings-panel {
-      width: min(500px, 95vw);
-      max-height: min(86vh, 720px);
-      overflow-y: auto;
+      position: relative;
+      width: min(680px, 95vw);
+      height: min(332px, 86dvh);
+      display: grid;
+      grid-template-columns: 180px minmax(0, 1fr);
+      overflow: hidden;
       border-radius: 16px;
-      border: 1px solid rgba(255, 255, 255, 0.15);
-      background: #141418;
-      color: #f5f5f5;
-      box-shadow: 0 24px 64px rgba(0, 0, 0, 0.6);
-      padding: 18px 20px 20px;
+      border: 1px solid var(--st-border-strong);
+      background:
+        radial-gradient(ellipse 76% 126px at 50% 0%, var(--st-bloom-amber), var(--st-bloom-rose) 48%, transparent 78%),
+        var(--st-surface);
+      color: var(--st-ink);
+      box-shadow: inset 0 1px 0 var(--st-inset-bevel), var(--st-shadow-panel);
+      transform: translateY(8px) scale(0.97);
+      transition: transform 200ms var(--st-ease);
+      outline: none;
+    }
+    .ignow-settings-modal[data-open="1"] .ignow-settings-panel {
+      transform: translateY(0) scale(1);
+    }
+    .ignow-settings-rail {
+      background: var(--st-rail-bg);
+      border-right: 1px solid var(--st-border);
+      padding: 0;
+      display: flex;
+      flex-direction: column;
+      gap: 0;
+      min-height: 0;
+    }
+    .ignow-settings-brand {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      height: 52px;
+      padding: 0 16px;
+      border-bottom: 1px solid var(--st-border);
+      min-width: 0;
+      flex-shrink: 0;
+    }
+    .ignow-settings-mark {
+      width: 28px;
+      height: 28px;
+      border-radius: 8px;
+      background: var(--st-accent-soft);
+      border: 1px solid var(--st-accent-border);
+      color: var(--st-accent-text);
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      flex-shrink: 0;
+    }
+    .ignow-settings-title {
+      margin: 0;
+      font-size: 14px;
+      font-weight: 600;
+      letter-spacing: -0.015em;
+      line-height: 1.2;
+      color: var(--st-ink);
+    }
+    .ignow-settings-subtitle {
+      margin: 2px 0 0;
+      font-size: 12px;
+      color: var(--st-dim);
+      line-height: 1.2;
+    }
+    .ignow-settings-nav {
+      display: flex;
+      flex-direction: column;
+      gap: 4px;
+      padding: 12px 12px 0;
+      flex: 1 1 auto;
+      min-height: 0;
+    }
+    .ignow-settings-tab {
+      height: 34px;
+      width: 100%;
+      padding: 0 10px;
+      border: 1px solid transparent;
+      border-radius: 8px;
+      background: transparent;
+      color: var(--st-muted);
+      font: 500 12.5px/1 var(--st-sans);
+      cursor: pointer;
+      display: flex;
+      align-items: center;
+      gap: 9px;
+      text-align: left;
+      transition: background-color 140ms var(--st-ease), border-color 140ms var(--st-ease), color 140ms var(--st-ease), transform 120ms var(--st-ease);
+    }
+    .ignow-settings-tab svg {
+      width: 15px;
+      height: 15px;
+      flex-shrink: 0;
+    }
+    .ignow-settings-tab:active {
+      transform: scale(0.97);
+    }
+    .ignow-settings-tab[aria-selected="true"] {
+      background: var(--st-accent-soft);
+      border-color: var(--st-accent-border);
+      color: var(--st-accent-text);
+      font-weight: 600;
+    }
+    .ignow-settings-foot {
+      padding: 10px 16px 14px;
+      border-top: 1px solid var(--st-border);
+      background: transparent;
+      flex-shrink: 0;
+    }
+    .ignow-settings-note {
+      margin: 0;
+      font-size: 12px;
+      line-height: 1.45;
+      color: var(--st-dim);
+      display: flex;
+      flex-direction: column;
+      gap: 4px;
+    }
+    .ignow-settings-keys {
+      display: inline-flex;
+      align-items: center;
+      gap: 3px;
+    }
+    .ignow-kbd-sep {
+      color: var(--st-dim);
+      font-size: 12px;
+    }
+    .ignow-settings-kbd {
+      display: inline-flex;
+      padding: 2px 6px;
+      border-radius: 6px;
+      border: 1px solid var(--st-border-strong);
+      background: var(--st-well);
+      color: var(--st-ink);
+      font: 500 12px/1.2 var(--st-mono);
+      font-variant-numeric: tabular-nums;
+    }
+    .ignow-settings-main {
+      display: flex;
+      flex-direction: column;
+      min-width: 0;
+      min-height: 0;
+      background: transparent;
     }
     .ignow-settings-head {
       display: flex;
       align-items: center;
       justify-content: space-between;
-      margin-bottom: 14px;
+      gap: 12px;
+      height: 52px;
+      padding: 0 20px;
+      border-bottom: 1px solid var(--st-border);
+      background: transparent;
+      flex-shrink: 0;
     }
-    .ignow-settings-title {
+    .ignow-settings-pane-title {
       margin: 0;
-      font-size: 16px;
-      font-weight: 700;
-      letter-spacing: -0.01em;
+      font-size: 14px;
+      font-weight: 600;
+      letter-spacing: -0.015em;
+      color: var(--st-ink);
+    }
+    .ignow-settings-body {
+      flex: 1 1 auto;
+      min-height: 0;
+      overflow-y: auto;
+      padding: 16px 20px 20px;
+      scrollbar-width: thin;
+      scrollbar-color: var(--st-scroll) transparent;
+    }
+    .ignow-settings-body::-webkit-scrollbar {
+      width: 6px;
+      height: 6px;
+    }
+    .ignow-settings-body::-webkit-scrollbar-track {
+      background: transparent;
+    }
+    .ignow-settings-body::-webkit-scrollbar-button {
+      display: none;
+      width: 0;
+      height: 0;
+    }
+    .ignow-settings-body::-webkit-scrollbar-thumb {
+      background: var(--st-scroll);
+      border-radius: 999px;
+    }
+    .ignow-settings-body::-webkit-scrollbar-thumb:hover {
+      background: var(--st-scroll-hover);
     }
     .ignow-settings-close {
-      width: 30px;
-      height: 30px;
-      border: 0;
+      width: 32px;
+      height: 32px;
+      padding: 0;
+      border: 1px solid var(--st-border-control);
       border-radius: 8px;
-      background: rgba(255, 255, 255, 0.08);
-      color: #f5f5f5;
-      font-size: 18px;
-      line-height: 1;
+      background: transparent;
+      color: var(--st-muted);
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
       cursor: pointer;
-      transition: background-color 140ms cubic-bezier(0.23, 1, 0.32, 1), transform 140ms cubic-bezier(0.23, 1, 0.32, 1);
-    }
-    .ignow-settings-close:hover {
-      background: rgba(255, 255, 255, 0.18);
+      flex-shrink: 0;
+      transition: background-color 140ms var(--st-ease), border-color 140ms var(--st-ease), color 140ms var(--st-ease), transform 120ms var(--st-ease);
     }
     .ignow-settings-close:active {
-      transform: scale(0.95);
-    }
-    .ignow-settings-group-title {
-      margin: 14px 0 4px;
-      padding-top: 12px;
-      border-top: 1px solid rgba(255, 255, 255, 0.09);
-      font-size: 12px;
-      font-weight: 600;
-      color: rgba(245, 245, 245, 0.72);
-    }
-    .ignow-settings-group-title--first {
-      margin-top: 0;
-      padding-top: 4px;
-      border-top: 0;
+      transform: scale(0.97);
     }
     .ignow-settings-section {
-      border-top: 1px solid rgba(255, 255, 255, 0.09);
-      padding-top: 12px;
-      margin-top: 12px;
+      display: flex;
+      flex-direction: column;
+      gap: 14px;
+    }
+    .ignow-settings-section[hidden] {
+      display: none;
     }
     .ignow-settings-row {
       display: flex;
       align-items: center;
       justify-content: space-between;
-      gap: 14px;
-      padding: 8px 0;
+      gap: 16px;
+      padding-bottom: 14px;
+      border-bottom: 1px solid var(--st-border);
+    }
+    .ignow-settings-row:last-child,
+    .ignow-settings-row--last,
+    .ignow-settings-row--before-card {
+      padding-bottom: 0;
+      border-bottom: 0;
+    }
+    .ignow-settings-label {
+      min-width: 0;
     }
     .ignow-settings-label strong {
       display: block;
       font-size: 13px;
       font-weight: 600;
-      color: #f5f5f5;
+      color: var(--st-ink);
+      line-height: 1.35;
     }
     .ignow-settings-label span {
       display: block;
-      font-size: 11.5px;
-      color: rgba(245, 245, 245, 0.64);
+      font-size: 12px;
+      color: var(--st-muted);
+      line-height: 1.4;
+      margin-top: 2px;
     }
     .ignow-settings-toggle {
       position: relative;
       width: 40px;
-      height: 22px;
+      height: 24px;
       flex: 0 0 40px;
+      margin: 0;
       appearance: none;
-      border-radius: 999px;
-      background: rgba(255, 255, 255, 0.18);
+      border: 1px solid var(--st-toggle-border);
+      border-radius: 9999px;
+      background: var(--st-well-alt);
       cursor: pointer;
-      transition: background-color 160ms cubic-bezier(0.23, 1, 0.32, 1);
+      transition: background-color 160ms var(--st-ease), border-color 160ms var(--st-ease);
     }
     .ignow-settings-toggle::after {
       content: "";
       position: absolute;
-      top: 3px;
-      left: 3px;
-      width: 16px;
-      height: 16px;
+      top: 2px;
+      left: 2px;
+      width: 18px;
+      height: 18px;
       border-radius: 50%;
-      background: #fff;
-      transition: transform 160ms cubic-bezier(0.23, 1, 0.32, 1);
+      background: var(--st-ink);
+      box-shadow: var(--st-shadow-thumb);
+      transition: transform 160ms var(--st-ease);
+    }
+    .ignow-settings-toggle:active:not(:disabled)::after {
+      transform: scale(0.92);
     }
     .ignow-settings-toggle:checked {
-      background: #e1306c;
+      background: var(--st-accent);
+      border-color: var(--st-accent);
     }
     .ignow-settings-toggle:checked::after {
-      transform: translateX(18px);
+      transform: translateX(16px);
+      background: var(--st-ink-contrast);
+    }
+    .ignow-settings-toggle:checked:active:not(:disabled)::after {
+      transform: translateX(16px) scale(0.92);
+    }
+    .ignow-settings-toggle:disabled {
+      background: var(--st-disabled-bg);
+      border-color: var(--st-disabled-line);
+      cursor: not-allowed;
+    }
+    .ignow-settings-toggle:disabled::after {
+      background: var(--st-disabled-ink);
+    }
+    .ignow-theme-cards {
+      display: grid;
+      grid-template-columns: repeat(3, minmax(0, 1fr));
+      gap: 10px;
+      margin-top: 12px;
+    }
+    .ignow-theme-card {
+      position: relative;
+      display: flex;
+      flex-direction: column;
+      align-items: flex-start;
+      gap: 8px;
+      padding: 8px;
+      border-radius: 8px;
+      border: 1px solid var(--st-border-control);
+      background: var(--st-bg);
+      color: var(--st-muted);
+      font: 500 12px/1.2 var(--st-sans);
+      cursor: pointer;
+      text-align: left;
+      transition: border-color 140ms var(--st-ease), background-color 140ms var(--st-ease), color 140ms var(--st-ease), transform 120ms var(--st-ease);
+    }
+    .ignow-theme-card:active {
+      transform: scale(0.97);
+    }
+    .ignow-theme-card[aria-pressed="true"] {
+      border-color: var(--st-accent);
+      background: var(--st-accent-soft);
+      color: var(--st-ink);
+      font-weight: 600;
+    }
+    .ignow-theme-check {
+      position: absolute;
+      right: 12px;
+      top: 12px;
+      width: 18px;
+      height: 18px;
+      border-radius: 9999px;
+      background: var(--st-accent);
+      color: var(--st-ink-contrast);
+      display: none;
+      align-items: center;
+      justify-content: center;
+      box-shadow: var(--st-shadow-check);
+    }
+    .ignow-theme-card[aria-pressed="true"] .ignow-theme-check {
+      display: inline-flex;
+    }
+    .ignow-theme-card:focus-visible {
+      outline: 2px solid var(--st-focus);
+      outline-offset: 2px;
+    }
+    .ignow-theme-preview {
+      position: relative;
+      width: 100%;
+      height: 44px;
+      border-radius: 6px;
+      border: 1px solid var(--st-border-strong);
+      overflow: hidden;
+    }
+    .ignow-theme-preview::before {
+      content: "";
+      position: absolute;
+      left: 7px;
+      top: 7px;
+      width: 26%;
+      height: 28px;
+      border-radius: 4px;
+    }
+    .ignow-theme-preview::after {
+      content: "";
+      position: absolute;
+      left: 40%;
+      right: 7px;
+      top: 7px;
+      height: 28px;
+      border-radius: 4px;
+    }
+    .ignow-theme-preview--match {
+      background: var(--st-swatch-match-bg);
+    }
+    .ignow-theme-preview--match::before {
+      background: var(--st-swatch-match-nav);
+    }
+    .ignow-theme-preview--match::after {
+      background: var(--st-swatch-match-main);
+    }
+    .ignow-theme-preview--graphite {
+      background: var(--st-swatch-graphite-bg);
+    }
+    .ignow-theme-preview--graphite::before {
+      background: var(--st-swatch-graphite-nav);
+    }
+    .ignow-theme-preview--graphite::after {
+      background: var(--st-swatch-graphite-main);
+    }
+    .ignow-theme-preview--amoled {
+      background: var(--st-swatch-amoled-bg);
+    }
+    .ignow-theme-preview--amoled::before {
+      background: var(--st-swatch-amoled-nav);
+      box-shadow: inset 0 0 0 1px var(--st-border-strong);
+    }
+    .ignow-theme-preview--amoled::after {
+      background: var(--st-swatch-amoled-main);
+      box-shadow: inset 0 0 0 1px var(--st-border-strong);
+    }
+    .ignow-theme-hint {
+      margin: 14px 0 0;
+      padding: 10px 12px;
+      border-radius: 8px;
+      border: 1px solid var(--st-border);
+      background: var(--st-bg);
+      font-size: 12px;
+      line-height: 1.45;
+      color: var(--st-muted);
+    }
+    .ignow-sr-only {
+      position: absolute;
+      width: 1px;
+      height: 1px;
+      padding: 0;
+      margin: -1px;
+      overflow: hidden;
+      clip-path: inset(50%);
+      white-space: nowrap;
+      border: 0;
+    }
+    .ignow-settings-select-wrap {
+      position: relative;
+      display: inline-flex;
+      align-items: center;
+    }
+    .ignow-settings-select-chevron {
+      position: absolute;
+      right: 9px;
+      width: 13px;
+      height: 13px;
+      color: var(--st-muted);
+      pointer-events: none;
     }
     .ignow-settings-select {
-      padding: 6px 10px;
+      height: 32px;
+      padding: 0 28px 0 11px;
+      appearance: none;
       border-radius: 8px;
-      border: 1px solid rgba(255, 255, 255, 0.18);
-      background: #1f2026;
-      color: #f5f5f5;
-      font: 500 12.5px/1.2 inherit;
+      border: 1px solid var(--st-border-control);
+      background: var(--st-well);
+      color: var(--st-ink);
+      font: 500 12.5px/1 var(--st-sans);
+      cursor: pointer;
+      transition: border-color 140ms var(--st-ease), background-color 140ms var(--st-ease);
+    }
+    .ignow-settings-select option {
+      background: var(--st-well);
+      color: var(--st-ink);
     }
     .ignow-settings-btn {
-      padding: 7px 12px;
-      border: 1px solid rgba(255, 255, 255, 0.16);
+      height: 32px;
+      padding: 0 13px;
+      border: 1px solid var(--st-border-control);
       border-radius: 8px;
-      background: rgba(255, 255, 255, 0.08);
-      color: #f5f5f5;
-      font: 600 12px/1.2 inherit;
+      background: var(--st-well);
+      color: var(--st-ink);
+      font: 600 12px/1 var(--st-sans);
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      gap: 6px;
       cursor: pointer;
-      transition: background-color 140ms cubic-bezier(0.23, 1, 0.32, 1), transform 140ms cubic-bezier(0.23, 1, 0.32, 1);
-    }
-    .ignow-settings-btn:hover:not(:disabled) {
-      background: rgba(255, 255, 255, 0.16);
+      white-space: nowrap;
+      flex-shrink: 0;
+      transition: background-color 140ms var(--st-ease), border-color 140ms var(--st-ease), transform 120ms var(--st-ease);
     }
     .ignow-settings-btn:active:not(:disabled) {
       transform: scale(0.97);
     }
     .ignow-settings-btn:disabled,
     .ignow-settings-select:disabled {
-      opacity: 0.55;
+      background: var(--st-disabled-bg);
+      border-color: var(--st-disabled-line);
+      color: var(--st-disabled-ink);
       cursor: not-allowed;
     }
     .ignow-settings-btn--primary {
-      border-color: #e1306c;
-      background: #e1306c;
-      color: #fff;
+      border-color: var(--st-accent);
+      background: var(--st-accent-grad);
+      color: var(--st-ink-contrast);
+      box-shadow: var(--st-shadow-btn);
     }
-    .ignow-settings-btn--primary:hover:not(:disabled) {
-      background: #cc255f;
+    @media (hover: hover) and (pointer: fine) {
+      .ignow-settings-tab:hover:not([aria-selected="true"]) {
+        background: var(--st-well);
+        color: var(--st-ink);
+      }
+      .ignow-settings-close:hover {
+        background: var(--st-well);
+        border-color: var(--st-border-control);
+        color: var(--st-ink);
+      }
+      .ignow-settings-toggle:hover:not(:disabled) {
+        border-color: var(--st-toggle-border-hover);
+      }
+      .ignow-settings-select:hover:not(:disabled) {
+        border-color: var(--st-border-hover);
+        background: var(--st-well-hover);
+      }
+      .ignow-theme-card:hover:not([aria-pressed="true"]) {
+        border-color: var(--st-border-hover);
+        color: var(--st-ink);
+      }
+      .ignow-settings-btn:hover:not(:disabled) {
+        background: var(--st-well-hover);
+        border-color: var(--st-border-hover);
+      }
+      .ignow-settings-btn--primary:hover:not(:disabled) {
+        background: var(--st-accent-grad-hover);
+        border-color: var(--st-accent-hover);
+      }
     }
+    .ignow-settings-tab:focus-visible,
     .ignow-settings-close:focus-visible,
     .ignow-settings-toggle:focus-visible,
     .ignow-settings-select:focus-visible,
     .ignow-settings-btn:focus-visible {
-      outline: 2px solid #4a90ff;
+      outline: 2px solid var(--st-focus);
       outline-offset: 2px;
     }
     .ignow-settings-update-box {
-      margin-top: 8px;
-      padding: 10px 12px;
+      padding: 12px 13px;
       border-radius: 10px;
-      border: 1px solid rgba(255, 255, 255, 0.1);
-      background: rgba(255, 255, 255, 0.04);
+      border: 1px solid var(--st-border-strong);
+      background: var(--st-bg);
       font-size: 12px;
-      color: rgba(245, 245, 245, 0.85);
+      line-height: 1.45;
+      color: var(--st-ink);
+    }
+    .ignow-settings-update-box[hidden] {
+      display: none;
     }
     .ignow-settings-update-actions {
       display: flex;
       flex-wrap: wrap;
       gap: 8px;
-      margin-top: 8px;
-    }
-    .ignow-settings-note {
-      margin-top: 10px;
-      font-size: 11px;
-      color: rgba(245, 245, 245, 0.56);
+      margin-top: 9px;
     }
     .ignow-audio-status {
       display: flex;
-      align-items: center;
+      flex-direction: column;
       gap: 10px;
-      margin-top: 6px;
-      padding: 8px 10px;
+      padding: 12px;
       border-radius: 10px;
-      border: 1px solid rgba(255, 255, 255, 0.1);
-      background: rgba(255, 255, 255, 0.04);
-      font-size: 11.5px;
-      color: rgba(245, 245, 245, 0.84);
+      border: 1px solid var(--st-border);
+      background: var(--st-bg);
+      font-size: 12px;
+      color: var(--st-ink);
       font-variant-numeric: tabular-nums;
     }
+    .ignow-audio-head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+    }
+    .ignow-audio-title-group {
+      display: inline-flex;
+      align-items: center;
+      gap: 8px;
+      color: var(--st-muted);
+      font-weight: 600;
+    }
+    .ignow-audio-status svg {
+      width: 14px;
+      height: 14px;
+      color: var(--st-amber);
+      flex-shrink: 0;
+    }
     .ignow-audio-status__label {
-      flex: 0 0 132px;
+      flex: 0 0 144px;
+      text-align: right;
       white-space: nowrap;
       overflow: hidden;
       text-overflow: ellipsis;
+      font-weight: 600;
+      color: var(--st-ink);
       font-variant-numeric: tabular-nums;
     }
     .ignow-audio-meter {
-      flex: 1 1 auto;
-      height: 6px;
-      border-radius: 999px;
-      background: rgba(255, 255, 255, 0.12);
-      overflow: hidden;
-    }
-    .ignow-audio-meter__fill {
-      height: 100%;
+      display: grid;
+      grid-template-columns: repeat(16, minmax(0, 1fr));
+      gap: 3px;
       width: 100%;
-      background: #4ade80;
-      transform-origin: left center;
-      transform: scaleX(0);
-      transition: transform 120ms linear;
+      height: 10px;
+    }
+    .ignow-audio-seg {
+      border-radius: 3px;
+      background: var(--st-led-off);
+      border: 1px solid var(--st-led-border);
+      transition: background-color 100ms linear, border-color 100ms linear;
+    }
+    .ignow-audio-seg[data-on="ok"] {
+      background: var(--st-ok);
+      box-shadow: var(--st-led-sheen);
+    }
+    .ignow-audio-seg[data-on="warn"] {
+      background: var(--st-warn);
+      box-shadow: var(--st-led-sheen);
+    }
+    .ignow-audio-seg[data-on="err"] {
+      background: var(--st-err);
+      box-shadow: var(--st-led-sheen);
+    }
+    @media (max-width: 600px) {
+      .ignow-settings-panel {
+        grid-template-columns: minmax(0, 1fr);
+        grid-template-rows: auto minmax(0, 1fr);
+        height: min(560px, 88dvh);
+      }
+      .ignow-settings-rail {
+        border-right: 0;
+        border-bottom: 1px solid var(--st-border);
+        padding: 12px;
+        gap: 8px;
+      }
+      .ignow-settings-brand {
+        height: auto;
+        padding: 0 0 8px;
+        border-bottom: 0;
+      }
+      .ignow-settings-nav {
+        flex-direction: row;
+        overflow-x: auto;
+        padding: 0;
+        gap: 4px;
+        scrollbar-width: thin;
+        scrollbar-color: var(--st-scroll) transparent;
+      }
+      .ignow-settings-nav::-webkit-scrollbar {
+        height: 4px;
+      }
+      .ignow-settings-nav::-webkit-scrollbar-thumb {
+        background: var(--st-scroll);
+        border-radius: 999px;
+      }
+      .ignow-settings-tab {
+        width: auto;
+        flex-shrink: 0;
+        padding: 0 10px;
+      }
+      .ignow-settings-foot {
+        display: none;
+      }
+      .ignow-theme-cards {
+        grid-template-columns: minmax(0, 1fr);
+      }
     }
     @media (prefers-reduced-motion: reduce) {
-      .ignow-sidebar-following,
-      .ignow-titlebar-btn,
+      .ignow-settings-modal,
+      .ignow-settings-panel,
+      .ignow-settings-tab,
       .ignow-settings-close,
       .ignow-settings-toggle,
       .ignow-settings-toggle::after,
+      .ignow-settings-select,
       .ignow-settings-btn,
-      .ignow-audio-meter__fill {
+      .ignow-theme-card,
+      .ignow-audio-seg {
         transition: none !important;
       }
     }
   `;
+    (document.head || document.documentElement)?.appendChild(el);
+    settingsStyleEl = el;
+    return el;
+  }
 
   function appendStyle() {
     if (document.documentElement) document.documentElement.appendChild(style);
@@ -1454,24 +2105,43 @@
     video.dataset.ignowAudioUserActivated = "1";
   }
 
-  function isOverlayBlockingControls(target) {
+  function isAboutOverlayOpen() {
+    const about = document.getElementById("__ignow_about");
+    if (!about || !about.isConnected || about.hidden) return false;
+    const cs = typeof getComputedStyle === "function" ? getComputedStyle(about) : null;
+    return !cs || (cs.display !== "none" && cs.visibility !== "hidden");
+  }
+
+  function isModalOverlayBlocking(target) {
     return Boolean(
       state.viewer
-      || state.menu
       || state.settingsModal
-      || elementFromTarget(target)?.closest?.(".ignow-media-menu, .ignow-media-viewer, .ignow-note-clip-modal, .ignow-settings-modal, #ignow-titlebar-overlay")
+      || state.noteClipModal
+      || isAboutOverlayOpen()
+      || elementFromTarget(target)?.closest?.(".ignow-media-viewer, .ignow-note-clip-modal, .ignow-settings-modal, #__ignow_about, #ignow-titlebar-overlay")
     );
   }
 
-  function controlButtonFromTarget(target, x, y) {
+  function isOverlayBlockingControls(target) {
+    return Boolean(
+      state.menu
+      || isModalOverlayBlocking(target)
+      || elementFromTarget(target)?.closest?.(".ignow-media-menu")
+    );
+  }
+
+  function controlButtonFromTarget(target, x, y, getPointElements = null) {
     if (isOverlayBlockingControls(target)) return null;
     const selector = ".ignow-video-controls button, .ignow-image-download-btn";
     const direct = elementFromTarget(target)?.closest?.(selector) || null;
     if (direct && controlActions.has(direct)) return direct;
     // Same overlay-proofing as the seek line: find our button beneath a
     // covering page layer at the click point.
-    if (typeof x === "number" && typeof y === "number" && document.elementsFromPoint) {
-      for (const element of document.elementsFromPoint(x, y)) {
+    if (typeof x === "number" && typeof y === "number") {
+      const elements = getPointElements
+        ? getPointElements()
+        : (document.elementsFromPoint ? document.elementsFromPoint(x, y) : []);
+      for (const element of elements) {
         const button = element?.closest?.(selector);
         if (button && controlActions.has(button)) return button;
       }
@@ -1534,31 +2204,6 @@
   // no click at all — harness-verified failure mode).
   const CLICK_SWALLOW_WINDOW_MS = 150;
 
-  // Our progress line / volume slider under the point (seek and volume
-  // paths own them — never isolate their events here or the window-capture
-  // delegation below dies).
-  function progressBarFromPoint(x, y) {
-    if (state.viewer || state.menu) return null;
-    if (typeof x === "number" && typeof y === "number" && document.elementsFromPoint) {
-      for (const element of document.elementsFromPoint(x, y)) {
-        const input = element?.closest?.(".ignow-video-controls__progress");
-        if (input && seekDelegates.has(input)) return input;
-      }
-    }
-    return null;
-  }
-
-  function volumeSliderFromPoint(x, y) {
-    if (state.viewer || state.menu) return null;
-    if (typeof x === "number" && typeof y === "number" && document.elementsFromPoint) {
-      for (const element of document.elementsFromPoint(x, y)) {
-        const input = element?.closest?.(".ignow-video-controls__volume-slider");
-        if (input && seekDelegates.has(input)) return input;
-      }
-    }
-    return null;
-  }
-
   function releaseWithinSlop(button, x, y) {
     const rect = button.getBoundingClientRect();
     return x >= rect.left - PRESS_SLOP_PX && x <= rect.right + PRESS_SLOP_PX
@@ -1581,32 +2226,70 @@
     }
   }
 
+  // Single merged capture-phase pointerdown listener: calls
+  // document.elementsFromPoint at most ONCE per event across seek sliders,
+  // control buttons, and video stage activation.
   window.addEventListener("pointerdown", event => {
     if (isOverlayBlockingControls(event.target)) return;
-    // Seek and volume-slider paths own presses on their inputs — never
-    // isolate them (a stopImmediatePropagation here would kill the
-    // delegation below; the seek line taught us this in Round 2).
-    // Target check first (works everywhere), point scan second (covers
-    // page overlays sitting above the line in production).
-    if (elementFromTarget(event.target)?.closest?.(".ignow-video-controls__progress, .ignow-video-controls__volume-slider")) return;
-    if (progressBarFromPoint(event.clientX, event.clientY)) return;
-    if (volumeSliderFromPoint(event.clientX, event.clientY)) return;
-    // POINT resolution: find our button beneath whatever layer the pointer
-    // is over — event.target may be a page overlay sitting above the bar.
-    const button = controlButtonFromTarget(event.target, event.clientX, event.clientY);
-    const overOurBar = button
-      || (elementFromTarget(event.target)?.closest?.(".ignow-video-controls, .ignow-image-download-btn"));
-    if (!overOurBar) return;
-    if (event.button !== 0 && event.pointerType === "mouse") return;
-    // Isolate the press from Instagram's layers AND from our own later
-    // listeners (nothing else may react to a press on our bar). We do
-    // NOT preventDefault: canceling pointerdown suppresses the default
-    // activation behavior in production WebView2 — the user gesture our
-    // own action needs to resume audio (observed: seek/volume worked but
-    // play never did; Playwright's relaxed autoplay flags masked it).
-    event.stopImmediatePropagation();
-    pressOnOurBarId = event.pointerId; // even a gap press stays ours end-to-end
-    pendingPointerPress = button ? { button, pointerId: event.pointerId } : null;
+    let cachedPointElements = null;
+    const getPointElements = () => {
+      if (cachedPointElements === null) {
+        cachedPointElements = (typeof event.clientX === "number"
+          && typeof event.clientY === "number"
+          && typeof document.elementsFromPoint === "function")
+          ? (document.elementsFromPoint(event.clientX, event.clientY) || [])
+          : [];
+      }
+      return cachedPointElements;
+    };
+
+    const targetEl = elementFromTarget(event.target);
+
+    // 1. Seek line / volume slider delegation
+    const seekInput = seekInputFromTarget(event.target, event.clientX, event.clientY, getPointElements);
+    if (seekInput) {
+      if (event.button !== 0 && event.pointerType === "mouse") return;
+      event.preventDefault();
+      event.stopImmediatePropagation();
+      try {
+        seekInput.setPointerCapture?.(event.pointerId);
+      } catch (error) {
+        console.warn("IG-Now could not capture the pointer for seeking:", error);
+      }
+      activePointerSeeks.set(event.pointerId, seekInput);
+      lastPointerSeekByPointerId.set(event.pointerId, { input: seekInput, clientX: event.clientX });
+      seekViaDelegate(seekInput, event.clientX);
+      return;
+    }
+    if (targetEl?.closest?.(".ignow-video-controls__progress, .ignow-video-controls__volume-slider")) return;
+
+    // 2. Control bar / image download button activation
+    const button = controlButtonFromTarget(event.target, event.clientX, event.clientY, getPointElements);
+    const overOurBar = button || targetEl?.closest?.(".ignow-video-controls, .ignow-image-download-btn");
+    if (overOurBar) {
+      if (event.button !== 0 && event.pointerType === "mouse") return;
+      event.stopImmediatePropagation();
+      pressOnOurBarId = event.pointerId;
+      pendingPointerPress = button ? { button, pointerId: event.pointerId } : null;
+      return;
+    }
+
+    // 3. Native Instagram audio toggle or video stage activation
+    if (markNativeAudioInteraction(event)) return;
+    if (targetEl?.closest?.(".ignow-video-controls, button, [role='button'], a, input, textarea, [contenteditable='true']")) return;
+    if (event.button !== 0) return;
+    const media = mediaFromTarget(event.target) || mediaAtPoint(event.clientX, event.clientY, getPointElements);
+    if (!(media instanceof HTMLVideoElement)) return;
+    if (media.dataset.ignowNativeControls !== "1") installNativeVideoControls(media, true);
+    state.activeVideo = media;
+    if (isSearchCardVideo(media)) {
+      state.videoAudioUnlocked = true;
+      media.volume = 0.2;
+      setVideoMuted(media, true);
+    } else {
+      activateVideoAudio(media);
+    }
+    pauseOtherVideos(media);
   }, true);
 
   window.addEventListener("pointerup", event => {
@@ -1703,7 +2386,7 @@
   // coalescer above (v2.1.0). Cleared with the drag in stopPointerSeek.
   const lastPointerSeekByPointerId = new Map();
 
-  function seekInputFromTarget(target, x, y) {
+  function seekInputFromTarget(target, x, y, getPointElements = null) {
     if (isOverlayBlockingControls(target)) return null;
     // Matches BOTH delegated inputs: the seek line and the volume level
     // slider share this window-capture pointer path (v2.1.0).
@@ -1715,8 +2398,11 @@
     // line, making the event target the overlay instead of the line. Scan the
     // full element stack at the point to find our line beneath it. Runs only
     // on pointerdown (never per-move), so the cost is negligible.
-    if (typeof x === "number" && typeof y === "number" && document.elementsFromPoint) {
-      for (const element of document.elementsFromPoint(x, y)) {
+    if (typeof x === "number" && typeof y === "number") {
+      const elements = getPointElements
+        ? getPointElements()
+        : (document.elementsFromPoint ? document.elementsFromPoint(x, y) : []);
+      for (const element of elements) {
         const input = element?.closest?.(
           ".ignow-video-controls__progress, .ignow-video-controls__volume-slider"
         );
@@ -1734,22 +2420,6 @@
     delegate.activate();
     delegate.seek(Math.max(0, Math.min(1, (clientX - rect.left) / rect.width)));
   }
-
-  window.addEventListener("pointerdown", event => {
-    const input = seekInputFromTarget(event.target, event.clientX, event.clientY);
-    if (!input) return;
-    if (event.button !== 0 && event.pointerType === "mouse") return;
-    event.preventDefault();
-    event.stopImmediatePropagation();
-    try {
-      input.setPointerCapture?.(event.pointerId);
-    } catch (error) {
-      console.warn("IG-Now could not capture the pointer for seeking:", error);
-    }
-    activePointerSeeks.set(event.pointerId, input);
-    lastPointerSeekByPointerId.set(event.pointerId, { input, clientX: event.clientX });
-    seekViaDelegate(input, event.clientX);
-  }, true);
 
   // Coalesce drag seeking to ONE seek per animation frame: pointermove can
   // fire at 100+ Hz while the display repaints at ~60 Hz, so every in-between
@@ -1780,8 +2450,16 @@
   const stopPointerSeek = event => {
     const input = activePointerSeeks.get(event.pointerId);
     if (!input) return;
+    const pending = lastPointerSeekByPointerId.get(event.pointerId);
     activePointerSeeks.delete(event.pointerId);
     lastPointerSeekByPointerId.delete(event.pointerId);
+    // Flush final scrub coordinate on fast pointerup arriving before next rAF.
+    if (event.type === "pointerup") {
+      const finalX = typeof event.clientX === "number" ? event.clientX : pending?.clientX;
+      if (typeof finalX === "number") {
+        seekViaDelegate(input, finalX);
+      }
+    }
     try {
       input.releasePointerCapture?.(event.pointerId);
     } catch (error) {
@@ -1845,8 +2523,10 @@
     return w * h;
   }
 
-  function mediaAtPoint(x, y) {
-    const elements = document.elementsFromPoint?.(x, y) || [];
+  function mediaAtPoint(x, y, getPointElements = null) {
+    const elements = getPointElements
+      ? getPointElements()
+      : (document.elementsFromPoint?.(x, y) || []);
     for (const element of elements) {
       const media = mediaFromTarget(element);
       if (!media) continue;
@@ -1883,7 +2563,7 @@
 
   function isNativeAudioButton(button) {
     if (!(button instanceof Element)) return false;
-    if (button.closest(".ignow-video-controls, .ignow-sidebar-back, .ignow-sidebar-forward, .ignow-sidebar-downloader, .ignow-sidebar-floating-nav, #__ignow_about")) return false;
+    if (button.closest(".ignow-video-controls, .ignow-sidebar-refresh, .ignow-sidebar-back, .ignow-sidebar-forward, .ignow-sidebar-downloader, .ignow-sidebar-floating-nav, #__ignow_about")) return false;
     const label = buttonAccessibleLabel(button);
     if (!label) return false;
     if (/(download|caption|comment|like|share|repost|save|bookmark|close|dismiss|next|prev|back|more|settings)/i.test(label)) return false;
@@ -1952,6 +2632,7 @@
   }
 
   function markNativeAudioInteraction(event) {
+    if (state.autoNativeSyncActive) return false;
     const targetEl = elementFromTarget(event.target);
     const nativeAudioBtn = targetEl?.closest?.("button, [role='button']");
     if (!nativeAudioBtn || !isNativeAudioButton(nativeAudioBtn)) return false;
@@ -1965,26 +2646,6 @@
 
   window.addEventListener("click", event => {
     markNativeAudioInteraction(event);
-  }, true);
-
-  window.addEventListener("pointerdown", event => {
-    if (isOverlayBlockingControls(event.target)) return;
-    if (markNativeAudioInteraction(event)) return;
-    const targetEl = elementFromTarget(event.target);
-    if (targetEl?.closest?.(".ignow-video-controls, button, [role='button'], a, input, textarea, [contenteditable='true']")) return;
-    if (event.button !== 0) return;
-    const media = mediaFromTarget(event.target) || mediaAtPoint(event.clientX, event.clientY);
-    if (!(media instanceof HTMLVideoElement)) return;
-    if (media.dataset.ignowNativeControls !== "1") installNativeVideoControls(media, true);
-    state.activeVideo = media;
-    if (isSearchCardVideo(media)) {
-      state.videoAudioUnlocked = true;
-      media.volume = 0.2;
-      setVideoMuted(media, true);
-    } else {
-      activateVideoAudio(media);
-    }
-    pauseOtherVideos(media);
   }, true);
 
   function isStandaloneReelPage() {
@@ -2057,7 +2718,9 @@
     try {
       video.volume = defaultVolumeForVideo(video);
       // Never clobber audio the user explicitly took control of.
-      if (isSearchCardVideo(video) && video.dataset.ignowAudioUserActivated !== "1") {
+      if (state.settings?.muteAppAudio && !video.muted) {
+        setVideoMuted(video, true);
+      } else if (isSearchCardVideo(video) && video.dataset.ignowAudioUserActivated !== "1") {
         setVideoMuted(video, true);
       }
       video.dataset.ignowAudioProfile = profileKey;
@@ -2091,7 +2754,12 @@
     const nativeMuted = readNativeButtonMuted(nativeBtn);
     if (nativeMuted !== null && nativeMuted !== desiredMuted) {
       video.dataset.ignowAutoNativeSyncAt = String(Date.now());
-      nativeBtn.click();
+      state.autoNativeSyncActive = true;
+      try {
+        nativeBtn.click();
+      } finally {
+        state.autoNativeSyncActive = false;
+      }
     }
   }
 
@@ -2125,7 +2793,7 @@
     if (!(video instanceof HTMLVideoElement) || video.dataset.ignowSyncingNative === "1") return;
     video.dataset.ignowSyncingNative = "1";
     try {
-      const desiredMuted = Boolean(targetMuted);
+      const desiredMuted = state.settings?.muteAppAudio ? true : Boolean(targetMuted);
       if (userExplicit) {
         cancelPendingNativeMuteSync();
         markAudioUserControlled(video);
@@ -2235,8 +2903,8 @@
     }
   }
 
-  function capOffscreenVideos(activeVideo = null) {
-    const videos = document.querySelectorAll("video");
+  function capOffscreenVideos(activeVideo = null, videoList = null) {
+    const videos = videoList || document.querySelectorAll("video");
     if (!videos.length) return;
     const vh = window.innerHeight || 720;
     const feedMinTop = -vh * 1.5;
@@ -2301,8 +2969,8 @@
     return rect;
   }
 
-  function isVideoActivelyOnScreen(video) {
-    const rect = videoElementRectIfOnScreen(video);
+  function isVideoActivelyOnScreen(video, cachedRect = null) {
+    const rect = cachedRect || videoElementRectIfOnScreen(video);
     if (!rect) return false;
     const vw = window.innerWidth || 0;
     const vh = window.innerHeight || 0;
@@ -2314,16 +2982,17 @@
     return visH >= 180 || (totalArea > 0 && visArea / totalArea >= 0.35);
   }
 
-  function findActiveOnScreenVideo() {
-    const videos = document.querySelectorAll("video");
+  function findActiveOnScreenVideo(videoList = null) {
+    const videos = videoList || document.querySelectorAll("video");
     let best = null;
     let bestArea = 0;
     const vw = window.innerWidth || 0;
     const vh = window.innerHeight || 0;
     for (let i = 0; i < videos.length; i += 1) {
       const v = videos[i];
-      if (!v.isConnected || v.paused || isSearchCardVideo(v) || !isVideoActivelyOnScreen(v)) continue;
-      const r = v.getBoundingClientRect();
+      if (!v.isConnected || v.paused || isSearchCardVideo(v)) continue;
+      const r = videoElementRectIfOnScreen(v);
+      if (!r || !isVideoActivelyOnScreen(v, r)) continue;
       const visW = vw > 0 ? Math.max(0, Math.min(r.right, vw) - Math.max(r.left, 0)) : r.width;
       const visH = vh > 0 ? Math.max(0, Math.min(r.bottom, vh) - Math.max(r.top, 0)) : r.height;
       const area = visW * visH;
@@ -2563,16 +3232,6 @@
     return normalizeInstagramPostUrl(canonicalUrl);
   }
 
-  function mediaIndexForPost(media) {
-    const container = media.closest("article, [role=dialog], section");
-    const mediaElements = Array.from(container?.querySelectorAll?.("img, video") || [])
-      .filter(element => element instanceof HTMLVideoElement
-        ? isPostVideo(element)
-        : isPostImage(element));
-    const index = mediaElements.indexOf(media);
-    return index >= 0 ? index : null;
-  }
-
   function getInvoke() {
     return window.__TAURI__?.core?.invoke;
   }
@@ -2809,10 +3468,15 @@
       pk: node.pk || node.id || "",
       code: code || undefined,
       media_type: node.media_type,
+      carousel_media_count: node.carousel_media_count,
       is_video: node.is_video,
+      video_duration: node.video_duration,
       product_type: node.product_type,
       __typename: node.__typename,
       taken_at: node.taken_at || node.taken_at_timestamp || 0,
+      dimensions: node.dimensions,
+      original_width: node.original_width,
+      original_height: node.original_height,
       user: node.user?.username ? { username: node.user.username } : undefined,
       owner: node.owner?.username ? { username: node.owner.username } : undefined,
       coauthor_producers: Array.isArray(node.coauthor_producers) ? node.coauthor_producers : undefined,
@@ -2827,15 +3491,6 @@
       carousel_media: Array.isArray(node.carousel_media) ? node.carousel_media : undefined,
       edge_sidecar_to_children: node.edge_sidecar_to_children
     };
-  }
-
-  function serializeRawMediaNode(node) {
-    try {
-      const raw = JSON.stringify(extractCompactSeedObject(node));
-      return raw.length <= 2 * 1024 * 1024 ? raw : "";
-    } catch {
-      return "";
-    }
   }
 
   function mediaItemFromNode(child) {
@@ -2886,7 +3541,6 @@
       node.caption?.text
       || node.edge_media_to_caption?.edges?.[0]?.node?.text
       || (typeof node.caption === "string" ? node.caption : "")
-      || node.accessibility_caption
       || ""
     ).trim();
     const username = sanitizeSegment(
@@ -2981,16 +3635,30 @@
     if (!bundle) return -1;
     let score = (bundle.items?.length || 0) * 100;
     if (targetShortcode && bundle.shortcode === targetShortcode) score += 10000;
-    if (bundle.username) score += 20;
-    if (bundle.caption) score += 10;
+    const videoCount = Array.isArray(bundle.items)
+      ? bundle.items.filter(item => item?.kind === "video").length
+      : 0;
+    score += videoCount * 250;
+    if (bundle.items?.some(item => Boolean(item?.audioUrl))) score += 40;
+    if (bundle.username) score += 25;
+    if (bundle.caption) score += 15;
+    if (bundle.takenAt) score += 10;
     if (bundle.shortcode) score += 5;
     return score;
   }
 
-  function scanObjectForBundles(root, targetShortcode, maxNodes = 12000, maxDepth = 24) {
-    if (!isSafeDataObject(root)) return [];
+  function isBundleRichForTarget(bundle, targetShortcode = "", targetUrl = "") {
+    if (!bundle || !Array.isArray(bundle.items) || !bundle.items.length) return false;
+    if (targetShortcode && bundle.shortcode !== targetShortcode) return false;
+    if (/\/(?:reel|reels|tv)\//i.test(String(targetUrl || "")) && !bundle.items.some(i => i?.kind === "video")) {
+      return false;
+    }
+    return Boolean(bundle.username && bundle.caption && bundle.takenAt);
+  }
+
+  function scanObjectForBundles(root, targetShortcode, maxNodes = 12000, maxDepth = 24, seen = new WeakSet()) {
+    if (!isSafeDataObject(root) || seen.has(root)) return [];
     const results = [];
-    const seen = new WeakSet();
     const stack = [{ value: root, depth: 0 }];
     let visited = 0;
 
@@ -3006,12 +3674,14 @@
           if (bundle) {
             cacheMediaBundle(bundle);
             if (targetShortcode && bundle.shortcode === targetShortcode) {
-              return [bundle];
+              results.push(bundle);
+              if (isBundleRichForTarget(bundle, targetShortcode)) return [bundle];
+            } else {
+              results.push(bundle);
+              // Only stop early without a shortcode if we already captured a full carousel node;
+              // a single-slide item may be nested inside the parent carousel object.
+              if (!targetShortcode && bundle.items.length > 1 && bundle.caption && bundle.username) return [bundle];
             }
-            results.push(bundle);
-            // Only stop early without a shortcode if we already captured a full carousel node;
-            // a single-slide item may be nested inside the parent carousel object.
-            if (!targetShortcode && bundle.items.length > 1) return [bundle];
           }
         }
 
@@ -3075,6 +3745,8 @@
 
   function extractFromReactFiber(media, targetShortcode) {
     let fallbackBundle = null;
+    const seen = new WeakSet();
+    const seenFibers = new WeakSet();
     for (let el = media, steps = 0; el && steps < 22; el = el.parentElement, steps += 1) {
       let keys = [];
       try {
@@ -3085,6 +3757,8 @@
       for (const key of keys) {
         let fiber = el[key];
         for (let hop = 0; fiber && hop < 36; hop += 1) {
+          if (typeof fiber === "object" && seenFibers.has(fiber)) break;
+          if (typeof fiber === "object") seenFibers.add(fiber);
           const candidates = [fiber.memoizedProps, fiber.pendingProps];
           let hookState = fiber.memoizedState;
           for (let h = 0; hookState && h < 20; h += 1) {
@@ -3101,7 +3775,7 @@
           for (const candidate of candidates) {
             if (!isSafeDataObject(candidate)) continue;
             try {
-              const found = scanObjectForBundles(candidate, targetShortcode, 3000, 18);
+              const found = scanObjectForBundles(candidate, targetShortcode, 3000, 18, seen);
               for (const bundle of found) {
                 if (targetShortcode && bundle.shortcode === targetShortcode) return bundle;
                 if (!fallbackBundle || bundleRichnessScore(bundle, targetShortcode) > bundleRichnessScore(fallbackBundle, targetShortcode)) {
@@ -3120,6 +3794,19 @@
   }
 
   const pendingNetworkPayloads = [];
+  let pendingNetworkFlushHandle = null;
+  let pendingNetworkFlushUsesIdle = false;
+
+  function cancelPendingNetworkFlush() {
+    if (pendingNetworkFlushHandle === null) return;
+    if (pendingNetworkFlushUsesIdle && typeof window.cancelIdleCallback === "function") {
+      window.cancelIdleCallback(pendingNetworkFlushHandle);
+    } else {
+      window.clearTimeout(pendingNetworkFlushHandle);
+    }
+    pendingNetworkFlushHandle = null;
+    pendingNetworkFlushUsesIdle = false;
+  }
 
   function processQueuedNetworkPayload(item) {
     if (!item) return;
@@ -3128,14 +3815,42 @@
   }
 
   function flushPendingNetworkPayloads() {
+    cancelPendingNetworkFlush();
     while (pendingNetworkPayloads.length) {
       processQueuedNetworkPayload(pendingNetworkPayloads.shift());
+    }
+  }
+
+  function scheduleNetworkPayloadFlush() {
+    if (pendingNetworkFlushHandle !== null || !pendingNetworkPayloads.length) return;
+    const drainChunk = deadline => {
+      pendingNetworkFlushHandle = null;
+      pendingNetworkFlushUsesIdle = false;
+      const start = Date.now();
+      while (pendingNetworkPayloads.length) {
+        processQueuedNetworkPayload(pendingNetworkPayloads.shift());
+        const outOfBudget = deadline && typeof deadline.timeRemaining === "function"
+          ? deadline.timeRemaining() <= 2
+          : (Date.now() - start >= 8);
+        if (outOfBudget && pendingNetworkPayloads.length) {
+          scheduleNetworkPayloadFlush();
+          break;
+        }
+      }
+    };
+    if (typeof window.requestIdleCallback === "function") {
+      pendingNetworkFlushUsesIdle = true;
+      pendingNetworkFlushHandle = window.requestIdleCallback(drainChunk, { timeout: 1500 });
+    } else {
+      pendingNetworkFlushUsesIdle = false;
+      pendingNetworkFlushHandle = window.setTimeout(() => drainChunk(null), 50);
     }
   }
 
   function queueNetworkPayload(type, data) {
     if (pendingNetworkPayloads.length >= 4) pendingNetworkPayloads.shift();
     pendingNetworkPayloads.push({ type, data });
+    scheduleNetworkPayloadFlush();
   }
 
   function extractBundlesFromJsonText(text, targetShortcode, cacheOnly = false) {
@@ -3176,28 +3891,6 @@
       : null;
   }
 
-  function videoUrlsFromText(text) {
-    const normalized = normalizeMediaUrl(text);
-    const prioritized = [];
-    const versionMatches = normalized.matchAll(/"video_versions"\s*:\s*\[([^\]]+)\]/g);
-    for (const match of versionMatches) {
-      const urls = match[1].match(/https?:\/\/[^"'\s\\]+/g) || [];
-      prioritized.push(...urls);
-    }
-    const matches = normalized.match(/https?:\/\/[^"'\s]+/g) || [];
-    return Array.from(new Set([...prioritized, ...matches.reverse()].filter(url => /^https?:\/\//i.test(url)
-      && !isLikelyMediaSegment(url)
-      && (/\.mp4(?:[?#]|$)/i.test(url) || /\/v\/t50\./i.test(url)))));
-  }
-
-  function encodeUtf8Bytes(text) {
-    if (typeof TextEncoder === "function") return new TextEncoder().encode(text);
-    const utf8 = unescape(encodeURIComponent(String(text || "")));
-    const bytes = new Uint8Array(utf8.length);
-    for (let i = 0; i < utf8.length; i += 1) bytes[i] = utf8.charCodeAt(i);
-    return bytes;
-  }
-
   function resourceEntries() {
     return typeof performance?.getEntriesByType === "function"
       ? performance.getEntriesByType("resource")
@@ -3228,162 +3921,40 @@
     return Array.from(new Set([...complete, ...stripped]));
   }
 
-  async function fetchInstaloaderPost(inputOrShortcode) {
-    if (typeof fetch !== "function") return null;
+  function inspectedPostToBundle(post) {
+    if (!post || !Array.isArray(post.items) || !post.items.length) return null;
+    return {
+      postUrl: post.postUrl || "",
+      shortcode: post.shortcode || "",
+      pk: post.pk || "",
+      username: post.username || "",
+      takenAt: post.takenAt || "",
+      caption: post.caption || "",
+      items: post.items.map(item => {
+        const formats = Array.isArray(item.formats) ? item.formats : [];
+        const entry = {
+          kind: item.kind === "video" ? "video" : "image",
+          urls: formats.map(f => f.videoUrl).filter(Boolean)
+        };
+        const audioUrl = formats.find(f => f.audioUrl)?.audioUrl;
+        if (audioUrl) entry.audioUrl = audioUrl;
+        return entry;
+      })
+    };
+  }
+
+  async function inspectPostViaRust(inputOrShortcode, seedPayloadJson = null) {
+    const invokeFn = getInvoke();
     const raw = String(inputOrShortcode || "").trim();
-    if (!raw) return null;
-    const shortcode = shortcodeFromPostUrl(raw) || (/^[A-Za-z0-9_-]{5,32}$/.test(raw) ? raw : "");
-    if (!shortcode) return null;
-
-    if (state.mediaCache.has(shortcode)) {
-      return state.mediaCache.get(shortcode);
-    }
-
-    const headers = instagramApiHeaders();
-    const mediaId = shortcodeToMediaId(shortcode);
-    if (mediaId) {
-      if (state.mediaCache.has(`pk:${mediaId}`)) {
-        return state.mediaCache.get(`pk:${mediaId}`);
-      }
-      try {
-        const infoRes = await fetch(`https://www.instagram.com/api/v1/media/${mediaId}/info/`, {
-          credentials: "include",
-          headers
-        });
-        if (infoRes.ok) {
-          const infoText = await infoRes.text();
-          const bundle = extractBundlesFromJsonText(infoText, shortcode);
-          if (bundle) return bundle;
-        }
-      } catch {
-        // Fall through to GraphQL / HTML stages.
-      }
-    }
-
+    if (typeof invokeFn !== "function" || (!raw && !seedPayloadJson)) return null;
     try {
-      const a1Res = await fetch(`https://www.instagram.com/p/${shortcode}/?__a=1&__d=dis`, {
-        credentials: "include",
-        headers
+      return await invokeFn("inspect_instagram_post", {
+        url: raw,
+        seedPayloadJson: seedPayloadJson || null
       });
-      if (a1Res.ok) {
-        const bundle = extractBundlesFromJsonText(await a1Res.text(), shortcode);
-        if (bundle) return bundle;
-      }
     } catch {
-      // Continue to GraphQL stage.
+      return null;
     }
-
-    try {
-      const gqlUrl = `https://www.instagram.com/graphql/query/?query_hash=b3055c01b4b222b8a47dc12b090e4e64&variables=${encodeURIComponent(JSON.stringify({ shortcode }))}`;
-      const gqlRes = await fetch(gqlUrl, { credentials: "include", headers });
-      if (gqlRes.ok) {
-        const bundle = extractBundlesFromJsonText(await gqlRes.text(), shortcode);
-        if (bundle) return bundle;
-      }
-    } catch {
-      // Continue to embed/HTML stage.
-    }
-
-    try {
-      const csrf = getCookieValue("csrftoken");
-      const form = new URLSearchParams({
-        variables: JSON.stringify({ shortcode }),
-        doc_id: "8845758582119845"
-      });
-      const postHeaders = {
-        ...headers,
-        "Content-Type": "application/x-www-form-urlencoded"
-      };
-      if (csrf) postHeaders["X-CSRFToken"] = csrf;
-      const apiGqlRes = await fetch("https://www.instagram.com/api/graphql", {
-        method: "POST",
-        credentials: "include",
-        headers: postHeaders,
-        body: form.toString()
-      });
-      if (apiGqlRes.ok) {
-        const bundle = extractBundlesFromJsonText(await apiGqlRes.text(), shortcode);
-        if (bundle) return bundle;
-      }
-    } catch {
-      // Continue to embed/HTML stage.
-    }
-
-    const htmlUrls = [
-      `https://www.instagram.com/p/${shortcode}/embed/captioned/`,
-      /^https?:\/\//i.test(raw) ? raw : `https://www.instagram.com/p/${shortcode}/`
-    ];
-    for (const pageUrl of htmlUrls) {
-      try {
-        const response = await fetch(pageUrl, { credentials: "include" });
-        if (!response.ok) continue;
-        const html = await response.text();
-        const documentFragment = new DOMParser().parseFromString(html, "text/html");
-        for (const script of documentFragment.querySelectorAll("script[type='application/json'], script")) {
-          const text = script.textContent || "";
-          if (!text.includes("video_")
-            && !text.includes("display_url")
-            && !text.includes("image_versions2")
-            && !text.includes("carousel_media")
-            && !text.includes("edge_sidecar_to_children")) continue;
-          const bundle = extractBundlesFromJsonText(text, shortcode);
-          if (bundle) return bundle;
-        }
-        const metadataVideo = Array.from(documentFragment.querySelectorAll(
-          "meta[property='og:video'], meta[property='og:video:secure_url'], meta[property='og:video:url']"
-        )).map(meta => normalizeMediaUrl(meta.content))
-          .concat(videoUrlsFromText(html))
-          .find(url => /^https?:\/\//i.test(url)
-            && !isLikelyMediaSegment(url)
-            && (/\.mp4(?:[?#]|$)/i.test(url) || /\/v\/t50\./i.test(url)));
-        const metadataImage = documentFragment.querySelector("meta[property='og:image'], img.EmbeddedMediaImage")?.getAttribute("content")
-          || documentFragment.querySelector("img.EmbeddedMediaImage")?.getAttribute("src")
-          || "";
-        const caption = documentFragment.querySelector(".Caption, meta[property='og:description'], meta[name='description']")?.textContent?.trim()
-          || documentFragment.querySelector("meta[property='og:description'], meta[name='description']")?.getAttribute("content")?.trim()
-          || "";
-        const items = [];
-        if (metadataVideo) items.push({ kind: "video", urls: [metadataVideo] });
-        else if (metadataImage) items.push({ kind: "image", urls: [normalizeMediaUrl(metadataImage)] });
-        if (items.length) {
-          return { items, caption, username: "", shortcode, pk: mediaId, takenAt: "" };
-        }
-      } catch {
-        // Try next URL.
-      }
-    }
-    return null;
-  }
-
-  async function fetchPostBundle(postUrl) {
-    return fetchInstaloaderPost(postUrl);
-  }
-
-  async function mediaUrlFromPost(postUrl) {
-    const bundle = await fetchPostBundle(postUrl);
-    return bundle?.items?.find(item => item.kind === "video")?.urls?.[0]
-      || bundle?.items?.[0]?.urls?.[0]
-      || "";
-  }
-
-  async function mediaUrlsFromNetworkData(media) {
-    if (!(media instanceof HTMLVideoElement)) return [];
-    const networkUrls = Array.from(new Set(resourceEntries()
-      .map(entry => entry.name)
-      .filter(url => /^https?:\/\//i.test(url)
-        && url.startsWith(window.location.origin)
-        && /\/(?:api\/v1\/|api\/graphql|graphql|ajax|reels?|feed|web)/i.test(url))
-      .reverse()
-      .slice(0, 8)));
-    const responses = await Promise.all(networkUrls.map(async url => {
-      try {
-        const response = await fetch(url, { credentials: "include", cache: "no-store" });
-        return response.ok ? response.text() : "";
-      } catch (error) {
-        return "";
-      }
-    }));
-    return Array.from(new Set(responses.flatMap(videoUrlsFromText)));
   }
 
   function extractCaptionFromDom(media) {
@@ -3514,7 +4085,9 @@
       : (scriptBundle || fiberBundle || null);
     const resolvedPostUrl = rawPostUrl || (shortcode ? `https://www.instagram.com/p/${shortcode}/` : "");
     if ((!primary || (hasCarouselInDom(media) && (primary.items?.length || 0) <= 1)) && (resolvedPostUrl || shortcode)) {
-      const apiBundle = await fetchInstaloaderPost(resolvedPostUrl || shortcode);
+      const apiBundle = inspectedPostToBundle(
+        await inspectPostViaRust(resolvedPostUrl || shortcode, primary?.rawNodeJson || null)
+      );
       if (apiBundle && (!primary || bundleRichnessScore(apiBundle, shortcode) > bundleRichnessScore(primary, shortcode))) {
         primary = apiBundle;
       }
@@ -3556,7 +4129,9 @@
     let bundle = extractFromReactFiber(media, shortcode) || extractFromPageScripts(shortcode);
     const targetForApi = postUrl || shortcode || (bundle?.shortcode ? `https://www.instagram.com/p/${bundle.shortcode}/` : "");
     if ((!bundle || (hasCarouselInDom(media) && (bundle.items?.length || 0) <= 1)) && targetForApi) {
-      const apiBundle = await fetchInstaloaderPost(targetForApi);
+      const apiBundle = inspectedPostToBundle(
+        await inspectPostViaRust(targetForApi, bundle?.rawNodeJson || null)
+      );
       if (apiBundle && (!bundle || bundleRichnessScore(apiBundle, shortcode) > bundleRichnessScore(bundle, shortcode))) {
         bundle = apiBundle;
       }
@@ -3583,16 +4158,21 @@
     }
 
     if (isVideo) {
-      if (!candidates.length) {
-        (await mediaUrlsFromNetworkData(media)).forEach(addCandidate);
-        if (!candidates.length && targetForApi) addCandidate(await mediaUrlFromPost(targetForApi));
+      if (!candidates.length && targetForApi) {
+        const apiBundle = inspectedPostToBundle(await inspectPostViaRust(targetForApi));
+        const apiUrl = apiBundle?.items?.find(i => i.kind === "video")?.urls?.[0] || apiBundle?.items?.[0]?.urls?.[0] || "";
+        addCandidate(apiUrl);
       }
       mediaUrlsFromResources(media).forEach(addCandidate);
       addCandidate(directUrl);
     } else {
       addCandidate(directUrl);
       mediaUrlsFromResources(media).forEach(addCandidate);
-      if (!candidates.length && targetForApi) addCandidate(await mediaUrlFromPost(targetForApi));
+      if (!candidates.length && targetForApi) {
+        const apiBundle = inspectedPostToBundle(await inspectPostViaRust(targetForApi));
+        const apiUrl = apiBundle?.items?.find(i => i.kind === "image")?.urls?.[0] || apiBundle?.items?.[0]?.urls?.[0] || "";
+        addCandidate(apiUrl);
+      }
     }
     if (!metaUsername) {
       metaUsername = extractCaptionFromDom(media).username || "";
@@ -3610,10 +4190,6 @@
 
   async function mediaUrlCandidates(media) {
     return (await resolvePlayableSources(media)).urls;
-  }
-
-  async function resolveMediaUrl(media) {
-    return (await mediaUrlCandidates(media))[0] || "";
   }
 
   function openDefaultBrowser(url) {
@@ -3781,100 +4357,55 @@
     return "";
   }
 
-  async function saveResolvedBundle(bundle, onStatus) {
+  async function savePostBundle(media) {
     const invokeFn = getInvoke();
     if (typeof invokeFn !== "function") {
       showToast("IG-Now native download bridge is unavailable.");
-      return { savedCount: 0, total: 0, captionPath: "", metadataPath: "", subfolder: "" };
+      return null;
     }
-    const items = Array.isArray(bundle?.items) ? bundle.items : [];
-    const postStem = buildSourceFileStem(bundle.username, bundle.takenAt, bundle.shortcode);
-    const subfolder = postStem;
-    const referer = bundle.postUrl || "https://www.instagram.com/";
-
-    let savedCount = 0;
-    let completed = 0;
-    const savedFiles = new Array(items.length).fill("");
-    let nextIndex = 0;
-    const workerCount = Math.min(4, Math.max(1, items.length));
-    const reportProgress = () => {
-      const statusMsg = `Downloading post (${completed}/${items.length})...`;
-      if (onStatus) onStatus(statusMsg);
-      else showToast(statusMsg);
-    };
-    const workers = Array.from({ length: workerCount }, async () => {
-      while (nextIndex < items.length) {
-        const i = nextIndex;
-        nextIndex += 1;
-        const item = items[i];
-        const slideNum = items.length >= 10
-          ? String(i + 1).padStart(2, "0")
-          : String(i + 1);
-        const stem = items.length > 1
-          ? `${postStem}-slide-${slideNum}`
-          : postStem;
-        try {
-          const savedPath = await saveMediaSources(item.urls, item.kind, referer, subfolder, stem, item.audioUrl || null);
-          if (savedPath) {
-            savedCount += 1;
-            savedFiles[i] = savedPath;
-          }
-        } catch (error) {
-          console.warn("IG-Now post item save failed:", error);
-        }
-        completed += 1;
-        reportProgress();
-      }
-    });
-    await Promise.all(workers);
-    const finalSavedFiles = savedFiles.filter(Boolean);
-
-    const headerLines = [];
-    if (bundle.username) headerLines.push(`Author: @${bundle.username}`);
-    if (bundle.postUrl) headerLines.push(`URL: ${bundle.postUrl}`);
-    if (bundle.takenAt) headerLines.push(`Date: ${bundle.takenAt}`);
-    if (headerLines.length) headerLines.push("");
-    headerLines.push(bundle.caption || "(No caption text available for this post)");
-
-    let captionPath = "";
-    try {
-      const encoded = encodeUtf8Bytes(headerLines.join("\n"));
-      captionPath = await saveBytesInApp(encoded, "text", subfolder, "caption");
-    } catch (error) {
-      console.warn("IG-Now caption save failed:", error);
-    }
-
-    let metadataPath = "";
-    try {
-      const metadataPayload = JSON.stringify({
-        shortcode: bundle.shortcode || "",
-        pk: bundle.pk || "",
-        username: bundle.username || "",
-        postUrl: bundle.postUrl || "",
-        takenAt: bundle.takenAt || "",
-        caption: bundle.caption || "",
-        mediaCount: items.length
-      }, null, 2);
-      metadataPath = await saveBytesInApp(encodeUtf8Bytes(metadataPayload), "json", subfolder, "metadata");
-    } catch (error) {
-      console.warn("IG-Now metadata save failed:", error);
-    }
-
-    const doneMsg = (savedCount > 0 || captionPath)
-      ? `Saved post (${savedCount}/${items.length} media + caption.txt) to Downloads/IG-Now/${subfolder}`
-      : "Could not download media or caption for this post.";
-    if (onStatus) onStatus(doneMsg);
-    showToast(doneMsg);
-    return { savedCount, total: items.length, savedFiles: finalSavedFiles, captionPath, metadataPath, subfolder };
-  }
-
-  async function savePostBundle(media) {
     showToast("Preparing post download...");
-    const bundle = await extractPostBundle(media);
-    return saveResolvedBundle(bundle);
+    flushPendingNetworkPayloads();
+    const rawPostUrl = postUrlForMedia(media) || normalizeInstagramPostUrl(window.location.href) || "";
+    const shortcode = shortcodeFromPostUrl(rawPostUrl);
+    const seedBundle = extractFromReactFiber(media, shortcode) || extractFromPageScripts(shortcode);
+    const resolvedUrl = rawPostUrl || (seedBundle?.shortcode ? `https://www.instagram.com/p/${seedBundle.shortcode}/` : "");
+    const seedPayloadJson = rawNodePayloadForTarget(resolvedUrl, media, seedBundle);
+    const domMeta = extractCaptionFromDom(media);
+    let post;
+    try {
+      post = await invokeFn("inspect_instagram_post", {
+        url: resolvedUrl || shortcode || "",
+        seedPayloadJson: seedPayloadJson || null
+      });
+    } catch (error) {
+      showToast(error?.message || "Could not inspect this post.");
+      return null;
+    }
+    if (!post || !Array.isArray(post.items) || !post.items.length) {
+      showToast("Could not download media or caption for this post.");
+      return null;
+    }
+    try {
+      const result = await invokeFn("download_post_selection", {
+        post,
+        itemIndex: 0,
+        formatId: null,
+        mode: "bundle",
+        customCaption: post.caption || domMeta.caption || null
+      });
+      const savedCount = result?.savedPaths?.length || 0;
+      const subfolder = result?.subfolder || "";
+      const doneMsg = `Saved post (${savedCount}/${post.items.length} media${result?.captionPath ? " + caption.txt" : ""}) to Downloads/IG-Now${subfolder ? "/" + subfolder : ""}`;
+      showToast(result?.warning ? `${doneMsg} (${result.warning})` : doneMsg);
+      return result;
+    } catch (error) {
+      showToast(error?.message || "Could not download media or caption for this post.");
+      return null;
+    }
   }
 
   async function downloadPostByUrl(postUrlOrShortcode, mode = "bundle", onStatus) {
+    const invokeFn = getInvoke();
     const input = String(postUrlOrShortcode || "").trim();
     if (!input) {
       const msg = "Paste an Instagram post or Reel URL first.";
@@ -3882,39 +4413,42 @@
       showToast(msg);
       return null;
     }
-    if (onStatus) onStatus("Resolving post metadata via IG-Now Instaloader engine...");
-    let bundle = await fetchInstaloaderPost(input);
-    if (!bundle) {
-      const activeMedia = pickActiveFeedMedia();
-      if (activeMedia) {
-        const extracted = await extractPostBundle(activeMedia);
-        if (extracted.items?.length) bundle = extracted;
-      }
+    if (typeof invokeFn !== "function") {
+      const msg = "IG-Now native download bridge is unavailable.";
+      if (onStatus) onStatus(msg);
+      showToast(msg);
+      return null;
     }
-    if (!bundle || !bundle.items?.length) {
+    if (onStatus) onStatus("Inspecting post via IG-Now Rust engine...");
+    const post = await inspectPostViaRust(input, null);
+    if (!post || !post.items?.length) {
       const msg = "Could not resolve media for that URL. Ensure you are signed in and the link is valid.";
       if (onStatus) onStatus(msg);
       showToast(msg);
       return null;
     }
-
-    if (mode === "single") {
-      const first = bundle.items[0];
-      const referer = bundle.postUrl || (input.startsWith("http") ? input : "https://www.instagram.com/");
-      const stem = buildSourceFileStem(bundle.username, bundle.takenAt, bundle.shortcode);
-      const savedPath = await saveMediaSources(first.urls, first.kind, referer, null, stem, first.audioUrl || null);
-      const msg = savedPath
-        ? `Saved ${first.kind} to ${savedPath}`
-        : `Could not download ${first.kind} from this URL.`;
+    const targetMode = mode === "single" ? "single" : "bundle";
+    try {
+      const result = await invokeFn("download_post_selection", {
+        post,
+        itemIndex: 0,
+        formatId: null,
+        mode: targetMode,
+        customCaption: post.caption || null
+      });
+      const baseMsg = targetMode === "single"
+        ? `Saved ${result?.savedPaths?.[0] || "file"}`
+        : `Saved post (${result?.savedPaths?.length || 0}/${post.items.length} media${result?.captionPath ? " + caption.txt" : ""}) to Downloads/IG-Now${result?.subfolder ? "/" + result.subfolder : ""}`;
+      const msg = `${baseMsg}${result?.warning ? ` (${result.warning})` : ""}`;
       if (onStatus) onStatus(msg);
       showToast(msg);
-      return { savedPath, bundle };
+      return result;
+    } catch (error) {
+      const msg = error?.message || "Could not download media for this post.";
+      if (onStatus) onStatus(msg);
+      showToast(msg);
+      return null;
     }
-
-    return saveResolvedBundle({
-      ...bundle,
-      postUrl: bundle.postUrl || (input.startsWith("http") ? input : `https://www.instagram.com/p/${bundle.shortcode}/`)
-    }, onStatus);
   }
 
   function pickActiveFeedMedia() {
@@ -3942,11 +4476,14 @@
     return best;
   }
 
-  function rawNodePayloadForTarget(initialUrl, targetMedia) {
+  function rawNodePayloadForTarget(initialUrl, targetMedia, preMatchedBundle = undefined) {
     const code = shortcodeFromPostUrl(initialUrl);
     if (code && state.rawNodeCache.has(code)) {
       const cached = state.rawNodeCache.get(code);
       return typeof cached === "string" ? cached : (cached?.rawNodeJson || "");
+    }
+    if (preMatchedBundle !== undefined) {
+      return preMatchedBundle?.rawNodeJson || "";
     }
     if (targetMedia) {
       const bundle = extractFromReactFiber(targetMedia, code);
@@ -3958,15 +4495,21 @@
   async function openNativeDownloader(initialUrl = "", targetMedia = null) {
     flushPendingNetworkPayloads();
     closeMenu();
+    const pagePostUrl = normalizeInstagramPostUrl(window.location.href) || "";
+    const resolvedTarget = targetMedia || (!initialUrl ? pickActiveFeedMedia() : null);
     let detectedUrl = normalizeInstagramPostUrl(initialUrl)
-      || (targetMedia ? postUrlForMedia(targetMedia) : "")
-      || normalizeInstagramPostUrl(window.location.href)
+      || (!targetMedia && pagePostUrl ? pagePostUrl : "")
+      || (resolvedTarget ? postUrlForMedia(resolvedTarget) : "")
+      || pagePostUrl
       || "";
     const codeHint = shortcodeFromPostUrl(detectedUrl);
-    const matchedBundle = targetMedia
-      ? (extractFromReactFiber(targetMedia, codeHint) || (codeHint ? state.mediaCache.get(codeHint) : null))
-      : (codeHint ? state.mediaCache.get(codeHint) : null);
-    const payloadJson = rawNodePayloadForTarget(detectedUrl, targetMedia) || matchedBundle?.rawNodeJson || "";
+    const cachedBundle = codeHint ? state.mediaCache.get(codeHint) : null;
+    const matchedBundle = isBundleRichForTarget(cachedBundle, codeHint, detectedUrl)
+      ? cachedBundle
+      : (resolvedTarget
+        ? (extractFromReactFiber(resolvedTarget, codeHint) || cachedBundle || null)
+        : (cachedBundle || null));
+    const payloadJson = rawNodePayloadForTarget(detectedUrl, resolvedTarget, matchedBundle);
     if (!shortcodeFromPostUrl(detectedUrl) && payloadJson) {
       try {
         const parsed = JSON.parse(payloadJson);
@@ -3981,10 +4524,10 @@
         // Leave detectedUrl empty if seed payload is non-JSON.
       }
     }
-    const slideMatch = targetMedia && matchedBundle
-      ? resolveSlideMatchForMedia(targetMedia, matchedBundle)
+    const slideMatch = resolvedTarget && matchedBundle
+      ? resolveSlideMatchForMedia(resolvedTarget, matchedBundle)
       : { index: -1, item: null };
-    const rawHintSrc = targetMedia ? sourceUrl(targetMedia) : "";
+    const rawHintSrc = resolvedTarget ? sourceUrl(resolvedTarget) : "";
     const slideHint = rawHintSrc && !rawHintSrc.startsWith("blob:") ? rawHintSrc : "";
     const slideIndex = slideMatch.index >= 0 ? slideMatch.index : null;
     const invokeFn = getInvoke();
@@ -4015,33 +4558,32 @@
     const code = shortcodeFromPostUrl(targetUrl);
     if (code && state.rawNodeCache.has(code)) {
       const cached = state.rawNodeCache.get(code);
-      payloadJson = typeof cached === "string" ? cached : (cached?.rawNodeJson || "");
+      if (isBundleRichForTarget(cached, code, targetUrl)) {
+        payloadJson = typeof cached === "string" ? cached : (cached?.rawNodeJson || "");
+      }
     }
     if (!payloadJson && typeof fetch === "function") {
       const headers = instagramApiHeaders();
       const mediaId = code ? shortcodeToMediaId(code) : "";
       const timeoutSignal = () => (typeof AbortSignal !== "undefined" && typeof AbortSignal.timeout === "function"
-        ? AbortSignal.timeout(8000)
+        ? AbortSignal.timeout(4500)
         : undefined);
+      const tasks = [];
       if (mediaId) {
-        try {
+        tasks.push((async () => {
           const infoRes = await fetch(`https://www.instagram.com/api/v1/media/${mediaId}/info/`, {
             credentials: "include",
             headers,
             signal: timeoutSignal()
           });
-          if (infoRes.ok) {
-            const infoText = await infoRes.text();
-            if (extractBundlesFromJsonText(infoText, code)) {
-              payloadJson = infoText;
-            }
-          }
-        } catch {
-          // Try next probe source.
-        }
+          if (!infoRes.ok) return null;
+          const infoText = await infoRes.text();
+          const bundle = extractBundlesFromJsonText(infoText, code);
+          return bundle ? { text: infoText, score: bundleRichnessScore(bundle, code) } : null;
+        })().catch(() => null));
       }
-      if (!payloadJson && code) {
-        try {
+      if (code) {
+        tasks.push((async () => {
           const csrf = getCookieValue("csrftoken");
           const form = new URLSearchParams({
             variables: JSON.stringify({ shortcode: code }),
@@ -4056,10 +4598,23 @@
             body: form.toString(),
             signal: timeoutSignal()
           });
-          if (gqlRes.ok) payloadJson = await gqlRes.text();
-        } catch {
-          // Final fallback handled in submit call.
+          if (!gqlRes.ok) return null;
+          const gqlText = await gqlRes.text();
+          const bundle = extractBundlesFromJsonText(gqlText, code);
+          return bundle ? { text: gqlText, score: bundleRichnessScore(bundle, code) } : null;
+        })().catch(() => null));
+      }
+      if (tasks.length) {
+        const results = await Promise.all(tasks);
+        let best = null;
+        for (const r of results) {
+          if (r && (!best || r.score > best.score)) best = r;
         }
+        if (best) payloadJson = best.text;
+      }
+      if (!payloadJson && code && state.rawNodeCache.has(code)) {
+        const cached = state.rawNodeCache.get(code);
+        payloadJson = typeof cached === "string" ? cached : (cached?.rawNodeJson || "");
       }
     }
     try {
@@ -4292,10 +4847,15 @@
     }
   }
 
+  let windowResizeDebounceTimer = null;
   window.addEventListener("resize", () => {
-    if (state.viewer && Math.abs(state.viewer.scale - state.viewer.fitScale) < 0.02) fitViewer();
-    installSidebarBackButton(true);
-  });
+    if (windowResizeDebounceTimer !== null) window.clearTimeout(windowResizeDebounceTimer);
+    windowResizeDebounceTimer = window.setTimeout(() => {
+      windowResizeDebounceTimer = null;
+      if (state.viewer && Math.abs(state.viewer.scale - state.viewer.fitScale) < 0.02) fitViewer();
+      installSidebarBackButton(true);
+    }, 100);
+  }, { passive: true });
 
   function showViewer(image, restoreFocusTarget) {
     closeViewer();
@@ -4438,9 +4998,26 @@
       backdropPointerDown = false;
       if (shouldClose) closeViewer();
     });
+    overlay.addEventListener("keydown", event => {
+      if (event.key !== "Tab") return;
+      const focusable = Array.from(
+        panel.querySelectorAll("button:not([disabled]), input:not([disabled]), select:not([disabled]), [tabindex]:not([tabindex='-1'])")
+      ).filter(el => !el.closest("[hidden]"));
+      if (!focusable.length) return;
+      const first = focusable[0];
+      const last = focusable[focusable.length - 1];
+      if (event.shiftKey && (document.activeElement === first || !overlay.contains(document.activeElement))) {
+        event.preventDefault();
+        last.focus();
+      } else if (!event.shiftKey && (document.activeElement === last || !overlay.contains(document.activeElement))) {
+        event.preventDefault();
+        first.focus();
+      }
+    });
     viewport.addEventListener("wheel", event => {
       event.preventDefault();
       event.stopPropagation();
+      if (!event.deltaY) return;
       setViewerScale((state.viewer?.scale || 1) + (event.deltaY < 0 ? 0.1 : -0.1));
     }, { passive: false });
 
@@ -4517,7 +5094,7 @@
 
   function isMoreControl(element) {
     if (!(element instanceof Element)) return false;
-    if (element.closest(".ignow-sidebar-back, .ignow-sidebar-forward, .ignow-sidebar-downloader, .ignow-video-controls")) return false;
+    if (element.closest(".ignow-sidebar-refresh, .ignow-sidebar-back, .ignow-sidebar-forward, .ignow-sidebar-downloader, .ignow-video-controls")) return false;
     const aria = `${element.getAttribute("aria-label") || ""} ${element.getAttribute("title") || ""}`.trim();
     if (/^(?:more|settings|options)$/i.test(aria)) return true;
     const svgAria = element.querySelector("svg[aria-label]")?.getAttribute("aria-label") || "";
@@ -4563,7 +5140,7 @@
   function findSidebarMoreRow() {
     const candidates = Array.from(document.querySelectorAll("a, button, [role='button'], [role='link']"))
       .filter(el => {
-        if (el.closest("main, article, [role='dialog'], .ignow-sidebar-back, .ignow-sidebar-forward, .ignow-sidebar-downloader, .ignow-video-controls")) return false;
+        if (el.closest("main, article, [role='dialog'], .ignow-sidebar-refresh, .ignow-sidebar-back, .ignow-sidebar-forward, .ignow-sidebar-downloader, .ignow-video-controls")) return false;
         const rect = el.getBoundingClientRect();
         if (rect.width === 0 && rect.height === 0) {
           return Boolean(el.closest("nav, [role='navigation'], [data-ignow-sidebar]"));
@@ -4604,7 +5181,6 @@
       state.viewer
       || state.menu
       || state.navIndex > 0
-      || window.history.length > 1
     );
   }
 
@@ -4612,7 +5188,7 @@
     return state.navIndex < state.navHistory.length - 1;
   }
 
-  let sidebarBtnCache = { back: null, fwd: null, dl: null };
+  let sidebarBtnCache = { refresh: null, back: null, fwd: null, dl: null };
   let lastSidebarDisabledState = { back: "", fwd: "" };
 
   function updateSidebarBackButtonState() {
@@ -4651,11 +5227,6 @@
       updateSidebarBackButtonState();
       return true;
     }
-    if (window.history.length > 1) {
-      window.history.back();
-      updateSidebarBackButtonState();
-      return true;
-    }
     if (document.querySelector("[role=dialog]")) {
       return closeInstagramVideo();
     }
@@ -4680,7 +5251,189 @@
     return true;
   }
 
+  function isElementDisplayed(el) {
+    if (!(el instanceof Element) || !el.isConnected) return false;
+    let cur = el;
+    while (cur && cur instanceof Element) {
+      if (cur.hasAttribute("hidden") || cur.getAttribute("aria-hidden") === "true") return false;
+      const cs = getComputedStyle(cur);
+      if (cs.display === "none" || cs.visibility === "hidden") return false;
+      cur = cur.parentElement;
+    }
+    return true;
+  }
+
+  function hasUnsentDraft() {
+    const composers = document.querySelectorAll('[contenteditable="true"], [role="textbox"], textarea');
+    for (let i = 0; i < composers.length; i += 1) {
+      const el = composers[i];
+      if (el.closest(".ignow-settings-modal, .ignow-note-clip-modal, #__ignow_about")) continue;
+      if (el.disabled || el.readOnly || el.getAttribute("aria-readonly") === "true") continue;
+      if (!isElementDisplayed(el)) continue;
+      const text = String(el.value ?? el.textContent ?? "").replace(/[\u200B-\u200D\uFEFF]/g, "").trim();
+      if (text.length > 0) return true;
+    }
+    return false;
+  }
+
+  function hasOpenInstagramDialog() {
+    const dialogs = document.querySelectorAll("[role='dialog']");
+    for (let i = 0; i < dialogs.length; i += 1) {
+      const d = dialogs[i];
+      if (d.closest(".ignow-settings-modal, .ignow-note-clip-modal, .ignow-media-viewer, .ignow-media-menu, #__ignow_about")) {
+        continue;
+      }
+      if (isElementDisplayed(d)) return true;
+    }
+    return false;
+  }
+
+  function findSidebarNavLink(targetPath) {
+    const scope = findSidebarContainer();
+    if (!scope) return null;
+    const want = String(targetPath || "/").replace(/\/+$/, "") || "/";
+    const links = Array.from(scope.querySelectorAll("a[href]"));
+    return links.find(a => {
+      if (a.closest(".ignow-sidebar-refresh, .ignow-sidebar-following, .ignow-sidebar-back, .ignow-sidebar-forward, .ignow-sidebar-downloader")) {
+        return false;
+      }
+      const rawHref = (a.getAttribute("href") || "").trim();
+      if (!rawHref || rawHref.startsWith("#")) return false;
+      try {
+        const u = new URL(rawHref, window.location.href);
+        const p = u.pathname.replace(/\/+$/, "") || "/";
+        return u.origin === window.location.origin && p === want && !u.search && !u.hash;
+      } catch {
+        return false;
+      }
+    }) || null;
+  }
+
+  function scrollToTopInstant() {
+    try {
+      window.scrollTo({ top: 0, behavior: "instant" });
+    } catch {
+      try {
+        window.scrollTo(0, 0);
+      } catch {
+        // Ignore in headless/test environments without scrollTo.
+      }
+    }
+  }
+
+  function triggerRefreshSpin() {
+    const btn = sidebarBtnCache.refresh?.isConnected
+      ? sidebarBtnCache.refresh
+      : document.querySelector(".ignow-sidebar-refresh");
+    if (!btn) return;
+    btn.classList.remove("ignow-sidebar-refresh--spinning");
+    void btn.offsetWidth;
+    btn.classList.add("ignow-sidebar-refresh--spinning");
+    if (refreshSpinTimer !== null) window.clearTimeout(refreshSpinTimer);
+    refreshSpinTimer = window.setTimeout(() => {
+      refreshSpinTimer = null;
+      btn.classList.remove("ignow-sidebar-refresh--spinning");
+    }, 340);
+  }
+
+  function reloadPage() {
+    if (typeof window.__ignowReloadForTest === "function") {
+      window.__ignowReloadForTest();
+      return;
+    }
+    window.location.reload();
+  }
+
+  function refreshCurrentView({ forceHard = false, source = "sidebar" } = {}) {
+    void source;
+    triggerRefreshSpin();
+
+    if (typeof closeMenu === "function") closeMenu(false);
+    if (typeof closeViewer === "function") closeViewer();
+    if (typeof closeSettingsModal === "function") closeSettingsModal();
+    if (typeof closeNoteClipModal === "function") closeNoteClipModal();
+    const aboutEl = document.getElementById("__ignow_about");
+    if (aboutEl) {
+      if (typeof aboutEl.__ignowClose === "function") aboutEl.__ignowClose();
+      else aboutEl.remove();
+    }
+
+    if (!forceHard && hasUnsentDraft()) {
+      const now = Date.now();
+      if (!lastDraftWarnAt || now - lastDraftWarnAt > DRAFT_WARNING_WINDOW_MS) {
+        lastDraftWarnAt = now;
+        showToast("Unsent draft detected — click Refresh again to reload");
+        return false;
+      }
+    }
+    lastDraftWarnAt = 0;
+
+    if (!forceHard && !hasOpenInstagramDialog()) {
+      const pathname = String(window.location?.pathname || "/");
+      const searchParams = new URLSearchParams(window.location?.search || "");
+      const variant = searchParams.get("variant");
+
+      if (pathname === "/" && (!variant || variant === "home")) {
+        const homeLink = findSidebarHomeRow()?.control || findSidebarNavLink("/");
+        if (homeLink) {
+          homeLink.click();
+          scrollToTopInstant();
+          return true;
+        }
+      } else if (pathname === "/explore" || pathname === "/explore/") {
+        const exploreLink = findSidebarNavLink("/explore/");
+        if (exploreLink) {
+          exploreLink.click();
+          scrollToTopInstant();
+          return true;
+        }
+      } else if (/^\/reels(?:\/[^/]+)?\/?$/i.test(pathname)) {
+        const reelsLink = findSidebarNavLink("/reels/");
+        if (reelsLink) {
+          reelsLink.click();
+          return true;
+        }
+      }
+    }
+
+    document.querySelectorAll("video").forEach(v => {
+      try { v.pause(); } catch {}
+    });
+    try {
+      window.sessionStorage?.setItem(REFRESH_STATE_KEY, JSON.stringify({
+        navHistory: state.navHistory,
+        navIndex: state.navIndex,
+        userAudioPreference: state.userAudioPreference,
+        ts: Date.now()
+      }));
+    } catch {
+      // Ignore storage restrictions.
+    }
+    reloadPage();
+    return true;
+  }
+
+  window.__ignowRefresh = refreshCurrentView;
+
   function createSidebarButtons() {
+    let refreshBtn = document.querySelector(".ignow-sidebar-refresh");
+    if (!refreshBtn) {
+      refreshBtn = document.createElement("button");
+      refreshBtn.type = "button";
+      refreshBtn.className = "ignow-sidebar-refresh";
+      refreshBtn.setAttribute("aria-label", "Refresh");
+      refreshBtn.title = `Refresh (F5 / ${modKeyLabel()}+R · Shift+Click for full reload)`;
+      refreshBtn.innerHTML =
+        '<svg class="ignow-sidebar-refresh__icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">' +
+        '<path d="M21 12a9 9 0 1 1-2.64-6.36"></path><path d="M21 3v6h-6"></path></svg>' +
+        '<span class="ignow-sidebar-refresh__label">Refresh</span>';
+      refreshBtn.addEventListener("click", event => {
+        event.preventDefault();
+        event.stopPropagation();
+        refreshCurrentView({ forceHard: Boolean(event.shiftKey), source: "sidebar" });
+      });
+    }
+
     let dlBtn = document.querySelector(".ignow-sidebar-downloader");
     if (!dlBtn) {
       dlBtn = document.createElement("button");
@@ -4734,7 +5487,7 @@
         navigateBack();
       });
     }
-    return { dlBtn, fwdBtn, backBtn };
+    return { refreshBtn, dlBtn, fwdBtn, backBtn };
   }
 
   function resolveSidebarSurfaceColor(refEl) {
@@ -4753,27 +5506,56 @@
     }
   }
 
-  function setSidebarButtonsCompact(dlBtn, fwdBtn, backBtn, compact) {
+  function setSidebarButtonsCompact(refreshBtn, dlBtn, fwdBtn, backBtn, compact) {
+    refreshBtn.classList.toggle("ignow-sidebar-refresh--compact", compact);
     dlBtn.classList.toggle("ignow-sidebar-downloader--compact", compact);
     fwdBtn.classList.toggle("ignow-sidebar-forward--compact", compact);
     backBtn.classList.toggle("ignow-sidebar-back--compact", compact);
   }
 
   let mountedMoreInfo = null;
+  let sidebarResizeObserver = null;
+  let observedSidebarEl = null;
+
+  function observeSidebarResize(targetEl) {
+    if (typeof ResizeObserver !== "function") return;
+    if (!targetEl || !targetEl.isConnected) {
+      if (sidebarResizeObserver) {
+        sidebarResizeObserver.disconnect();
+        observedSidebarEl = null;
+      }
+      return;
+    }
+    if (observedSidebarEl === targetEl) return;
+    if (!sidebarResizeObserver) {
+      sidebarResizeObserver = new ResizeObserver(() => {
+        installSidebarBackButton(true);
+      });
+    } else {
+      sidebarResizeObserver.disconnect();
+    }
+    observedSidebarEl = targetEl;
+    sidebarResizeObserver.observe(targetEl);
+  }
 
   function installSidebarBackButton(forceMeasure = true) {
     if (!forceMeasure
       && mountedMoreInfo
       && mountedMoreInfo.row.isConnected
       && mountedMoreInfo.control.isConnected) {
+      if (!sidebarBtnCache.refresh?.isConnected) sidebarBtnCache.refresh = document.querySelector(".ignow-sidebar-refresh");
       if (!sidebarBtnCache.back?.isConnected) sidebarBtnCache.back = document.querySelector(".ignow-sidebar-back");
       if (!sidebarBtnCache.fwd?.isConnected) sidebarBtnCache.fwd = document.querySelector(".ignow-sidebar-forward");
       if (!sidebarBtnCache.dl?.isConnected) sidebarBtnCache.dl = document.querySelector(".ignow-sidebar-downloader");
-      const { back: backBtn, fwd: fwdBtn, dl: dlBtn } = sidebarBtnCache;
-      if (backBtn && fwdBtn && dlBtn
+      const { refresh: refreshBtn, back: backBtn, fwd: fwdBtn, dl: dlBtn } = sidebarBtnCache;
+      if (refreshBtn && backBtn && fwdBtn && dlBtn
         && backBtn.nextElementSibling === mountedMoreInfo.row
         && fwdBtn.nextElementSibling === backBtn
-        && dlBtn.nextElementSibling === fwdBtn) {
+        && dlBtn.nextElementSibling === fwdBtn
+        && refreshBtn.nextElementSibling === dlBtn) {
+        if (!observedSidebarEl || !observedSidebarEl.isConnected) {
+          observeSidebarResize(findSidebarContainer() || mountedMoreInfo.row.parentElement);
+        }
         updateSidebarBackButtonState();
         if (state.settings?.showSidebarFollowingButton && !document.querySelector(".ignow-sidebar-following")) {
           installSidebarFollowingButton(null, backBtn.classList.contains("ignow-sidebar-back--compact"));
@@ -4784,7 +5566,8 @@
 
     const moreInfo = findSidebarMoreRow();
     const sidebar = findSidebarContainer();
-    const { dlBtn, fwdBtn, backBtn } = createSidebarButtons();
+    const { refreshBtn, dlBtn, fwdBtn, backBtn } = createSidebarButtons();
+    sidebarBtnCache = { refresh: refreshBtn, dl: dlBtn, fwd: fwdBtn, back: backBtn };
 
     if (moreInfo && moreInfo.row.parentElement) {
       mountedMoreInfo = moreInfo;
@@ -4799,6 +5582,9 @@
       if (dlBtn.nextElementSibling !== fwdBtn) {
         container.insertBefore(dlBtn, fwdBtn);
       }
+      if (refreshBtn.nextElementSibling !== dlBtn) {
+        container.insertBefore(refreshBtn, dlBtn);
+      }
 
       const moreRect = moreInfo.control.getBoundingClientRect();
       const sidebarWidth = sidebar ? sidebar.getBoundingClientRect().width : moreRect.width;
@@ -4811,10 +5597,11 @@
       const compact = (sidebarWidth > 0 && sidebarWidth < 120)
         || (moreRect.width > 0 && moreRect.width < 90)
         || (moreRect.width > 0 && !moreTextVisible);
-      setSidebarButtonsCompact(dlBtn, fwdBtn, backBtn, compact);
+      setSidebarButtonsCompact(refreshBtn, dlBtn, fwdBtn, backBtn, compact);
       const refColorEl = labelNodes.find(el => getComputedStyle(el).color) || moreInfo.control;
-      applySidebarButtonsColor([dlBtn, fwdBtn, backBtn], refColorEl);
+      applySidebarButtonsColor([refreshBtn, dlBtn, fwdBtn, backBtn], refColorEl);
       updateSidebarBackButtonState();
+      observeSidebarResize(sidebar || container);
       installSidebarFollowingButton(sidebar, compact);
       return backBtn;
     }
@@ -4826,14 +5613,16 @@
         floating.className = "ignow-sidebar-floating-nav";
         document.body.appendChild(floating);
       }
-      if (dlBtn.parentElement !== floating) floating.appendChild(dlBtn);
-      if (fwdBtn.parentElement !== floating) floating.appendChild(fwdBtn);
       if (backBtn.parentElement !== floating) floating.appendChild(backBtn);
+      if (fwdBtn.nextElementSibling !== backBtn) floating.insertBefore(fwdBtn, backBtn);
+      if (dlBtn.nextElementSibling !== fwdBtn) floating.insertBefore(dlBtn, fwdBtn);
+      if (refreshBtn.nextElementSibling !== dlBtn) floating.insertBefore(refreshBtn, dlBtn);
       const sidebarWidth = sidebar ? sidebar.getBoundingClientRect().width : 0;
       const compact = sidebarWidth > 0 && sidebarWidth < 120;
-      setSidebarButtonsCompact(dlBtn, fwdBtn, backBtn, compact);
-      applySidebarButtonsColor([dlBtn, fwdBtn, backBtn], null);
+      setSidebarButtonsCompact(refreshBtn, dlBtn, fwdBtn, backBtn, compact);
+      applySidebarButtonsColor([refreshBtn, dlBtn, fwdBtn, backBtn], null);
       updateSidebarBackButtonState();
+      observeSidebarResize(sidebar);
       installSidebarFollowingButton(sidebar, compact);
       return backBtn;
     }
@@ -4846,10 +5635,12 @@
     if (!scope) return null;
     const links = Array.from(scope.querySelectorAll("a[href]"));
     const home = links.find(a => {
-      if (a.closest(".ignow-sidebar-following, .ignow-sidebar-back, .ignow-sidebar-forward, .ignow-sidebar-downloader")) return false;
+      if (a.closest(".ignow-sidebar-refresh, .ignow-sidebar-following, .ignow-sidebar-back, .ignow-sidebar-forward, .ignow-sidebar-downloader")) return false;
+      const rawHref = (a.getAttribute("href") || "").trim();
+      if (!rawHref || rawHref.startsWith("#")) return false;
       try {
-        const u = new URL(a.getAttribute("href") || "", window.location.href);
-        if (u.pathname !== "/" || u.searchParams.get("variant") === "following") return false;
+        const u = new URL(rawHref, window.location.href);
+        if (u.origin !== window.location.origin || u.pathname !== "/" || u.searchParams.get("variant") === "following" || u.hash) return false;
       } catch {
         return false;
       }
@@ -4908,9 +5699,26 @@
 
   function applySettingsClasses() {
     const docEl = document.documentElement;
-    if (!docEl) return;
+    if (!docEl) {
+      if (!settingsDomHooked) {
+        settingsDomHooked = true;
+        const onReady = () => {
+          if (!settingsDomHooked) return;
+          settingsDomHooked = false;
+          document.removeEventListener("DOMContentLoaded", onReady);
+          document.removeEventListener("readystatechange", onReadyState);
+          applySettingsClasses();
+        };
+        const onReadyState = () => {
+          if (document.documentElement) onReady();
+        };
+        document.addEventListener("DOMContentLoaded", onReady, { once: true });
+        document.addEventListener("readystatechange", onReadyState);
+      }
+      return;
+    }
     docEl.classList.toggle("ignow-hide-image-dl", !state.settings.showImageDownloadButton);
-    docEl.classList.toggle("ignow-borderless", Boolean(state.settings.borderlessTitlebar));
+    docEl.classList.toggle("ignow-borderless", Boolean(activeBorderless));
     docEl.setAttribute("data-ignow-appearance", state.settings.appearance || "match");
     if (!state.settings.showImageDownloadButton) {
       document.querySelectorAll(".ignow-image-download-btn").forEach(btn => btn.remove());
@@ -4962,7 +5770,7 @@
 
   function syncTitlebarOverlay() {
     const existing = document.getElementById("ignow-titlebar-overlay");
-    if (!state.settings?.borderlessTitlebar) {
+    if (!activeBorderless) {
       existing?.remove();
       document.documentElement?.classList?.remove("ignow-borderless");
       return;
@@ -5027,12 +5835,12 @@
     if (!titlebarResizeHooked) {
       titlebarResizeHooked = true;
       window.addEventListener("resize", () => {
-        if (titlebarResizeRaf) return;
-        titlebarResizeRaf = requestAnimationFrame(() => {
+        if (titlebarResizeRaf) window.clearTimeout(titlebarResizeRaf);
+        titlebarResizeRaf = window.setTimeout(() => {
           titlebarResizeRaf = 0;
           const activeBar = document.getElementById("ignow-titlebar-overlay");
-          if (activeBar && state.settings?.borderlessTitlebar) queryTitlebarMaximizeState(activeBar);
-        });
+          if (activeBar && activeBorderless) queryTitlebarMaximizeState(activeBar);
+        }, 120);
       }, { passive: true });
     }
     if (bar) {
@@ -5051,6 +5859,7 @@
   function closeSettingsModal() {
     const current = state.settingsModal;
     if (!current) return;
+    current.stopAudioPolling?.();
     if (current.audioTimer !== null && current.audioTimer !== undefined) {
       window.clearInterval(current.audioTimer);
     }
@@ -5064,57 +5873,113 @@
     }
   }
 
-  async function saveSettingsPatch(patch) {
+  async function executeSettingsPatch(patch) {
     const invoke = getInvoke();
-    const prevSettings = state.settings;
+    const prevKeys = {};
+    for (const key of Object.keys(patch || {})) {
+      prevKeys[key] = state.settings[key];
+    }
     const prevAudioPref = state.userAudioPreference;
+    const patchHasBorderless = typeof patch?.borderlessTitlebar === "boolean";
     state.settings = { ...state.settings, ...patch };
+    const mutedByThisPatch = [];
+    const unmutedByThisPatch = [];
     if (typeof patch.muteReelsByDefault === "boolean") {
       if (patch.muteReelsByDefault) {
         state.userAudioPreference = "muted";
         document.querySelectorAll("video").forEach(v => {
-          if (!v.paused) setMediaMuteSynced(v, true, false);
+          if (!v.paused && !v.muted) {
+            mutedByThisPatch.push({ v, prevMutedByIgnow: v.dataset.ignowMutedByIgnow || "" });
+            setMediaMuteSynced(v, true, false);
+          }
         });
       } else if (state.userAudioPreference === "muted") {
         state.userAudioPreference = "auto";
       }
     }
-    const mutedByThisPatch = [];
     if (typeof patch.muteAppAudio === "boolean") {
       if (patch.muteAppAudio) {
         document.querySelectorAll("video").forEach(v => {
           if (!v.muted) {
-            mutedByThisPatch.push(v);
+            mutedByThisPatch.push({ v, prevMutedByIgnow: v.dataset.ignowMutedByIgnow || "" });
             setVideoMuted(v, true);
           }
         });
       } else if (!state.settings.muteReelsByDefault && state.userAudioPreference !== "muted") {
         document.querySelectorAll("video").forEach(v => {
           if (!v.paused && isWindowForeground() && v.muted && v.dataset.ignowMutedByIgnow !== "1") {
+            unmutedByThisPatch.push({ v, prevMutedByIgnow: v.dataset.ignowMutedByIgnow || "" });
             setMediaMuteSynced(v, false, false);
           }
         });
       }
     }
+    if (!invoke) {
+      if (patchHasBorderless) activeBorderless = Boolean(state.settings.borderlessTitlebar);
+      applySettingsClasses();
+      return { settings: state.settings, requiresRestart: false };
+    }
     applySettingsClasses();
-    if (!invoke) return { settings: state.settings, requiresRestart: false };
     try {
-      const res = await invoke("update_settings", { patch });
+      let res;
+      pendingBorderlessPatch = patchHasBorderless;
+      try {
+        res = await invoke("update_settings", { patch });
+      } finally {
+        pendingBorderlessPatch = false;
+      }
       if (res?.settings) {
         state.settings = { ...DEFAULT_SETTINGS, ...res.settings };
-        applySettingsClasses();
       }
+      if (typeof res?.liveSettings?.borderlessTitlebar === "boolean") {
+        activeBorderless = res.liveSettings.borderlessTitlebar;
+        borderlessRestartPending = Boolean(state.settings.borderlessTitlebar) !== activeBorderless;
+      } else if (res?.requiresRestart) {
+        borderlessRestartPending = Boolean(state.settings.borderlessTitlebar) !== activeBorderless;
+      } else if (patchHasBorderless) {
+        activeBorderless = Boolean(state.settings.borderlessTitlebar);
+        borderlessRestartPending = false;
+      }
+      applySettingsClasses();
       return res || { settings: state.settings, requiresRestart: false };
     } catch (err) {
-      state.settings = prevSettings;
-      state.userAudioPreference = prevAudioPref;
-      mutedByThisPatch.forEach(v => { if (v.isConnected) setVideoMuted(v, false); });
+      state.settings = { ...state.settings, ...prevKeys };
+      if (typeof patch.muteReelsByDefault === "boolean") {
+        state.userAudioPreference = prevAudioPref;
+      }
+      if (mutedByThisPatch.length || unmutedByThisPatch.length) {
+        cancelPendingNativeMuteSync();
+      }
+      mutedByThisPatch.forEach(({ v, prevMutedByIgnow }) => {
+        if (prevMutedByIgnow) v.dataset.ignowMutedByIgnow = prevMutedByIgnow;
+        else delete v.dataset.ignowMutedByIgnow;
+        if (v.isConnected && !shouldKeepVideoMuted(v)) {
+          setMediaMuteSynced(v, false, false);
+          if (prevMutedByIgnow) v.dataset.ignowMutedByIgnow = prevMutedByIgnow;
+          else delete v.dataset.ignowMutedByIgnow;
+        }
+      });
+      unmutedByThisPatch.forEach(({ v, prevMutedByIgnow }) => {
+        if (v.isConnected) {
+          setMediaMuteSynced(v, true, false);
+        }
+        if (prevMutedByIgnow) v.dataset.ignowMutedByIgnow = prevMutedByIgnow;
+        else delete v.dataset.ignowMutedByIgnow;
+      });
       applySettingsClasses();
       throw err;
     }
   }
 
+  function saveSettingsPatch(patch) {
+    const run = () => executeSettingsPatch(patch);
+    const next = settingsSaveQueue.then(run, run);
+    settingsSaveQueue = next.catch(() => {});
+    return next;
+  }
+
   function openSettingsModal(opts = {}) {
+    ensureSettingsStyle();
     closeMenu(false);
     closeSettingsModal();
     const previousFocus = document.activeElement;
@@ -5126,24 +5991,78 @@
 
     const panel = document.createElement("section");
     panel.className = "ignow-settings-panel";
+    panel.tabIndex = -1;
 
-    const head = document.createElement("div");
-    head.className = "ignow-settings-head";
+    // Left 176px Sunset Studio Navigation Rail
+    const rail = document.createElement("aside");
+    rail.className = "ignow-settings-rail";
+    const brand = document.createElement("div");
+    brand.className = "ignow-settings-brand";
+    const mark = document.createElement("span");
+    mark.className = "ignow-settings-mark";
+    mark.setAttribute("aria-hidden", "true");
+    mark.innerHTML = '<svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><line x1="4" y1="7" x2="20" y2="7"/><line x1="4" y1="17" x2="20" y2="17"/><circle cx="9" cy="7" r="2.2" fill="var(--st-bg)"/><circle cx="15" cy="17" r="2.2" fill="var(--st-bg)"/></svg>';
+    const titleWrap = document.createElement("div");
     const title = document.createElement("h2");
     title.className = "ignow-settings-title";
-    title.textContent = "IG-Now Settings";
+    title.textContent = "Settings";
+    const subtitle = document.createElement("p");
+    subtitle.className = "ignow-settings-subtitle";
+    subtitle.textContent = "Auto-saved";
+    titleWrap.append(title, subtitle);
+    brand.append(mark, titleWrap);
+
+    const nav = document.createElement("nav");
+    nav.className = "ignow-settings-nav";
+    nav.setAttribute("role", "tablist");
+    nav.setAttribute("aria-label", "Settings categories");
+
+    const foot = document.createElement("div");
+    foot.className = "ignow-settings-foot";
+    const note = document.createElement("div");
+    note.className = "ignow-settings-note";
+    const noteKeys = document.createElement("span");
+    noteKeys.className = "ignow-settings-keys";
+    const kbdCtrl = document.createElement("kbd");
+    kbdCtrl.className = "ignow-settings-kbd";
+    kbdCtrl.textContent = modKeyLabel();
+    const kbdSep = document.createElement("span");
+    kbdSep.className = "ignow-kbd-sep";
+    kbdSep.textContent = "+";
+    const kbdComma = document.createElement("kbd");
+    kbdComma.className = "ignow-settings-kbd";
+    kbdComma.textContent = ",";
+    noteKeys.append(kbdCtrl, kbdSep, kbdComma);
+    const noteText = document.createElement("span");
+    noteText.textContent = "or Tray > Settings...";
+    note.append(noteKeys, noteText);
+    foot.appendChild(note);
+    rail.append(brand, nav, foot);
+
+    // Right Main Content Pane
+    const main = document.createElement("div");
+    main.className = "ignow-settings-main";
+    const head = document.createElement("div");
+    head.className = "ignow-settings-head";
+    const paneTitle = document.createElement("h3");
+    paneTitle.className = "ignow-settings-pane-title";
+    paneTitle.textContent = "General";
     const closeBtn = document.createElement("button");
     closeBtn.type = "button";
     closeBtn.className = "ignow-settings-close";
-    closeBtn.textContent = "\u00d7";
+    closeBtn.innerHTML = '<svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><path d="M18 6 6 18M6 6l12 12"/></svg>';
     closeBtn.setAttribute("aria-label", "Close settings");
     closeBtn.addEventListener("click", closeSettingsModal);
-    head.append(title, closeBtn);
-    panel.appendChild(head);
+    head.append(paneTitle, closeBtn);
+
+    const body = document.createElement("div");
+    body.className = "ignow-settings-body";
+    main.append(head, body);
+    panel.append(rail, main);
 
     const restartRow = document.createElement("div");
     restartRow.className = "ignow-settings-update-box";
-    restartRow.style.display = "none";
+    restartRow.hidden = !borderlessRestartPending;
     const restartMsg = document.createElement("div");
     restartMsg.textContent = "Restart IG-Now to apply the title bar change.";
     const restartBtn = document.createElement("button");
@@ -5176,10 +6095,10 @@
       input.addEventListener("change", async () => {
         const nextVal = input.checked;
         try {
-          const res = await saveSettingsPatch({ [key]: nextVal });
-          if (res?.requiresRestart) restartRow.style.display = "block";
+          await saveSettingsPatch({ [key]: nextVal });
+          restartRow.hidden = !borderlessRestartPending;
         } catch (err) {
-          input.checked = !nextVal;
+          input.checked = Boolean(state.settings[key]);
           showToast(err?.message || "Could not save setting.");
         }
       });
@@ -5187,80 +6106,149 @@
       parent.appendChild(row);
     };
 
-    const addGroupTitle = (text, first = false) => {
-      const h = document.createElement("h3");
-      h.className = first ? "ignow-settings-group-title ignow-settings-group-title--first" : "ignow-settings-group-title";
-      h.textContent = text;
-      panel.appendChild(h);
+    const makeSection = id => {
+      const sec = document.createElement("div");
+      sec.className = "ignow-settings-section";
+      sec.id = `ignow-pane-${id}`;
+      sec.setAttribute("role", "tabpanel");
+      sec.hidden = id !== "general";
+      body.appendChild(sec);
+      return sec;
     };
 
-    addGroupTitle("Window & Navigation", true);
-    addToggleRow(panel, "borderlessTitlebar", "Borderless title bar", "Hide OS title bar and overlay compact window controls.");
-    addToggleRow(panel, "showImageDownloadButton", "Show corner download button", "Show the floating button on photos. Right-click stays available.");
-    addToggleRow(panel, "showSidebarFollowingButton", "Show Following in sidebar", "Place a Following shortcut button right above Home.");
+    const generalSec = makeSection("general");
+    addToggleRow(generalSec, "borderlessTitlebar", "Borderless title bar", "Hide OS title bar and overlay compact window controls.");
+    addToggleRow(generalSec, "showImageDownloadButton", "Show corner download button", "Show the floating button on photos. Right-click stays available.");
+    addToggleRow(generalSec, "showSidebarFollowingButton", "Show Following in sidebar", "Place a Following shortcut button right above Home.");
+    generalSec.querySelector(".ignow-settings-row:last-of-type")?.classList.add("ignow-settings-row--last");
+    generalSec.appendChild(restartRow);
 
-    addGroupTitle("Audio");
-    addToggleRow(panel, "muteReelsByDefault", "Start videos muted", "Keep Reels and feed videos muted until you unmute them.");
-    addToggleRow(panel, "muteAppAudio", "Mute IG-Now audio", "Mute IG-Now's own OS audio session so no video can leak sound.");
+    const audioSec = makeSection("audio");
+    addToggleRow(audioSec, "muteReelsByDefault", "Start videos muted", "Keep Reels and feed videos muted until you unmute them.");
+    addToggleRow(audioSec, "muteAppAudio", "Mute IG-Now audio", "Mute IG-Now's own OS audio session so no video can leak sound.");
+    audioSec.querySelector(".ignow-settings-row:last-of-type")?.classList.add("ignow-settings-row--before-card");
 
     const audioStatusRow = document.createElement("div");
     audioStatusRow.className = "ignow-audio-status";
+    const audioHead = document.createElement("div");
+    audioHead.className = "ignow-audio-head";
+    const audioTitleGroup = document.createElement("span");
+    audioTitleGroup.className = "ignow-audio-title-group";
+    const audioIcon = document.createElementNS("http://www.w3.org/2000/svg", "svg");
+    audioIcon.setAttribute("viewBox", "0 0 24 24");
+    audioIcon.setAttribute("fill", "none");
+    audioIcon.setAttribute("stroke", "currentColor");
+    audioIcon.setAttribute("stroke-width", "1.8");
+    audioIcon.setAttribute("stroke-linecap", "round");
+    audioIcon.setAttribute("stroke-linejoin", "round");
+    audioIcon.setAttribute("aria-hidden", "true");
+    audioIcon.innerHTML = '<polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5"/><path d="M15.54 8.46a5 5 0 0 1 0 7.07"/><path d="M19.07 4.93a10 10 0 0 1 0 14.14"/>';
+    const audioHeading = document.createElement("span");
+    audioHeading.textContent = "Live output level";
+    audioTitleGroup.append(audioIcon, audioHeading);
     const audioStatusText = document.createElement("span");
     audioStatusText.className = "ignow-audio-status__label";
     audioStatusText.textContent = "Audio: checking...";
+    audioHead.append(audioTitleGroup, audioStatusText);
+
+    const METER_SEGS = 16;
     const audioMeter = document.createElement("div");
     audioMeter.className = "ignow-audio-meter";
     audioMeter.setAttribute("aria-hidden", "true");
-    const audioMeterFill = document.createElement("div");
-    audioMeterFill.className = "ignow-audio-meter__fill";
-    audioMeter.appendChild(audioMeterFill);
-    audioStatusRow.append(audioStatusText, audioMeter);
-    panel.appendChild(audioStatusRow);
+    const audioSegs = [];
+    for (let i = 0; i < METER_SEGS; i++) {
+      const seg = document.createElement("span");
+      seg.className = "ignow-audio-seg";
+      audioSegs.push(seg);
+      audioMeter.appendChild(seg);
+    }
+    audioStatusRow.append(audioHead, audioMeter);
+    audioSec.appendChild(audioStatusRow);
 
-    addGroupTitle("Appearance");
-
+    const appearanceSec = makeSection("appearance");
     const appearanceRow = document.createElement("div");
-    appearanceRow.className = "ignow-settings-row";
     const appLabel = document.createElement("label");
     appLabel.className = "ignow-settings-label";
     appLabel.setAttribute("for", "ignow-opt-appearance");
     const appStrong = document.createElement("strong");
-    appStrong.textContent = "Appearance";
+    appStrong.textContent = "Chrome tint";
     const appDesc = document.createElement("span");
-    appDesc.textContent = "Choose chrome tint around Instagram.";
+    appDesc.textContent = "Choose the frame tone surrounding Instagram.";
     appLabel.append(appStrong, appDesc);
+
     const select = document.createElement("select");
     select.id = "ignow-opt-appearance";
-    select.className = "ignow-settings-select";
-    [["match", "Match IG"], ["graphite", "Dark Graphite"], ["amoled", "AMOLED Black"]].forEach(([val, text]) => {
+    select.className = "ignow-settings-select ignow-sr-only";
+    const themeOptions = [
+      ["match", "Match IG"],
+      ["graphite", "Dark Graphite"],
+      ["amoled", "AMOLED Black"]
+    ];
+    themeOptions.forEach(([val, text]) => {
       const opt = document.createElement("option");
       opt.value = val;
       opt.textContent = text;
       select.appendChild(opt);
     });
     select.value = state.settings.appearance || "match";
-    select.addEventListener("change", async () => {
-      const prev = state.settings.appearance || "match";
+
+    const themeCards = document.createElement("div");
+    themeCards.className = "ignow-theme-cards";
+    themeCards.setAttribute("role", "group");
+    themeCards.setAttribute("aria-label", "Chrome tint options");
+    const cardButtons = [];
+    const syncThemeCards = mode => {
+      cardButtons.forEach(({ val, btn }) => {
+        btn.setAttribute("aria-pressed", val === mode ? "true" : "false");
+      });
+    };
+    const commitAppearance = async nextMode => {
+      select.value = nextMode;
+      syncThemeCards(nextMode);
       try {
-        await saveSettingsPatch({ appearance: select.value });
+        await saveSettingsPatch({ appearance: nextMode });
       } catch (err) {
-        select.value = prev;
+        const current = state.settings.appearance || "match";
+        select.value = current;
+        syncThemeCards(current);
         showToast(err?.message || "Could not save setting.");
       }
+    };
+    themeOptions.forEach(([val, text]) => {
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = "ignow-theme-card";
+      btn.setAttribute("data-theme-mode", val);
+      btn.setAttribute("aria-pressed", select.value === val ? "true" : "false");
+      const swatch = document.createElement("span");
+      swatch.className = `ignow-theme-preview ignow-theme-preview--${val}`;
+      swatch.setAttribute("aria-hidden", "true");
+      const check = document.createElement("span");
+      check.className = "ignow-theme-check";
+      check.setAttribute("aria-hidden", "true");
+      check.innerHTML = '<svg viewBox="0 0 16 16" width="11" height="11" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><path d="m3.5 8.5 3 3 6-6.5"/></svg>';
+      const caption = document.createElement("span");
+      caption.textContent = text;
+      btn.append(swatch, check, caption);
+      btn.addEventListener("click", () => commitAppearance(val));
+      cardButtons.push({ val, btn });
+      themeCards.appendChild(btn);
     });
-    appearanceRow.append(appLabel, select);
-    panel.appendChild(appearanceRow);
-    panel.appendChild(restartRow);
+    select.addEventListener("change", () => commitAppearance(select.value));
+    const themeHint = document.createElement("p");
+    themeHint.className = "ignow-theme-hint";
+    themeHint.textContent = "Applies live across Instagram chrome and menus with no restart required. Borderless title bars stay crisp on all three tints.";
+    appearanceRow.append(appLabel, select, themeCards, themeHint);
+    appearanceSec.appendChild(appearanceRow);
 
-    const updSection = document.createElement("div");
-    updSection.className = "ignow-settings-section";
+    const updSection = makeSection("updates");
     addToggleRow(updSection, "autoCheckUpdates", "Check for updates automatically", "Check GitHub Releases once per day on startup.");
     const updRow = document.createElement("div");
     updRow.className = "ignow-settings-row";
     const updLabel = document.createElement("div");
     updLabel.className = "ignow-settings-label";
     const updStrong = document.createElement("strong");
-    updStrong.textContent = "Updates";
+    updStrong.textContent = "Manual check";
     const updDesc = document.createElement("span");
     updDesc.textContent = "Verified against GitHub release SHA-256 checksums.";
     updLabel.append(updStrong, updDesc);
@@ -5273,12 +6261,65 @@
 
     const updBox = document.createElement("div");
     updBox.className = "ignow-settings-update-box";
-    updBox.style.display = "none";
+    updBox.hidden = true;
     updSection.appendChild(updBox);
+
+    const tabDefs = [
+      ["general", "General", generalSec, '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="M3 9h18"/></svg>'],
+      ["audio", "Audio", audioSec, '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5"/><path d="M15.54 8.46a5 5 0 0 1 0 7.07"/><path d="M19.07 4.93a10 10 0 0 1 0 14.14"/></svg>'],
+      ["appearance", "Appearance", appearanceSec, '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M12 3a9 9 0 0 1 0 18Z" fill="currentColor" stroke="none"/></svg>'],
+      ["updates", "Updates", updSection, '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 12a9 9 0 1 1-2.64-6.36"/><path d="M21 3v6h-6"/></svg>']
+    ];
+    const tabButtons = [];
+    let audioTimer = null;
+    let pollAudioStatusRef = null;
+    const stopAudioPolling = () => {
+      if (audioTimer !== null) {
+        window.clearInterval(audioTimer);
+        audioTimer = null;
+      }
+      if (state.settingsModal?.overlay === overlay) {
+        state.settingsModal.audioTimer = null;
+      }
+    };
+    const startAudioPolling = () => {
+      if (!getInvoke() || !state.settingsModal || state.settingsModal.overlay !== overlay) return;
+      if (audioTimer === null && pollAudioStatusRef) {
+        audioTimer = window.setInterval(pollAudioStatusRef, 600);
+        state.settingsModal.audioTimer = audioTimer;
+      }
+    };
+    const selectTab = targetId => {
+      tabDefs.forEach(([id, label, sec], idx) => {
+        const active = id === targetId;
+        sec.hidden = !active;
+        tabButtons[idx].setAttribute("aria-selected", active ? "true" : "false");
+        if (active) paneTitle.textContent = label;
+      });
+      if (targetId === "audio") {
+        pollAudioStatusRef?.();
+        startAudioPolling();
+      } else {
+        stopAudioPolling();
+      }
+    };
+    tabDefs.forEach(([id, label, sec, iconSvg]) => {
+      const tab = document.createElement("button");
+      tab.type = "button";
+      tab.className = "ignow-settings-tab";
+      tab.setAttribute("role", "tab");
+      tab.setAttribute("data-tab", id);
+      tab.setAttribute("aria-controls", sec.id);
+      tab.setAttribute("aria-selected", id === "general" ? "true" : "false");
+      tab.innerHTML = `${iconSvg}<span>${label}</span>`;
+      tab.addEventListener("click", () => selectTab(id));
+      tabButtons.push(tab);
+      nav.appendChild(tab);
+    });
 
     const runUpdateCheck = async () => {
       const invoke = getInvoke();
-      updBox.style.display = "block";
+      updBox.hidden = false;
       if (!invoke) {
         updBox.textContent = "Updater requires the IG-Now desktop bridge.";
         return;
@@ -5342,26 +6383,20 @@
       }
     };
     checkBtn.addEventListener("click", runUpdateCheck);
-    panel.appendChild(updSection);
-
-    const note = document.createElement("div");
-    note.className = "ignow-settings-note";
-    note.textContent = "Tip: Open Settings anytime with Ctrl+, (Cmd+, on macOS) or Tray > Settings... Read receipts can be toggled in Instagram's own Messages settings.";
-    panel.appendChild(note);
 
     overlay.appendChild(panel);
     overlay.addEventListener("keydown", event => {
       if (event.key !== "Tab") return;
       const focusable = Array.from(
         panel.querySelectorAll("button:not([disabled]), input:not([disabled]), select:not([disabled]), [tabindex]:not([tabindex='-1'])")
-      );
+      ).filter(el => !el.closest("[hidden]"));
       if (!focusable.length) return;
       const first = focusable[0];
       const last = focusable[focusable.length - 1];
-      if (event.shiftKey && document.activeElement === first) {
+      if (event.shiftKey && (document.activeElement === first || !focusable.includes(document.activeElement))) {
         event.preventDefault();
         last.focus();
-      } else if (!event.shiftKey && document.activeElement === last) {
+      } else if (!event.shiftKey && (document.activeElement === last || !focusable.includes(document.activeElement))) {
         event.preventDefault();
         first.focus();
       }
@@ -5381,6 +6416,23 @@
       event.stopPropagation();
       if (event.target === overlay) closeSettingsModal();
     });
+    const setLedMeter = (ratio, forcedTone = "") => {
+      const clamped = Math.max(0, Math.min(1, Number(ratio) || 0));
+      const lit = Math.round(clamped * METER_SEGS);
+      audioSegs.forEach((seg, idx) => {
+        if (idx >= lit) {
+          seg.removeAttribute("data-on");
+        } else if (forcedTone) {
+          seg.setAttribute("data-on", forcedTone);
+        } else if (idx >= 13) {
+          seg.setAttribute("data-on", "err");
+        } else if (idx >= 10) {
+          seg.setAttribute("data-on", "warn");
+        } else {
+          seg.setAttribute("data-on", "ok");
+        }
+      });
+    };
     const pollAudioStatus = async () => {
       const invoke = getInvoke();
       if (!invoke || !state.settingsModal || state.settingsModal.overlay !== overlay) return;
@@ -5390,40 +6442,60 @@
         const activeVid = findActiveOnScreenVideo();
         const pct = Math.round(Math.max(0, Math.min(1, Number(s?.peak || 0))) * 100);
         let label = "Idle (no video)";
-        let barColor = "rgba(255, 255, 255, 0.3)";
+        let barTone = "";
         let barScale = 0;
         if (s?.muted) {
           label = s.userMuted ? "Muted (app)" : (s.hiddenMuted ? "Muted (hidden)" : "Muted (OS mixer)");
-          barColor = "#f87171";
+          barTone = "err";
+          barScale = 0.19;
         } else if (!activeVid && pct === 0) {
           label = "Idle (no video)";
         } else if (activeVid && activeVid.muted) {
           label = "Video muted";
-          barColor = "#fbbf24";
-          barScale = 0.15;
+          barTone = "warn";
+          barScale = 0.19;
         } else {
           label = s?.supported ? `Active ${pct}%` : "Active";
-          barColor = "#4ade80";
           barScale = Math.max(0, Math.min(1, Number(s?.peak || 0)));
         }
         audioStatusText.textContent = `Audio: ${label}`;
-        audioMeterFill.style.transform = `scaleX(${barScale})`;
-        audioMeterFill.style.background = barColor;
+        setLedMeter(barScale, barTone);
       } catch {
-        if (state.settingsModal?.overlay === overlay) audioStatusText.textContent = "Audio: unavailable";
+        if (state.settingsModal?.overlay === overlay) {
+          audioStatusText.textContent = "Audio: unavailable";
+          setLedMeter(0);
+        }
       }
     };
-    const audioTimer = getInvoke() ? window.setInterval(pollAudioStatus, 600) : null;
+    pollAudioStatusRef = pollAudioStatus;
     document.body.appendChild(overlay);
-    state.settingsModal = { overlay, previousFocus, audioTimer };
-    if (getInvoke()) pollAudioStatus();
-    try { closeBtn.focus({ preventScroll: true }); } catch {}
-    if (opts.checkUpdates) runUpdateCheck();
+    state.settingsModal = { overlay, previousFocus, audioTimer: null, stopAudioPolling };
+    if (typeof window.requestAnimationFrame === "function") {
+      window.requestAnimationFrame(() => overlay.setAttribute("data-open", "1"));
+    } else {
+      overlay.setAttribute("data-open", "1");
+    }
+    try { panel.focus({ preventScroll: true }); } catch {}
+    if (opts.checkUpdates) {
+      selectTab("updates");
+      runUpdateCheck();
+    } else if (opts.tab) {
+      selectTab(opts.tab);
+    } else if (getInvoke()) {
+      // Populate initial meter readout once without keeping a background interval off the Audio tab.
+      pollAudioStatus();
+    }
   }
 
   window.__ignowApplySettings = function (next) {
     if (next && typeof next === "object") {
+      const prevSavedBorderless = state.settings.borderlessTitlebar;
       state.settings = { ...DEFAULT_SETTINGS, ...next };
+      if (pendingBorderlessPatch || borderlessRestartPending) {
+        state.settings.borderlessTitlebar = prevSavedBorderless;
+      } else if (typeof next.borderlessTitlebar === "boolean") {
+        activeBorderless = next.borderlessTitlebar;
+      }
       if (state.settings.muteAppAudio) {
         document.querySelectorAll("video").forEach(v => {
           if (!v.muted) setVideoMuted(v, true);
@@ -5455,7 +6527,7 @@
     }
 
     const closeButton = Array.from(document.querySelectorAll("button, [role=button]"))
-      .find(button => !button.closest(".ignow-sidebar-back, .ignow-sidebar-forward, .ignow-sidebar-downloader, .ignow-video-controls, .ignow-image-download-btn")
+      .find(button => !button.closest(".ignow-sidebar-refresh, .ignow-sidebar-back, .ignow-sidebar-forward, .ignow-sidebar-downloader, .ignow-video-controls, .ignow-image-download-btn")
         && isVisible(button)
         && /close|dismiss/i.test(`${button.getAttribute("aria-label") || ""} ${button.getAttribute("title") || ""} ${button.querySelector("svg[aria-label]")?.getAttribute("aria-label") || ""} ${button.querySelector("svg title")?.textContent || ""}`));
     if (closeButton) {
@@ -5465,7 +6537,7 @@
 
     const path = window.location.pathname;
     if (/^\/(?:(?:[A-Za-z0-9._]+\/)?(?:p|reel|reels|tv)|stories)(?:\/|$)/i.test(path) || document.querySelector("[role=dialog]")) {
-      if (state.navIndex > 0 || window.history.length > 1) {
+      if (state.navIndex > 0) {
         return navigateBack();
       }
       window.location.href = "https://www.instagram.com/";
@@ -5475,10 +6547,9 @@
   }
 
   document.addEventListener("click", event => {
-    const insideViewer = elementFromTarget(event.target)?.closest?.(".ignow-media-viewer");
-    const insideMenu = elementFromTarget(event.target)?.closest?.(".ignow-media-menu");
-    const insideVideoControls = elementFromTarget(event.target)?.closest?.(".ignow-video-controls");
-    if (insideViewer || insideMenu || insideVideoControls) return;
+    const targetEl = elementFromTarget(event.target);
+    if (targetEl?.closest?.(".ignow-media-viewer, .ignow-media-menu, .ignow-video-controls, .ignow-settings-modal, .ignow-note-clip-modal, #__ignow_about, #ignow-titlebar-overlay")) return;
+    if (isModalOverlayBlocking(event.target)) return;
 
     if (!event.ctrlKey && !event.metaKey) {
       closeMenu();
@@ -5496,7 +6567,8 @@
   }, true);
 
   document.addEventListener("contextmenu", event => {
-    if (elementFromTarget(event.target)?.closest?.(".ignow-video-controls, .ignow-media-viewer, .ignow-media-menu, .ignow-note-clip-modal")) {
+    if (elementFromTarget(event.target)?.closest?.(".ignow-video-controls, .ignow-media-viewer, .ignow-media-menu, .ignow-note-clip-modal, .ignow-settings-modal, #__ignow_about, #ignow-titlebar-overlay")
+      || isModalOverlayBlocking(event.target)) {
       event.preventDefault();
       event.stopImmediatePropagation();
       return;
@@ -5546,9 +6618,10 @@
   }, true);
 
   function isTextEditableTarget(target) {
-    if (!target) return false;
-    if (target.isContentEditable === true) return true;
-    const el = target.closest?.("input, textarea, select, [contenteditable='true'], [contenteditable=''], [role='textbox']");
+    const node = elementFromTarget(target);
+    if (!node) return false;
+    if (node.isContentEditable === true) return true;
+    const el = node.closest?.("input, textarea, select, [contenteditable='true'], [contenteditable=''], [contenteditable='plaintext-only'], [role='textbox']");
     if (!el) return false;
     if (el.tagName === "INPUT") {
       const t = String(el.type || "text").toLowerCase();
@@ -5584,7 +6657,24 @@
       openSettingsModal();
       return;
     }
+    if (!event.isComposing && !event.altKey) {
+      const isF5 = event.key === "F5";
+      const isModR = (event.ctrlKey || event.metaKey)
+        && (event.key === "r" || event.key === "R" || event.code === "KeyR");
+      if (isF5 || isModR) {
+        if (isTextEditableTarget(target) && event.shiftKey) return;
+        event.preventDefault();
+        event.stopImmediatePropagation();
+        if (event.repeat) return;
+        refreshCurrentView({
+          forceHard: Boolean(event.shiftKey || (isF5 && (event.ctrlKey || event.metaKey))),
+          source: "shortcut"
+        });
+        return;
+      }
+    }
     if (state.settingsModal) return;
+    if (isAboutOverlayOpen()) return;
     if (state.viewer) {
       const viewerAction = zoomShortcutAction(event, !isTextEditableTarget(target));
       if (viewerAction) {
@@ -5609,6 +6699,15 @@
       }
     }
 
+    if (noteMusicState.modal || target?.closest?.(".ignow-note-clip-modal")) return;
+    // Arrow keys belong to the volume slider while it has keyboard focus.
+    if (target?.classList?.contains("ignow-video-controls__volume-slider")
+      && (event.key === "ArrowLeft" || event.key === "ArrowRight"
+        || event.key === "ArrowUp" || event.key === "ArrowDown")) {
+      return;
+    }
+    if (isTextEditableTarget(target)) return;
+
     if (event.altKey && !event.ctrlKey && !event.metaKey && !event.shiftKey) {
       if (event.key === "ArrowLeft") {
         event.preventDefault();
@@ -5622,20 +6721,6 @@
         navigateForward();
         return;
       }
-    }
-
-    if (noteMusicState.modal || target?.closest?.(".ignow-note-clip-modal")) return;
-    if (target?.matches?.("input, textarea, [contenteditable=true]")) {
-      // Arrow keys belong to the volume slider while it has keyboard focus
-      // (tabIndex -1 keeps it out of Tab order; the mute button stays the
-      // focus entry). Guarded by class: Instagram's comment box, search box,
-      // and every other host input keep the keys reserved for typing.
-      if (target?.classList?.contains("ignow-video-controls__volume-slider")
-        && (event.key === "ArrowLeft" || event.key === "ArrowRight"
-          || event.key === "ArrowUp" || event.key === "ArrowDown")) {
-        return;
-      }
-      return;
     }
 
     if (event.key === "ArrowLeft" || event.key === "ArrowRight") {
@@ -5658,7 +6743,7 @@
   document.addEventListener("keydown", event => {
     if (event.key !== "Escape") return;
     const target = elementFromTarget(event.target);
-    if (target?.matches?.("input, textarea, [contenteditable=true]")
+    if (isTextEditableTarget(target)
       && !target.closest?.(".ignow-video-controls, .ignow-note-clip-modal, .ignow-media-viewer, .ignow-settings-modal")) return;
 
     if (state.settingsModal) {
@@ -6126,7 +7211,13 @@
       delete video.dataset.ignowNativeControls;
       videoControllers.delete(video);
       observedLazyVideos?.delete(video);
-      if (video.isConnected) trackLazyVideoControls(video);
+      lazyVideoControlsObserver?.unobserve?.(video);
+      if (video.isConnected) {
+        trackLazyVideoControls(video);
+      } else {
+        observedDeferredVideos?.delete(video);
+        deferredVideoObserver?.unobserve?.(video);
+      }
     };
 
     videoControllers.set(video, { seek: seekBy, toggle, refresh: sync, teardown });
@@ -6204,18 +7295,22 @@
     video.addEventListener("volumechange", () => {
       try {
         if (!state.volumeGuardSuppressed && !isSearchCardVideo(video)) {
-          const now = Date.now();
-          const fromAutoSync = now - Number(video.dataset.ignowAutoNativeSyncAt || 0) < 500;
-          const fromNativeBtn = !fromAutoSync && now - Number(video.dataset.ignowNativeToggleAt || 0) < 500;
-          if (fromNativeBtn) {
-            video.dataset.ignowMutedByIgnow = video.muted ? "1" : "";
-            state.userAudioPreference = video.muted ? "muted" : "unmuted";
-            markAudioUserControlled(video);
-          } else if (!fromAutoSync && video.dataset.ignowAudioUserActivated === "1") {
-            if (video.muted && video.dataset.ignowMutedByIgnow !== "1") {
-              video.muted = false;
-            } else if (!video.muted && video.dataset.ignowMutedByIgnow === "1") {
-              video.muted = true;
+          if (state.settings?.muteAppAudio) {
+            if (!video.muted) setVideoMuted(video, true);
+          } else {
+            const now = Date.now();
+            const fromAutoSync = state.autoNativeSyncActive || (now - Number(video.dataset.ignowAutoNativeSyncAt || 0) < 500);
+            const fromNativeBtn = !fromAutoSync && now - Number(video.dataset.ignowNativeToggleAt || 0) < 500;
+            if (fromNativeBtn) {
+              video.dataset.ignowMutedByIgnow = video.muted ? "1" : "";
+              state.userAudioPreference = video.muted ? "muted" : "unmuted";
+              markAudioUserControlled(video);
+            } else if (!fromAutoSync && video.dataset.ignowAudioUserActivated === "1") {
+              if (video.muted && video.dataset.ignowMutedByIgnow !== "1") {
+                video.muted = false;
+              } else if (!video.muted && video.dataset.ignowMutedByIgnow === "1") {
+                video.muted = true;
+              }
             }
           }
         }
@@ -6361,16 +7456,42 @@
     }
   }
 
+  function unobserveImage(image) {
+    if (!image) return;
+    imageVisibilityObserver?.unobserve?.(image);
+    observedImages?.delete(image);
+    offscreenImages?.delete(image);
+  }
+
+  function unobserveDetachedImagesInNode(node) {
+    if (!imageVisibilityObserver || !(node instanceof Element)) return;
+    if (node instanceof HTMLImageElement) {
+      unobserveImage(node);
+      return;
+    }
+    const imgs = node.querySelectorAll?.("img");
+    if (!imgs || !imgs.length) return;
+    for (let i = 0; i < imgs.length; i += 1) {
+      unobserveImage(imgs[i]);
+    }
+  }
+
   function trackImageVisibility(image) {
     if (!imageVisibilityObserver && typeof IntersectionObserver === "function") {
       imageVisibilityObserver = new IntersectionObserver(entries => {
         let becameVisible = false;
         for (let i = 0; i < entries.length; i += 1) {
           const entry = entries[i];
+          if (!entry.target.isConnected) {
+            unobserveImage(entry.target);
+            continue;
+          }
           if (entry.isIntersecting) {
             const wasOffscreen = offscreenImages?.has(entry.target);
             if (wasOffscreen) offscreenImages.delete(entry.target);
-            if (wasOffscreen || !mountedImageStages?.has(entry.target)) {
+            if (mountedImageStages?.has(entry.target)) {
+              unobserveImage(entry.target);
+            } else if (wasOffscreen || !mountedImageStages?.has(entry.target)) {
               pendingImages.add(entry.target);
               becameVisible = true;
             }
@@ -6395,15 +7516,15 @@
     if (image.parentElement?.classList?.contains("ignow-video-host")) return;
     if (image.closest("header, nav, aside, .ignow-video-controls, .ignow-media-viewer, #__ignow_about")) return;
     if (!image.closest("article, [role='dialog']") && image.closest("a[href]")) return;
-    trackImageVisibility(image);
-    if (offscreenImages?.has(image)) return;
-
     const mounted = mountedImageStages?.get(image);
     if (mounted && mounted.stage.isConnected && mounted.btn.isConnected && mounted.btn.parentElement === mounted.stage) {
       if (!checkedStages || checkedStages.has(mounted.stage)) return;
       checkedStages.add(mounted.stage);
       return;
     }
+
+    trackImageVisibility(image);
+    if (offscreenImages?.has(image)) return;
 
     const stage = findImageStageHost(image);
     if (!stage) return;
@@ -6432,6 +7553,7 @@
 
     btn.classList.toggle("ignow-image-download-btn--lifted", hasBottomRightNativeButton(stage, stageRect));
     mountedImageStages?.set(image, { stage, btn });
+    unobserveImage(image);
     checkedStages?.add(stage);
     controlActions.set(btn, () => {
       const targetImg = activeStageImage(stage, image);
@@ -6498,6 +7620,21 @@
     }
   }
 
+  function isIgnowOwnStyleSheet(s, perfEl = linuxPerfStyleEl) {
+    if (!s || s.ownerNode === style || s.ownerNode === perfEl) return true;
+    const ownerId = s.ownerNode?.id;
+    if (ownerId === "__ignow-linux-perf" || ownerId === "__ignow-tools-style") return true;
+    if (s.ownerNode === undefined) {
+      try {
+        const firstSel = s.cssRules?.[0]?.selectorText || "";
+        if (/^\.ignow-media-viewer\b/.test(firstSel)) return true;
+      } catch {
+        return false;
+      }
+    }
+    return false;
+  }
+
   function scheduleLinuxBlurScan(force = false) {
     if (!isLinuxWebKitRuntime()) return;
     const sheets = document.styleSheets;
@@ -6513,7 +7650,7 @@
     if (sheets) {
       for (let i = 0; i < sheets.length; i += 1) {
         const s = sheets[i];
-        if (!s || s.ownerNode === style || s.ownerNode === linuxPerfStyleEl) continue;
+        if (isIgnowOwnStyleSheet(s, linuxPerfStyleEl)) continue;
         try {
           totalRules += s.cssRules?.length || 0;
         } catch {
@@ -6583,7 +7720,7 @@
     let hasMoreDeferred = false;
     for (let sIdx = 0; sIdx < sheets.length; sIdx += 1) {
       const sheet = sheets[sIdx];
-      if (!sheet || sheet.ownerNode === style || sheet.ownerNode === perfEl) continue;
+      if (isIgnowOwnStyleSheet(sheet, perfEl)) continue;
       let rules = null;
       try {
         rules = sheet.cssRules;
@@ -6619,17 +7756,20 @@
   function scanVideos() {
     ensureLinuxPerfBaseStyle();
     scheduleLinuxBlurScan();
-    if (state.settings?.borderlessTitlebar && document.body && !document.getElementById("ignow-titlebar-overlay")) {
+    if (activeBorderless && document.body && !document.getElementById("ignow-titlebar-overlay")) {
       syncTitlebarOverlay();
     }
     if (state.activeVideo && !state.activeVideo.isConnected) state.activeVideo = null;
     if (_ignowPlayingVideo && !_ignowPlayingVideo.isConnected) _ignowPlayingVideo = null;
     if (_ignowPlayingAudio && !_ignowPlayingAudio.isConnected) _ignowPlayingAudio = null;
     if (_ignowMutedVideo && !_ignowMutedVideo.isConnected) _ignowMutedVideo = null;
-    document.querySelectorAll("video").forEach(v => installNativeVideoControls(v, false));
-    capOffscreenVideos(state.activeVideo);
+    const videos = document.querySelectorAll("video");
+    for (let i = 0; i < videos.length; i += 1) {
+      installNativeVideoControls(videos[i], false);
+    }
+    capOffscreenVideos(state.activeVideo, videos);
     if (isWindowForeground() && !state.settings?.muteAppAudio && !state.settings?.muteReelsByDefault && state.userAudioPreference === "auto") {
-      const onScreenPlaying = findActiveOnScreenVideo();
+      const onScreenPlaying = findActiveOnScreenVideo(videos);
       if (onScreenPlaying && onScreenPlaying.muted && onScreenPlaying.dataset.ignowMutedByIgnow !== "1" && !shouldKeepVideoMuted(onScreenPlaying)) {
         activateVideoAudio(onScreenPlaying);
       }
@@ -6687,7 +7827,7 @@
     return `${min}:${String(sec).padStart(2, "0")}`;
   }
 
-  function recordMusicTrack(raw) {
+  function recordMusicTrack(raw, { updateLastTrack = true } = {}) {
     if (!raw || typeof raw !== "object") return null;
     const title = String(raw.title || "").trim();
     const audioClusterId = String(raw.audio_cluster_id || "").trim();
@@ -6750,14 +7890,14 @@
         noteMusicState.tracksByTitle.set(taKey, record);
       }
     }
-    noteMusicState.lastTrack = record;
+    if (updateLastTrack) noteMusicState.lastTrack = record;
     return record;
   }
 
   function cacheMusicTracksFromObject(root) {
     if (!root || typeof root !== "object") return;
     const stack = [[root, 0]];
-    const seen = new Set();
+    const seen = new WeakSet();
     let visited = 0;
     while (stack.length && visited < 4000) {
       const [node, depth] = stack.pop();
@@ -6957,7 +8097,10 @@
       if (!res?.ok) return track;
       const json = typeof res.json === "function" ? await res.json() : JSON.parse(await res.text());
       const asset = json?.metadata?.music_info?.music_asset_info;
-      if (asset) return recordMusicTrack({ ...track, ...asset }) || track;
+      if (asset) {
+        const stillActive = !noteMusicState.activeTrackKey || noteMusicState.activeTrackKey === track.key;
+        return recordMusicTrack({ ...track, ...asset }, { updateLastTrack: stillActive }) || track;
+      }
     } catch {
       // Keep preview fallback when clips/music is unavailable.
     }
@@ -7018,6 +8161,7 @@
     const modalState = noteMusicState.modal;
     if (!modalState) return;
     noteMusicState.modal = null;
+    state.noteClipModal = null;
     modalState.cleanup?.();
     modalState.overlay.remove();
     if (modalState.previousFocus?.isConnected && typeof modalState.previousFocus.focus === "function") {
@@ -7044,14 +8188,34 @@
   }
 
   async function openNoteClipModal(initialTrack, triggerBtn) {
+    ensureNoteClipStyle();
     closeNoteClipModal();
     const reqId = (noteMusicState.modalReqId += 1);
+    const expectedTrackKey = initialTrack?.key || "";
+    if (expectedTrackKey && expectedTrackKey !== noteMusicState.activeTrackKey) {
+      noteMusicState.activeTrackKey = expectedTrackKey;
+      noteMusicState.committedClip = null;
+    }
     const previousFocus = triggerBtn || document.activeElement;
     let track = await ensureFullTrackMetadata(initialTrack);
     if (noteMusicState.modalReqId !== reqId) return;
     if (triggerBtn && !triggerBtn.isConnected) return;
+    if (expectedTrackKey && noteMusicState.activeTrackKey && noteMusicState.activeTrackKey !== expectedTrackKey) return;
+    if (noteMusicState.lastRemoveBtn?.isConnected) {
+      const currentAttached = resolveAttachedNoteTrack(noteMusicState.lastRemoveBtn);
+      if (currentAttached?.key && expectedTrackKey
+        && currentAttached.key !== expectedTrackKey
+        && currentAttached.key !== track.key) {
+        noteMusicState.activeTrackKey = currentAttached.key;
+        noteMusicState.committedClip = null;
+        return;
+      }
+    }
+    if (track?.key) noteMusicState.activeTrackKey = track.key;
     const totalMs = Math.max(1000, track.durationMs || 30000);
-    const committed = noteMusicState.committedClip;
+    const committed = noteMusicState.committedClip?.trackKey === track.key
+      ? noteMusicState.committedClip
+      : null;
     let clipDurationMs = Math.min(totalMs, Math.max(Math.min(5000, totalMs), committed?.durationMs || 30000));
     let startMs = Math.max(0, Math.min(totalMs - clipDurationMs, committed?.startMs || 0));
 
@@ -7526,7 +8690,19 @@
       }
     });
 
+    ["pointerdown", "mousedown", "mouseup", "pointerup", "dblclick"].forEach(type => {
+      overlay.addEventListener(type, event => event.stopPropagation());
+    });
+    overlay.addEventListener("contextmenu", event => {
+      event.preventDefault();
+      event.stopPropagation();
+    });
+    overlay.addEventListener("wheel", event => {
+      event.preventDefault();
+      event.stopPropagation();
+    }, { passive: false });
     overlay.addEventListener("click", event => {
+      event.stopPropagation();
       if (event.target === overlay) closeNoteClipModal();
     });
 
@@ -7538,10 +8714,10 @@
       if (!focusable.length) return;
       const first = focusable[0];
       const last = focusable[focusable.length - 1];
-      if (event.shiftKey && document.activeElement === first) {
+      if (event.shiftKey && (document.activeElement === first || !focusable.includes(document.activeElement))) {
         event.preventDefault();
         last.focus();
-      } else if (!event.shiftKey && document.activeElement === last) {
+      } else if (!event.shiftKey && (document.activeElement === last || !focusable.includes(document.activeElement))) {
         event.preventDefault();
         first.focus();
       }
@@ -7564,6 +8740,7 @@
         } catch {}
       }
     };
+    state.noteClipModal = noteMusicState.modal;
     renderState();
     try { waveform.focus({ preventScroll: true }); } catch {
       try { waveform.focus(); } catch {}
@@ -7593,13 +8770,14 @@
       noteMusicState.activeTrackKey = "";
       return;
     }
+    const currentTrack = resolveAttachedNoteTrack(removeBtn);
+    if (currentTrack.key !== noteMusicState.activeTrackKey) {
+      noteMusicState.activeTrackKey = currentTrack.key;
+      noteMusicState.committedClip = null;
+      if (noteMusicState.modal) closeNoteClipModal();
+    }
     let btn = noteMusicState.lastClipBtn;
     if (!btn || !btn.isConnected || btn.parentElement !== removeBtn.parentElement) {
-      const track = resolveAttachedNoteTrack(removeBtn);
-      if (track.key !== noteMusicState.activeTrackKey) {
-        noteMusicState.activeTrackKey = track.key;
-        noteMusicState.committedClip = null;
-      }
       document.querySelectorAll(".ignow-note-clip-btn").forEach(el => el.remove());
       btn = document.createElement("button");
       btn.type = "button";
@@ -7633,19 +8811,16 @@
       noteMusicState.originalFetch = originalFetch.bind(window);
       window.fetch = function (input, init, ...rest) {
         let nextInit = init;
-        let patchedSend = false;
+        let sentClip = null;
         let pending;
         if (init && typeof init === "object" && "body" in init) {
+          const candidateClip = noteMusicState.committedClip;
           const res = patchMusicNoteRequestBody(init.body);
           if (res.patched) {
-            patchedSend = true;
+            sentClip = candidateClip;
             nextInit = { ...init, body: res.body };
           }
           pending = originalFetch.call(this, input, nextInit, ...rest);
-          if (patchedSend) {
-            noteMusicState.committedClip = null;
-            updateNoteClipButtonLabel();
-          }
         } else if (
           noteMusicState.committedClip
           && typeof Request === "function"
@@ -7654,25 +8829,30 @@
           && input.method !== "HEAD"
         ) {
           const self = this;
+          const candidateClip = noteMusicState.committedClip;
           pending = input.clone().text().then(rawText => {
-            let nextInput = input;
             const res = patchMusicNoteRequestBody(rawText);
             if (res.patched) {
-              noteMusicState.committedClip = null;
-              updateNoteClipButtonLabel();
-              nextInput = new Request(input, { body: res.body });
+              const patchedReq = new Request(input, { body: res.body });
+              sentClip = candidateClip;
+              return patchedReq;
             }
-            return originalFetch.call(self, nextInput, nextInit, ...rest);
-          }).catch(() => originalFetch.call(self, input, nextInit, ...rest));
+            return input;
+          }).catch(() => input).then(req => originalFetch.call(self, req, nextInit, ...rest));
         } else {
           pending = originalFetch.call(this, input, nextInit, ...rest);
         }
-        Promise.resolve(pending).then(response => {
+        const onFetchResponse = response => {
+          if (!response || response.ok === false) return response;
+          if (sentClip && noteMusicState.committedClip === sentClip) {
+            noteMusicState.committedClip = null;
+            updateNoteClipButtonLabel();
+          }
           const url = String(response?.url || (typeof input === "string" ? input : input?.url) || "");
-          if (!shouldInspectUrl(url)) return;
+          if (!shouldInspectUrl(url)) return response;
           const contentType = String(response.headers?.get?.("content-type") || "");
-          if (contentType && !/json|text|javascript/i.test(contentType)) return;
-          if (Number(response.headers?.get?.("content-length")) > 1536 * 1024) return;
+          if (contentType && !/json|text|javascript/i.test(contentType)) return response;
+          if (Number(response.headers?.get?.("content-length")) > 1536 * 1024) return response;
           const onDirectRoute = String(window.location?.pathname || "").startsWith("/direct");
           response.clone?.().text?.().then(text => {
             if (!text || text.length > 1536 * 1024) return;
@@ -7681,7 +8861,11 @@
             }
             if (onDirectRoute) cacheMusicTracksFromText(text);
           }).catch(() => {});
-        }).catch(() => {});
+          return response;
+        };
+        if (pending && typeof pending.then === "function") {
+          return pending.then(onFetchResponse);
+        }
         return pending;
       };
     }
@@ -7689,11 +8873,21 @@
       const originalOpen = window.XMLHttpRequest.prototype.open;
       const originalSend = window.XMLHttpRequest.prototype.send;
       const xhrUrls = new WeakMap();
+      const xhrSentClips = new WeakMap();
       window.XMLHttpRequest.prototype.open = function (method, url) {
         if (!xhrUrls.has(this)) {
           this.addEventListener("load", () => {
+            const sentClip = xhrSentClips.get(this);
+            xhrSentClips.delete(this);
+            const okStatus = typeof this.status !== "number"
+              || this.status === 0
+              || (this.status >= 200 && this.status < 300);
+            if (sentClip && okStatus && noteMusicState.committedClip === sentClip) {
+              noteMusicState.committedClip = null;
+              updateNoteClipButtonLabel();
+            }
             const reqUrl = String(xhrUrls.get(this) || "");
-            if (!shouldInspectUrl(reqUrl)) return;
+            if (!shouldInspectUrl(reqUrl) || !okStatus) return;
             try {
               const onDirectRoute = String(window.location?.pathname || "").startsWith("/direct");
               if (this.responseType === "json") {
@@ -7714,16 +8908,20 @@
               // Ignore non-JSON responses.
             }
           });
+          this.addEventListener("error", () => { xhrSentClips.delete(this); });
+          this.addEventListener("abort", () => { xhrSentClips.delete(this); });
         }
         xhrUrls.set(this, url);
         return originalOpen.apply(this, arguments);
       };
       if (typeof originalSend === "function") {
         window.XMLHttpRequest.prototype.send = function (body, ...rest) {
+          const candidateClip = noteMusicState.committedClip;
           const res = patchMusicNoteRequestBody(body);
-          if (res.patched) {
-            noteMusicState.committedClip = null;
-            updateNoteClipButtonLabel();
+          if (res.patched && candidateClip) {
+            xhrSentClips.set(this, candidateClip);
+          } else {
+            xhrSentClips.delete(this);
           }
           return originalSend.call(this, res.body, ...rest);
         };
@@ -7782,6 +8980,11 @@
         const v = batch[i];
         if (v.isConnected) continue;
         try {
+          videoControllers.get(v)?.teardown?.();
+          observedLazyVideos?.delete(v);
+          lazyVideoControlsObserver?.unobserve?.(v);
+          observedDeferredVideos?.delete(v);
+          deferredVideoObserver?.unobserve?.(v);
           if (!v.paused) v.pause();
           if (v.srcObject) v.srcObject = null;
           if (v.hasAttribute("src") || v.currentSrc) {
@@ -7840,7 +9043,7 @@
 
     const isOwnNode = node => node instanceof Element
       && Boolean(
-        node.closest?.(".ignow-sidebar-back, .ignow-sidebar-forward, .ignow-sidebar-downloader, .ignow-sidebar-following, .ignow-sidebar-floating-nav, .ignow-video-controls, .ignow-image-download-btn, .ignow-media-menu, .ignow-toast, .ignow-media-viewer, .ignow-note-clip-btn, .ignow-note-clip-modal, .ignow-settings-modal, #ignow-titlebar-overlay")
+        node.closest?.(".ignow-sidebar-refresh, .ignow-sidebar-back, .ignow-sidebar-forward, .ignow-sidebar-downloader, .ignow-sidebar-following, .ignow-sidebar-floating-nav, .ignow-video-controls, .ignow-image-download-btn, .ignow-media-menu, .ignow-toast, .ignow-media-viewer, .ignow-note-clip-btn, .ignow-note-clip-modal, .ignow-settings-modal, #ignow-titlebar-overlay")
       );
     const hasRelevantSubtree = node => node instanceof Element
       && !isOwnNode(node)
@@ -7858,6 +9061,10 @@
         if (isOwnNode(mutation.target)) continue;
         if (mutation.type === "attributes") {
           const t = mutation.target;
+          if (mutation.attributeName === "aria-hidden"
+            && (t === document.body || t === document.documentElement)) {
+            continue;
+          }
           if (t instanceof Element
             && !t.closest?.("video, audio, svg, button")
             && (t instanceof HTMLImageElement
@@ -7886,12 +9093,13 @@
         for (let i = 0; i < mutation.removedNodes.length; i += 1) {
           const node = mutation.removedNodes[i];
           if (!(node instanceof Element)) continue;
-          if (node.matches?.(".ignow-sidebar-back, .ignow-sidebar-forward, .ignow-sidebar-downloader, .ignow-note-clip-btn")) {
+          if (node.matches?.(".ignow-sidebar-refresh, .ignow-sidebar-back, .ignow-sidebar-forward, .ignow-sidebar-downloader, .ignow-note-clip-btn")) {
             relevant = true;
           } else if (!isOwnNode(node) && (node.matches?.("video, img, [role='dialog'], [aria-label='Remove song']") || node.querySelector?.("video, img, [aria-label='Remove song']"))) {
             relevant = true;
             markDirtyImageStagesIn(mutation.target);
             queueDetachedVideosInNode(node);
+            unobserveDetachedImagesInNode(node);
           }
         }
       }
@@ -7929,7 +9137,7 @@
     }, { capture: true, passive: true });
     document.addEventListener("click", event => {
       const navBtn = elementFromTarget(event.target)?.closest?.("[aria-label*='Next' i], [aria-label*='Go Back' i], [aria-label*='Previous' i]");
-      if (navBtn && !navBtn.closest(".ignow-video-controls, .ignow-sidebar-back, .ignow-sidebar-forward")) {
+      if (navBtn && !navBtn.closest(".ignow-video-controls, .ignow-sidebar-refresh, .ignow-sidebar-back, .ignow-sidebar-forward")) {
         markDirtyImageStagesIn(navBtn);
         scheduleScan(160);
       }
@@ -7952,7 +9160,6 @@
     saveMedia,
     savePostBundle,
     extractPostBundle,
-    fetchInstaloaderPost,
     downloadPostByUrl,
     openNativeDownloader,
     probePostForDownloader,
@@ -7960,6 +9167,7 @@
     mediaIdToShortcode,
     copyCaptionText,
     installSidebarBackButton,
+    refresh: refreshCurrentView,
     navigateBack,
     navigateForward,
     closeInstagramVideo,
@@ -8024,7 +9232,8 @@
       // independent of any resume decision below. Restores the ORIGINAL mute
       // state (we forced it to true at hide; undo that even if it was false).
       if (_ignowMutedVideo && _ignowMutedVideo.isConnected) {
-        setMediaMuteSynced(_ignowMutedVideo, _ignowMutedByHide, false);
+        const restoreMuted = Boolean(_ignowMutedByHide) || shouldKeepVideoMuted(_ignowMutedVideo);
+        setMediaMuteSynced(_ignowMutedVideo, restoreMuted, false);
       }
       _ignowMutedVideo = null;
       _ignowMutedByHide = false;
@@ -8045,6 +9254,7 @@
         : (visibleVideos()[0] || null);
       if (!target) {
         if (_ignowPlayingAudio && _ignowPlayingAudio.isConnected) {
+          if (state.settings?.muteAppAudio) _ignowPlayingAudio.muted = true;
           _ignowPlayingAudio.play().catch(() => {});
           _ignowPlayingAudio = null;
           return "resumed-audio";
@@ -8083,7 +9293,8 @@
         }
       }
       if (_ignowMutedVideo && _ignowMutedVideo.isConnected && _ignowMutedVideo.dataset.ignowMutedByIgnow !== "1") {
-        setMediaMuteSynced(_ignowMutedVideo, _ignowMutedByHide, false);
+        const restoreMuted = Boolean(_ignowMutedByHide) || shouldKeepVideoMuted(_ignowMutedVideo);
+        setMediaMuteSynced(_ignowMutedVideo, restoreMuted, false);
         _ignowMutedVideo = null;
         _ignowMutedByHide = false;
       }
@@ -8097,6 +9308,7 @@
     try {
       state.mediaCache.clear();
       pendingNetworkPayloads.length = 0;
+      cancelPendingNetworkFlush();
       if (!String(window.location?.pathname || "").startsWith("/direct")) {
         noteMusicState.tracksById.clear();
         noteMusicState.tracksByTitle.clear();
@@ -8139,23 +9351,6 @@
 
 
   applySettingsClasses();
-  if (state.settings.autoCheckUpdates && getInvoke()) {
-    const nowSec = Math.floor(Date.now() / 1000);
-    if (nowSec - Number(state.settings.lastUpdateCheckAt || 0) >= 86400) {
-      window.setTimeout(() => {
-        const invoke = getInvoke();
-        if (!invoke || !state.settings.autoCheckUpdates) return;
-        invoke("check_for_updates")
-          .then(res => {
-            invoke("update_settings", { patch: { lastUpdateCheckAt: nowSec } }).catch(() => {});
-            if (res?.hasUpdate) {
-              showToast(`IG-Now v${res.latestVersion} is available. Open Settings to update.`);
-            }
-          })
-          .catch(() => {});
-      }, 6000);
-    }
-  }
 
   if (document.documentElement) observeVideoChanges();
   else document.addEventListener("DOMContentLoaded", observeVideoChanges, { once: true });

@@ -7,11 +7,9 @@ fn main() {
     tauri_build::try_build(tauri_build::Attributes::new().app_manifest(
         tauri_build::AppManifest::new().commands(&[
             "open_external_url",
-            "prepare_download_folder",
             "download_media",
             "save_media_bytes",
             "report_dm_unread",
-            "test_message_notification",
             "open_downloader_window",
             "take_pending_downloader_context",
             "inspect_instagram_post",
@@ -20,7 +18,6 @@ fn main() {
             "save_caption_file",
             "open_downloads_folder",
             "adjust_zoom",
-            "get_settings",
             "update_settings",
             "window_control",
             "check_for_updates",

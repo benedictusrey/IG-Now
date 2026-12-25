@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="frontend/logo.png" alt="IG-Now" width="120" height="120"/>
+  <img src="docs/assets/logo.png" alt="IG-Now" width="120" height="120"/>
 </p>
 
 <h1 align="center">IG-Now</h1>
@@ -10,8 +10,8 @@
 </p>
 
 <p align="center">
-  <strong>🎉 v2.5.6 IS NOW LIVE! 🎉</strong><br/>
-  <em>Settings modal &amp; main tray menu · Borderless title bar with SVG window controls · Built-in SHA-256 updater · Smart active audio detection &amp; app-level mute · Hide corner download button · Sidebar Following button · Appearance themes</em>
+  <strong>🎉 v2.5.7 IS NOW LIVE! 🎉</strong><br/>
+  <em>Sunset Darkroom Studio UI · Borderless title bar by default · Left-sidebar Refresh &amp; smart refresh · Shared Rust <code>ig-now-backend</code> engine · Built-in SHA-256 updater · Smart active audio &amp; Appearance themes</em>
 </p>
 
 <p align="center">
@@ -20,7 +20,7 @@
   <img alt="Linux" src="https://img.shields.io/badge/platform-Linux%20(Electron)-FCC624?style=flat-square&logo=linux&logoColor=black">
   <img alt="Rust and Tauri 2" src="https://img.shields.io/badge/Windows%20%26%20macOS-Rust%20%2B%20Tauri%202-24C8DB?style=flat-square&logo=tauri&logoColor=white">
   <img alt="Electron Linux" src="https://img.shields.io/badge/Linux-Electron-47848F?style=flat-square&logo=electron&logoColor=white">
-  <img alt="Version 2.5.6" src="https://img.shields.io/badge/version-2.5.6-e1306c?style=flat-square">
+  <img alt="Version 2.5.7" src="https://img.shields.io/badge/version-2.5.7-e1306c?style=flat-square">
   <a href="https://github.com/benedictusrey"><img alt="Author" src="https://img.shields.io/badge/author-%40benedictusrey-black?style=flat-square&logo=github"/></a>
 </p>
 
@@ -54,9 +54,9 @@ Every video across Reels, the home feed, and Search hover previews gets native p
   <img src="docs/assets/IG-Now%20tray.png" alt="IG-Now System Tray Menu and OS Shortcuts" width="100%"/>
 </p>
 
-### 4. Built-In Downloader UI & Sidebar Back / Forward Navigation
-- **Downloader Workbench (`765 × 885` Centered) & Image Viewer:** Open **Downloader** from the sidebar, click the corner circular download button on any photo (including every photo slide in up-to-20 mixed photo+video carousels), click the video bar download icon, or open the **right-click context menu** — choose **View Image** on photos (alongside `Ctrl/Cmd + Left-click`) to open the zoomable popup viewer (`D`/`+` in, `A`/`-` out, `Ctrl/Cmd+0` fit), plus 5 save/download/browser actions. Powered by smart Rust video/image detection (`media_detect.rs` rejects AVIF/HEIC `ftyp` spoofing, resolves sparse Reel/video seeds, and shows detected `PNG`/`WEBP`/`GIF`/`JPEG`/`MP4 · AAC` badges). Auto-inspects links/clipboard, previews carousel thumbnails in a fixed non-scrolling shell (scrollable caption box), and saves H.264+AAC `.mp4`, **`Audio Only (.m4a)`**, or **`Save Full Post`** batches concurrently with `source_username-YYYYMMDD-<8hex>` names (`-slide-01`..`-slide-20` on 10+ slides) plus `caption.txt` and `metadata.json` under `Downloads/IG-Now`.
-- **Sidebar Downloader, Forward & Back (`Esc` Return):** Native-styled **Downloader (`↓`)**, **Forward (`→`)**, and **Back (`←`)** buttons sit cleanly above **More** across dark, light, and compact rails — paired with `Esc` returning cleanly to your pre-click view (`Close` or `history.back()`) plus `Alt + Left` / `Alt + Right`.
+### 4. Built-In Downloader UI & Sidebar Refresh / Back / Forward Navigation
+- **Downloader Workbench (`1040 × 720` Centered) & Image Viewer:** Open **Downloader** from the sidebar, click the corner circular download button on any photo (including every photo slide in up-to-20 mixed photo+video carousels), click the video bar download icon, or open the **right-click context menu** — choose **View Image** on photos (alongside `Ctrl/Cmd + Left-click`) to open the zoomable popup viewer (`D`/`+` in, `A`/`-` out, `Ctrl/Cmd+0` fit), plus 5 save/download/browser actions. Powered by smart Rust video/image detection (`media_detect.rs` rejects AVIF/HEIC `ftyp` spoofing, resolves sparse Reel/video seeds, and shows detected `PNG`/`WEBP`/`GIF`/`JPEG`/`MP4 · AAC` badges). Auto-inspects links/clipboard, previews carousel thumbnails in a Sunset Darkroom Studio borderless shell with smooth pan/zoom clamping and a keyboard shortcuts overlay, and saves H.264+AAC `.mp4`, **`Audio Only (.m4a)`**, or **`Save Full Post`** batches concurrently with `source_username-YYYYMMDD-<8hex>` names (`-slide-01`..`-slide-20` on 10+ slides) plus `caption.txt` and `metadata.json` under `Downloads/IG-Now`.
+- **Sidebar Refresh, Downloader, Forward & Back (`Esc` Return):** Native-styled **Refresh (`↻`)**, **Downloader (`↓`)**, **Forward (`→`)**, and **Back (`←`)** buttons sit cleanly above **More** across dark, light, and compact rails — paired with route-aware smart refresh (`F5` / `Ctrl+R` / `Cmd+R` / Tray **Refresh page** with unsent-draft protection), `Esc` returning cleanly to your pre-click view (`Close` or `history.back()`), and `Alt + Left` / `Alt + Right`.
 
 <p align="center">
   <img src="docs/assets/IG-Now%20downloader.png" alt="IG-Now Native Downloader UI and Sidebar Back Forward Navigation" width="100%"/>
@@ -64,15 +64,15 @@ Every video across Reels, the home feed, and Search hover previews gets native p
 
 ---
 
-## ⚔️ IG-Now v2.5.6 vs Instagram Web
+## ⚔️ IG-Now v2.5.7 vs Instagram Web
 
-| Capability | 🟣 IG-Now v2.5.6 | 🌐 Instagram Web |
+| Capability | 🟣 IG-Now v2.5.7 | 🌐 Instagram Web |
 |---|---|---|
-| **Tray & Window Lifecycle** | Dedicated centered `1588 × 1025` window, **Following** shortcut in **Places**, closes to tray with low-memory idle mode (live DM alerts), pauses/mutes on minimize | Lost in browser tabs; plays audio in background |
+| **Tray & Window Lifecycle** | Dedicated centered `1588 × 1025` borderless window, **Following** shortcut in **Places**, closes to tray with low-memory idle mode (live DM alerts), pauses/mutes on minimize | Lost in browser tabs; plays audio in background |
 | **OS Audio Mixer & Mute Sync** | Grouped `"IG-Now"` Windows session + two-way mute icon sync | Generic browser tab audio |
 | **Video Controls** | Click/drag seek bar on **all** videos + `-5s`/`+5s` + `⏮`/`⏭` + hover volume slider | Limited controls; locked on many feeds |
-| **Media & Carousel Saving** | `765 × 885` native Downloader with smart Rust video/image detection (H.264+AAC `.mp4`, `.m4a`, `.png`/`.jpg`/`.gif`, up-to-20 carousels, captions) + right-click **View Image** / `Ctrl/Cmd+Click` popup viewer | Unavailable natively |
-| **Navigation & Comments** | Sidebar **Downloader**, **Forward**, **Back** + `Esc` pre-click return; native layout-safe zoom (`D`/`+` in, `A`/`-` out, `Ctrl/Cmd + =/+/-/0` reset); Notes music clip waveform selector; original IG comments | Relies on full browser bar; fixed music clip start |
+| **Media & Carousel Saving** | `1040 × 720` Sunset Darkroom Downloader with smart Rust video/image detection (H.264+AAC `.mp4`, `.m4a`, `.png`/`.jpg`/`.gif`, up-to-20 carousels, captions) + right-click **View Image** / `Ctrl/Cmd+Click` popup viewer | Unavailable natively |
+| **Navigation & Comments** | Sidebar **Refresh**, **Downloader**, **Forward**, **Back** + `Esc` pre-click return; native layout-safe zoom (`D`/`+` in, `A`/`-` out, `Ctrl/Cmd + =/+/-/0` reset); Notes music clip waveform selector; original IG comments | Relies on full browser bar; fixed music clip start |
 | **Footprint & Launch** | ~7 MB native Tauri v2 (Windows/macOS) + Electron-for-Linux backed by shared Rust `ig-now-backend` | Heavy multi-process browser tabs |
 
 ---
@@ -83,10 +83,10 @@ Pre-built universal packages and SHA-256 manifests (`checksums.txt`, `SHA256SUMS
 
 | Platform | Package / Installer | Architecture & Runtime Notes |
 |---|---|---|
-| **Windows 10 / 11** | `IG-Now_2.5.6_x64-setup.exe` / `IG-Now_2.5.6_x64_en-US.msi` | x64 Tauri v2; auto-offers [Edge WebView2 Runtime](https://developer.microsoft.com/en-us/microsoft-edge/webview2/) if missing |
-| **macOS 10.15+** | `IG-Now_2.5.6_universal.dmg` / `IG-Now_universal.app.tar.gz` | Universal Tauri v2 (`arm64` Apple Silicon + `x86_64` Intel); first run: right-click → **Open** |
-| **Linux (Universal)** | `IG-Now_2.5.6_amd64.AppImage` | Portable Electron-for-Linux + Rust `ig-now-backend` x64 binary (`chmod +x` then run) |
-| **Linux (Packages)** | `IG-Now_2.5.6_amd64.deb` / `IG-Now-2.5.6-1.x86_64.rpm` | `sudo apt install ./IG-Now_2.5.6_amd64.deb` or `sudo dnf install ./IG-Now-2.5.6-1.x86_64.rpm` |
+| **Windows 10 / 11** | `IG-Now_2.5.7_x64-setup.exe` / `IG-Now_2.5.7_x64_en-US.msi` | x64 Tauri v2; auto-offers [Edge WebView2 Runtime](https://developer.microsoft.com/en-us/microsoft-edge/webview2/) if missing |
+| **macOS 11+** | `IG-Now_2.5.7_universal.dmg` / `IG-Now_universal.app.tar.gz` | Universal Tauri v2 (`arm64` Apple Silicon + `x86_64` Intel); first run: right-click → **Open** |
+| **Linux (Universal)** | `IG-Now_2.5.7_amd64.AppImage` | Portable Electron-for-Linux + Rust `ig-now-backend` x64 binary (`chmod +x` then run) |
+| **Linux (Packages)** | `IG-Now_2.5.7_amd64.deb` / `IG-Now-2.5.7-1.x86_64.rpm` | `sudo apt install ./IG-Now_2.5.7_amd64.deb` or `sudo dnf install ./IG-Now-2.5.7-1.x86_64.rpm` |
 
 *Downloads save to `Downloads/IG-Now`. Optional `ffmpeg` on `PATH` unlocks DASH H.264+AAC `.mp4` muxing, incompatible video/audio transcoding, WebP/AVIF/HEIC conversion, and `.m4a` extraction (compatible `.mp4` and JPEG/PNG/GIF images work without it).*
 

@@ -4,14 +4,13 @@
 // All rights reserved. See LICENSE for details.
 
 mod about_logo;
-#[cfg(windows)]
 mod audio;
 pub mod downloader;
 pub mod media_detect;
 pub mod memory;
 pub mod notifications;
 pub mod settings;
-mod tray;
+pub mod tray;
 pub mod updater;
 pub mod zoom;
 
@@ -20,9 +19,32 @@ use std::{
     io::Read,
     path::{Path, PathBuf},
     process::Command,
-    sync::atomic::{AtomicBool, Ordering},
+    sync::{
+        atomic::{AtomicBool, AtomicU64, Ordering},
+        Arc,
+    },
     time::{SystemTime, UNIX_EPOCH},
 };
+
+static PROBE_SEQ: AtomicU64 = AtomicU64::new(1);
+static DOWNLOAD_UPDATE_IN_FLIGHT: AtomicBool = AtomicBool::new(false);
+
+struct UpdateDownloadGuard;
+
+impl UpdateDownloadGuard {
+    fn try_acquire() -> Option<Self> {
+        DOWNLOAD_UPDATE_IN_FLIGHT
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .ok()
+            .map(|_| Self)
+    }
+}
+
+impl Drop for UpdateDownloadGuard {
+    fn drop(&mut self) {
+        DOWNLOAD_UPDATE_IN_FLIGHT.store(false, Ordering::Release);
+    }
+}
 
 use tauri::{utils::config::Color, AppHandle, Emitter, Manager, WebviewUrl, WebviewWindowBuilder};
 use tauri_plugin_shell::ShellExt;
@@ -43,10 +65,10 @@ const MIN_WINDOW_HEIGHT: f64 = 680.0;
 /// Standalone Downloader window default geometry (logical px): sized so all
 /// controls fit on a single screen without scrolling the outer UI, while the
 /// caption textarea scrolls internally.
-const DOWNLOADER_WINDOW_WIDTH: f64 = 765.0;
-const DOWNLOADER_WINDOW_HEIGHT: f64 = 885.0;
+const DOWNLOADER_WINDOW_WIDTH: f64 = 1040.0;
+const DOWNLOADER_WINDOW_HEIGHT: f64 = 720.0;
 const DOWNLOADER_MIN_WIDTH: f64 = 580.0;
-const DOWNLOADER_MIN_HEIGHT: f64 = 620.0;
+const DOWNLOADER_MIN_HEIGHT: f64 = 600.0;
 
 #[derive(Debug, Clone, Copy, PartialEq, serde::Serialize)]
 pub struct WorkAreaFrame {
@@ -415,10 +437,9 @@ fn fit_window_to_work_area(window: &tauri::WebviewWindow) {
     );
 }
 
-/// Guards the playback watchdog so it is spawned exactly once per process,
-/// no matter how many times the Instagram window is (re)launched.
+/// Guards the playback watchdog so it is spawned at most once at a time;
+/// reset via `WatchdogGuard` when the watchdog exits so relaunches restart it.
 static WATCHDOG_STARTED: AtomicBool = AtomicBool::new(false);
-static INITIAL_GEOMETRY_APPLIED: AtomicBool = AtomicBool::new(false);
 
 fn instagram_data_directory(app: &AppHandle) -> Result<PathBuf, String> {
     // Keep the existing Personal WebView2 data directory so removing the
@@ -429,8 +450,9 @@ fn instagram_data_directory(app: &AppHandle) -> Result<PathBuf, String> {
         .map_err(|error| error.to_string())
 }
 
-pub fn is_safe_http_url(url: &str) -> bool {
-    downloader::is_safe_http_url(url)
+#[cfg_attr(target_os = "linux", allow(dead_code))]
+fn startup_diagnostics_enabled() -> bool {
+    cfg!(debug_assertions) || std::env::var_os("IGNOW_STARTUP_REPORT").is_some()
 }
 
 /// JS that pauses everything via the page helpers and returns a diagnostics report.
@@ -479,28 +501,35 @@ static PAUSE_RECHECK_IN_FLIGHT: AtomicBool = AtomicBool::new(false);
 /// page-side pause (in `__onWindowHidden`), then a hard mute of this app's
 /// Windows audio sessions as a guarantee.
 fn pause_media_for_hidden(w: &tauri::WebviewWindow) {
-    let _ = w.eval_with_callback(PAUSE_JS, |report| {
-        eprintln!("[IG-Now] Watchdog pause report: {}", report);
-    });
-    // Re-check a moment later: if the player engine re-played it, the report
-    // will show it (and the OS-level session mute still guarantees silence).
-    // Skipped when another re-check is already pending — transitions fire
-    // faster than the 2.5 s window on rapid minimize/restore cycles.
-    if !PAUSE_RECHECK_IN_FLIGHT.swap(true, Ordering::Relaxed) {
-        let w2 = w.clone();
-        std::thread::spawn(move || {
-            std::thread::sleep(std::time::Duration::from_millis(2500));
-            let _ = w2.eval_with_callback(REPORT_JS, |report| {
-                eprintln!("[IG-Now] Watchdog recheck: {}", report);
-            });
-            PAUSE_RECHECK_IN_FLIGHT.store(false, Ordering::Relaxed);
+    let diag = startup_diagnostics_enabled();
+    if diag {
+        let _ = w.eval_with_callback(PAUSE_JS, |report| {
+            eprintln!("[IG-Now] Watchdog pause report: {}", report);
         });
+        // Re-check a moment later only when diagnostics are enabled.
+        if !PAUSE_RECHECK_IN_FLIGHT.swap(true, Ordering::Relaxed) {
+            let w2 = w.clone();
+            std::thread::spawn(move || {
+                std::thread::sleep(std::time::Duration::from_millis(2500));
+                let _ = w2.eval_with_callback(REPORT_JS, |report| {
+                    eprintln!("[IG-Now] Watchdog recheck: {}", report);
+                });
+                PAUSE_RECHECK_IN_FLIGHT.store(false, Ordering::Relaxed);
+            });
+        }
+    } else {
+        let _ = w.eval("if (window.__onWindowHidden) window.__onWindowHidden();");
     }
     #[cfg(windows)]
-    if audio::set_hidden_muted(true) {
-        eprintln!("[IG-Now] Watchdog: audio sessions muted");
-    } else {
-        eprintln!("[IG-Now] Watchdog: no audio session found to mute");
+    {
+        let muted = audio::set_hidden_muted(true);
+        if diag {
+            if muted {
+                eprintln!("[IG-Now] Watchdog: audio sessions muted");
+            } else {
+                eprintln!("[IG-Now] Watchdog: no audio session found to mute");
+            }
+        }
     }
     memory::set_webview_low_memory_mode(w, true);
 }
@@ -508,14 +537,30 @@ fn pause_media_for_hidden(w: &tauri::WebviewWindow) {
 /// Resume playback when the window becomes visible again.
 #[cfg(not(target_os = "linux"))]
 fn resume_media_for_visible(w: &tauri::WebviewWindow) {
+    let diag = startup_diagnostics_enabled();
     memory::set_webview_low_memory_mode(w, false);
     let _ = w.eval("if (window.__resumeIfNeeded) window.__resumeIfNeeded();");
-    let _ = w.eval_with_callback(REPORT_JS, |report| {
-        eprintln!("[IG-Now] Watchdog visible report: {}", report);
-    });
+    if diag {
+        let _ = w.eval_with_callback(REPORT_JS, |report| {
+            eprintln!("[IG-Now] Watchdog visible report: {}", report);
+        });
+    }
     #[cfg(windows)]
-    if audio::set_hidden_muted(false) {
-        eprintln!("[IG-Now] Watchdog: audio sessions unmuted");
+    {
+        let unmuted = audio::set_hidden_muted(false);
+        if diag && unmuted {
+            eprintln!("[IG-Now] Watchdog: audio sessions unmuted");
+        }
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+struct WatchdogGuard;
+
+#[cfg(not(target_os = "linux"))]
+impl Drop for WatchdogGuard {
+    fn drop(&mut self) {
+        WATCHDOG_STARTED.store(false, Ordering::Relaxed);
     }
 }
 
@@ -528,21 +573,22 @@ fn resume_media_for_visible(w: &tauri::WebviewWindow) {
 /// 800 ms, and the page eval only runs on a state CHANGE.
 #[cfg(not(target_os = "linux"))]
 fn watch_instagram_window(w: tauri::WebviewWindow) {
-    // Keep one grouped "IG-Now" audio session registered across active render
-    // endpoints so Windows Volume Mixer recognizes "IG-Now" cleanly.
-    #[cfg(windows)]
-    let mut _audio_keepalive = audio::register_app_sessions();
-    #[cfg(windows)]
-    let mut last_endpoints = audio::active_render_endpoint_ids();
-
+    let _watchdog_guard = WatchdogGuard;
     // Treat unsupported `is_minimized` queries (e.g. Wayland) as not minimized;
     // visibility is still checked via `!is_visible()`.
     let state_hidden = || is_window_hidden_state(w.is_minimized().ok(), w.is_visible().ok());
     let mut last_hidden = state_hidden();
+    // Keep one grouped "IG-Now" audio session registered across active render
+    // endpoints without overriding Windows Volume Mixer when unmuted.
+    #[cfg(windows)]
+    let mut _audio_keepalive = audio::register_app_sessions_for_state(last_hidden);
+    #[cfg(windows)]
+    let mut last_endpoints = audio::active_render_endpoint_ids();
     #[cfg(windows)]
     let mut last_foreground = !last_hidden && w.is_focused().unwrap_or(false);
+    let diag = startup_diagnostics_enabled();
     let mut startup_ticks = 0u32;
-    let mut startup_reported = false;
+    let mut startup_reported = !diag;
     #[cfg(windows)]
     let mut endpoint_tick = 0u32;
     loop {
@@ -559,40 +605,45 @@ fn watch_instagram_window(w: tauri::WebviewWindow) {
         #[cfg(windows)]
         {
             let in_foreground = !hidden && w.is_focused().unwrap_or(false);
-            endpoint_tick = endpoint_tick.wrapping_add(1);
-            if endpoint_tick % 5 == 0 {
-                let endpoints = audio::active_render_endpoint_ids();
-                if endpoints != last_endpoints {
-                    _audio_keepalive =
-                        audio::register_app_sessions_with_mute(hidden || audio::is_user_muted());
-                    last_endpoints = endpoints;
+            if in_foreground {
+                endpoint_tick = endpoint_tick.wrapping_add(1);
+                if endpoint_tick % 5 == 0 {
+                    let endpoints = audio::active_render_endpoint_ids();
+                    if endpoints != last_endpoints {
+                        _audio_keepalive = audio::register_app_sessions_for_state(hidden);
+                        last_endpoints = endpoints;
+                    }
+                    if audio::is_user_muted() {
+                        let _ = audio::ensure_foreground_audio_ready();
+                    }
                 }
-            }
-            if in_foreground && !last_foreground {
-                if audio::ensure_foreground_audio_ready() {
-                    eprintln!("[IG-Now] Watchdog: foreground audio session unmuted");
+                if !last_foreground {
+                    if audio::ensure_foreground_audio_ready() && diag {
+                        eprintln!("[IG-Now] Watchdog: foreground audio session unmuted");
+                    }
+                    let _ = w.eval(
+                        "if (window.__ignowEnsureForegroundAudio) window.__ignowEnsureForegroundAudio();",
+                    );
                 }
-                let _ = w.eval(
-                    "if (window.__ignowEnsureForegroundAudio) window.__ignowEnsureForegroundAudio();",
-                );
             }
             last_foreground = in_foreground;
         }
         if hidden && !last_hidden {
-            eprintln!("[IG-Now] Watchdog: window hidden -> pausing media");
+            if diag {
+                eprintln!("[IG-Now] Watchdog: window hidden -> pausing media");
+            }
             pause_media_for_hidden(&w);
         } else if !hidden && last_hidden {
-            eprintln!("[IG-Now] Watchdog: window visible -> resuming media");
+            if diag {
+                eprintln!("[IG-Now] Watchdog: window visible -> resuming media");
+            }
             resume_media_for_visible(&w);
         }
         last_hidden = hidden;
-        // Cold-start diagnostic: ~20 s after launch, with no hidden/visible
-        // transition yet, dump the TRUE fresh-launch page state (muted?
-        // volume?) — the E2E evidence that the startup audio defaults hold
-        // BEFORE any minimize/restore cycle.
+        // Cold-start diagnostic (debug builds or IGNOW_STARTUP_REPORT=1).
         if !startup_reported {
             if hidden {
-                startup_reported = true; // a transition happened first; skip
+                startup_reported = true;
             } else {
                 startup_ticks += 1;
                 if startup_ticks >= 25 {
@@ -600,7 +651,6 @@ fn watch_instagram_window(w: tauri::WebviewWindow) {
                     let _ = w.eval_with_callback(REPORT_JS, |report| {
                         eprintln!("[IG-Now] Watchdog startup report: {}", report);
                     });
-                    // OS-level evidence: session mute + master volume.
                     #[cfg(windows)]
                     audio::report_audio_state();
                 }
@@ -610,8 +660,16 @@ fn watch_instagram_window(w: tauri::WebviewWindow) {
 }
 
 #[cfg(target_os = "linux")]
+fn set_linux_webview_muted(window: &tauri::WebviewWindow, muted: bool) {
+    use webkit2gtk::WebViewExt;
+    let _ = window.with_webview(move |platform_webview| {
+        platform_webview.inner().set_is_muted(muted);
+    });
+}
+
+#[cfg(target_os = "linux")]
 fn maybe_log_linux_startup_report(w: tauri::WebviewWindow) {
-    if std::env::var_os("IGNOW_STARTUP_REPORT").is_none() {
+    if !startup_diagnostics_enabled() {
         return;
     }
     std::thread::spawn(move || {
@@ -679,6 +737,10 @@ pub fn launch_instagram_internal(app: &AppHandle, start_minimized: bool) -> Resu
 
     let browser_app = app.clone();
     let page_load_app = app.clone();
+    let initial_geometry_applied = std::sync::Arc::new(AtomicBool::new(false));
+    let initial_reveal_done = std::sync::Arc::new(AtomicBool::new(start_visible_now));
+    let initial_geometry_for_load = std::sync::Arc::clone(&initial_geometry_applied);
+    let initial_reveal_for_load = std::sync::Arc::clone(&initial_reveal_done);
     let window = WebviewWindowBuilder::new(
         app,
         INSTAGRAM_WINDOW_LABEL,
@@ -707,14 +769,12 @@ pub fn launch_instagram_internal(app: &AppHandle, start_minimized: bool) -> Resu
         {
             if let Some(zoom_state) = page_load_app.try_state::<zoom::ZoomState>() {
                 let current_zoom = zoom_state.get(INSTAGRAM_WINDOW_LABEL);
-                if (current_zoom - zoom::DEFAULT_ZOOM).abs() > 0.001 {
-                    let _ = zoom::apply_window_zoom(&window, current_zoom, false);
-                }
+                let _ = zoom::apply_window_zoom(&window, current_zoom, false);
             }
-            if !INITIAL_GEOMETRY_APPLIED.swap(true, Ordering::Relaxed) {
+            if !initial_geometry_for_load.swap(true, Ordering::Relaxed) {
                 fit_window_to_work_area(&window);
             }
-            if !start_visible_now {
+            if !initial_reveal_for_load.swap(true, Ordering::Relaxed) {
                 let _ = window.show();
                 let _ = window.set_focus();
                 let _ = window.unminimize();
@@ -742,14 +802,18 @@ pub fn launch_instagram_internal(app: &AppHandle, start_minimized: bool) -> Resu
     // reaches load-finished (offline start, stalled navigation).
     if !start_minimized && !start_visible_now {
         let fallback = window.clone();
+        let initial_geometry_for_fallback = std::sync::Arc::clone(&initial_geometry_applied);
+        let initial_reveal_for_fallback = std::sync::Arc::clone(&initial_reveal_done);
         std::thread::spawn(move || {
             std::thread::sleep(std::time::Duration::from_secs(8));
             if !fallback.is_visible().unwrap_or(true) {
-                if !INITIAL_GEOMETRY_APPLIED.swap(true, Ordering::Relaxed) {
+                if !initial_geometry_for_fallback.swap(true, Ordering::Relaxed) {
                     fit_window_to_work_area(&fallback);
                 }
-                let _ = fallback.show();
-                let _ = fallback.set_focus();
+                if !initial_reveal_for_fallback.swap(true, Ordering::Relaxed) {
+                    let _ = fallback.show();
+                    let _ = fallback.set_focus();
+                }
             }
         });
     }
@@ -775,8 +839,10 @@ pub fn launch_instagram_internal(app: &AppHandle, start_minimized: bool) -> Resu
             .unwrap_or(1.0);
         let wayland_session = is_wayland_session();
         let smooth_scroll = true;
+        let initial_muted = saved_settings.mute_app_audio;
         let _ = window.with_webview(move |platform_webview| {
             let wv = platform_webview.inner();
+            wv.set_is_muted(initial_muted);
             if let Some(settings) = wv.settings() {
                 settings.set_enable_smooth_scrolling(smooth_scroll);
                 settings.set_hardware_acceleration_policy(HardwareAccelerationPolicy::Always);
@@ -862,26 +928,23 @@ struct UpdateSettingsResponse {
 }
 
 #[tauri::command]
-fn get_settings(
-    settings_state: tauri::State<'_, settings::SettingsState>,
-) -> settings::AppSettings {
-    settings_state.get()
-}
-
-#[tauri::command]
 fn update_settings(
     app: AppHandle,
     window: tauri::WebviewWindow,
     settings_state: tauri::State<'_, settings::SettingsState>,
     patch: settings::SettingsPatch,
 ) -> Result<UpdateSettingsResponse, String> {
-    let prev = settings_state.get();
-    let next = settings_state.patch(patch);
-    if let Ok(dir) = app.path().app_data_dir() {
-        settings::save_settings(&dir, &next)?;
-    }
+    let dir = app.path().app_data_dir().map_err(|e| e.to_string())?;
+    let (prev, next) =
+        settings_state.update_with(patch, |candidate| settings::save_settings(&dir, candidate))?;
     let mut requires_restart = false;
     if prev.borderless_titlebar != next.borderless_titlebar {
+        #[cfg(target_os = "macos")]
+        {
+            // tao 0.35.3 strips NSWindowStyleMaskMiniaturizable when toggling decorations live.
+            requires_restart = true;
+        }
+        #[cfg(not(target_os = "macos"))]
         if window.set_decorations(!next.borderless_titlebar).is_err() {
             requires_restart = true;
         }
@@ -889,6 +952,10 @@ fn update_settings(
     #[cfg(windows)]
     if prev.mute_app_audio != next.mute_app_audio {
         let _ = audio::set_user_muted(next.mute_app_audio);
+    }
+    #[cfg(target_os = "linux")]
+    if prev.mute_app_audio != next.mute_app_audio {
+        set_linux_webview_muted(&window, next.mute_app_audio);
     }
     let mut prev_ui = prev.clone();
     prev_ui.last_update_check_at = next.last_update_check_at;
@@ -957,20 +1024,54 @@ fn window_control(
 }
 
 #[tauri::command]
-async fn check_for_updates() -> Result<updater::UpdateCheckResult, String> {
-    tokio::task::spawn_blocking(|| updater::check_for_updates(env!("CARGO_PKG_VERSION")))
-        .await
-        .map_err(|e| e.to_string())?
+async fn check_for_updates(
+    verified_update: tauri::State<'_, updater::VerifiedUpdateState>,
+) -> Result<updater::UpdateCheckResult, String> {
+    let result =
+        tokio::task::spawn_blocking(|| updater::check_for_updates(env!("CARGO_PKG_VERSION")))
+            .await
+            .map_err(|e| e.to_string())??;
+    verified_update.set(result.clone());
+    Ok(result)
 }
 
 #[tauri::command]
 async fn download_update(
     app: AppHandle,
-    asset_url: String,
-    asset_name: String,
+    verified_update: tauri::State<'_, updater::VerifiedUpdateState>,
+    asset_url: Option<String>,
+    asset_name: Option<String>,
     expected_sha256: Option<String>,
     checksums_url: Option<String>,
 ) -> Result<updater::DownloadedUpdate, String> {
+    // Keep legacy optional params for caller compatibility, but never trust renderer-supplied URLs/hashes.
+    let _ = (asset_url, asset_name, expected_sha256, checksums_url);
+    let _guard = UpdateDownloadGuard::try_acquire()
+        .ok_or_else(|| "An update download is already in progress.".to_string())?;
+    let verified = match verified_update
+        .get()
+        .filter(|r| r.has_update && r.asset_url.is_some() && r.asset_name.is_some())
+    {
+        Some(cached) => cached,
+        None => {
+            let fresh = tokio::task::spawn_blocking(|| {
+                updater::check_for_updates(env!("CARGO_PKG_VERSION"))
+            })
+            .await
+            .map_err(|e| e.to_string())??;
+            verified_update.set(fresh.clone());
+            fresh
+        }
+    };
+    if !verified.has_update {
+        return Err("No verified update is available to download.".to_string());
+    }
+    let trusted_url = verified
+        .asset_url
+        .ok_or_else(|| "Verified release is missing an asset URL.".to_string())?;
+    let trusted_name = verified
+        .asset_name
+        .ok_or_else(|| "Verified release is missing an asset name.".to_string())?;
     let updates_dir = app
         .path()
         .download_dir()
@@ -979,16 +1080,24 @@ async fn download_update(
         .join("Updates");
     let result = tokio::task::spawn_blocking(move || {
         updater::download_verified_update(
-            &asset_url,
-            &asset_name,
-            expected_sha256.as_deref(),
-            checksums_url.as_deref(),
+            &trusted_url,
+            &trusted_name,
+            verified.expected_sha256.as_deref(),
+            verified.checksums_url.as_deref(),
             &updates_dir,
         )
     })
     .await
     .map_err(|e| e.to_string())??;
-    let _ = app.shell().open(result.path.clone(), None);
+    if !updater::is_allowed_installer_ext(&result.path) {
+        return Err("Refusing to open disallowed update file type.".to_string());
+    }
+    if let Err(err) = app.shell().open(result.path.clone(), None) {
+        return Err(format!(
+            "Update verified and saved to {}, but launching installer failed: {err}",
+            result.path
+        ));
+    }
     Ok(result)
 }
 
@@ -997,40 +1106,21 @@ fn restart_app(app: AppHandle) {
     app.restart();
 }
 
-#[derive(Debug, Clone, serde::Serialize)]
-#[serde(rename_all = "camelCase")]
-struct AudioStatusResponse {
-    supported: bool,
-    muted: bool,
-    user_muted: bool,
-    hidden_muted: bool,
-    volume: f32,
-    peak: f32,
-    active_sessions: u32,
-}
-
 #[tauri::command]
-fn get_audio_status(
+async fn get_audio_status(
     settings_state: tauri::State<'_, settings::SettingsState>,
-) -> AudioStatusResponse {
+) -> Result<audio::AudioStatus, String> {
     #[cfg(windows)]
     {
         let _ = settings_state;
-        let s = audio::get_audio_status();
-        AudioStatusResponse {
-            supported: s.supported,
-            muted: s.muted,
-            user_muted: s.user_muted,
-            hidden_muted: s.hidden_muted,
-            volume: s.volume,
-            peak: s.peak,
-            active_sessions: s.active_sessions,
-        }
+        tokio::task::spawn_blocking(audio::get_audio_status)
+            .await
+            .map_err(|e| e.to_string())
     }
     #[cfg(not(windows))]
     {
         let user_muted = settings_state.get().mute_app_audio;
-        AudioStatusResponse {
+        Ok(audio::AudioStatus {
             supported: false,
             muted: user_muted,
             user_muted,
@@ -1038,13 +1128,13 @@ fn get_audio_status(
             volume: 1.0,
             peak: 0.0,
             active_sessions: 0,
-        }
+        })
     }
 }
 
 #[tauri::command]
 fn open_external_url(app: AppHandle, url: String) -> Result<(), String> {
-    if !is_safe_http_url(&url) {
+    if !downloader::is_safe_http_url(&url) {
         return Err("Only safe HTTP(S) URLs can be opened externally.".to_string());
     }
 
@@ -1053,8 +1143,7 @@ fn open_external_url(app: AppHandle, url: String) -> Result<(), String> {
         .map_err(|error| error.to_string())
 }
 
-#[tauri::command]
-fn prepare_download_folder(app: AppHandle) -> Result<String, String> {
+pub(crate) fn prepare_download_folder(app: AppHandle) -> Result<String, String> {
     let download_dir = app
         .path()
         .download_dir()
@@ -1089,13 +1178,24 @@ pub fn open_downloader_window_internal(
         || slide_index.is_some()
         || clean_slide_hint.is_some()
     {
+        let open_url = clean_url.clone().unwrap_or_default();
+        let open_payload = clean_payload.clone();
         let probe_state = app.state::<downloader::DownloaderProbeState>();
         probe_state.set_pending_open(Some(downloader::PendingDownloadOpen {
-            url: clean_url.unwrap_or_default(),
-            payload_json: clean_payload,
+            url: open_url.clone(),
+            payload_json: open_payload.clone(),
             slide_index,
             slide_hint: clean_slide_hint,
         }));
+        if !open_url.is_empty() || open_payload.is_some() {
+            let entry = probe_state.start_prefetch(open_url.trim().to_string());
+            let app_for_prefetch = app.clone();
+            tauri::async_runtime::spawn(async move {
+                let result =
+                    inspect_instagram_post_core(&app_for_prefetch, open_url, open_payload).await;
+                entry.publish(result);
+            });
+        }
     }
 
     let ig_monitor = app
@@ -1131,12 +1231,13 @@ pub fn open_downloader_window_internal(
         WebviewUrl::App("downloader.html".into()),
     )
     .title("IG-Now Downloader")
+    .decorations(false)
     .inner_size(DOWNLOADER_WINDOW_WIDTH, DOWNLOADER_WINDOW_HEIGHT)
     .min_inner_size(DOWNLOADER_MIN_WIDTH, DOWNLOADER_MIN_HEIGHT)
     .resizable(true)
     .zoom_hotkeys_enabled(false)
     .visible(dl_visible_now)
-    .background_color(Color(17, 19, 24, 255))
+    .background_color(Color(9, 10, 13, 255))
     .build()
     .map_err(|error| error.to_string())?;
     fit_window_to_work_area_on_monitor(
@@ -1196,16 +1297,40 @@ fn merge_cookie_fallback(
     (clean_fallback, None)
 }
 
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+fn is_instagram_cookie_domain(domain: &str) -> bool {
+    let trimmed = domain.trim();
+    let host = trimmed.strip_prefix('.').unwrap_or(trimmed);
+    matches!(
+        host.to_ascii_lowercase().as_str(),
+        "instagram.com" | "www.instagram.com"
+    )
+}
+
 fn instagram_auth_headers(
     app: &AppHandle,
     fallback_cookie: Option<&str>,
 ) -> (Option<String>, Option<String>) {
     let mut pairs = Vec::new();
     if let Some(win) = app.get_webview_window(INSTAGRAM_WINDOW_LABEL) {
-        if let Ok(ig_url) = "https://www.instagram.com/".parse() {
-            if let Ok(cookies) = win.cookies_for_url(ig_url) {
+        #[cfg(target_os = "macos")]
+        {
+            // WKWebView cookies_for_url drops leading-dot .instagram.com cookies on macOS.
+            if let Ok(cookies) = win.cookies() {
                 for cookie in cookies {
-                    pairs.push((cookie.name().to_string(), cookie.value().to_string()));
+                    if is_instagram_cookie_domain(cookie.domain().unwrap_or("")) {
+                        pairs.push((cookie.name().to_string(), cookie.value().to_string()));
+                    }
+                }
+            }
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            if let Ok(ig_url) = "https://www.instagram.com/".parse() {
+                if let Ok(cookies) = win.cookies_for_url(ig_url) {
+                    for cookie in cookies {
+                        pairs.push((cookie.name().to_string(), cookie.value().to_string()));
+                    }
                 }
             }
         }
@@ -1336,24 +1461,17 @@ fn curl_download_to_file(
     cookie_header: Option<&str>,
     target_path: &Path,
 ) -> Result<(), String> {
-    if !is_safe_http_url(url) {
+    if !downloader::is_safe_http_url(url) {
         return Err("Instagram did not provide a downloadable HTTP(S) media URL.".to_string());
     }
     // Windows ships `curl.exe`; macOS/Linux use the system `curl`.
     let curl = if cfg!(windows) { "curl.exe" } else { "curl" };
     let mut cmd = Command::new(curl);
     downloader::apply_no_window(&mut cmd);
+    let send_auth = downloader::is_instagram_app_host(url)
+        && !downloader::build_curl_stdin_headers(cookie_header, None).is_empty();
+    cmd.args(downloader::build_curl_transport_args(send_auth));
     cmd.args([
-        "--fail",
-        "--location",
-        "--proto",
-        "=http,https",
-        "--proto-redir",
-        "=http,https",
-        "--max-redirs",
-        "5",
-        "--silent",
-        "--show-error",
         "--retry",
         "2",
         "--connect-timeout",
@@ -1451,7 +1569,35 @@ pub fn fetch_media_with_fallbacks(
         cookie_header,
         target_path,
     );
-    if primary.is_ok() {
+    if let Ok((_, ref warn)) = primary {
+        let dash_audio_failed = audio_url.is_some()
+            && warn
+                .as_deref()
+                .is_some_and(|w| w.contains("DASH audio muxing failed"));
+        if !dash_audio_failed || fallback_candidates.is_empty() {
+            return primary;
+        }
+        for (alt_url, alt_audio) in fallback_candidates {
+            let alt_target = downloader::unique_temp_media_path_near(target_path, "alt", "mp4");
+            let alt_fb_audio = alt_audio.as_deref().or(fallback_audio_url);
+            if let Ok((alt_path, None)) = fetch_media_to_path(
+                alt_url,
+                media_type,
+                alt_audio.as_deref(),
+                alt_fb_audio,
+                referer,
+                ua,
+                cookie_header,
+                &alt_target,
+            ) {
+                if downloader::replace_file_atomically(&alt_path, target_path).is_ok() {
+                    return Ok((target_path.to_path_buf(), None));
+                }
+                let _ = fs::remove_file(&alt_path);
+            } else {
+                let _ = fs::remove_file(&alt_target);
+            }
+        }
         return primary;
     }
     for (alt_url, alt_audio) in fallback_candidates {
@@ -1505,31 +1651,77 @@ pub fn fetch_media_to_path(
     cookie_header: Option<&str>,
     target_path: &Path,
 ) -> Result<(PathBuf, Option<String>), String> {
-    let clean_audio = audio_url.map(str::trim).filter(|s| is_safe_http_url(s));
+    let clean_audio = audio_url
+        .map(str::trim)
+        .filter(|s| downloader::is_safe_http_url(s));
     let clean_fallback = fallback_audio_url
         .map(str::trim)
-        .filter(|s| is_safe_http_url(s));
+        .filter(|s| downloader::is_safe_http_url(s));
     if media_type.eq_ignore_ascii_case("video") {
         let ffmpeg = downloader::find_ffmpeg_binary();
         if let Some(a_url) = clean_audio {
             if let Some(ref ff) = ffmpeg {
-                let temp_v = downloader::unique_temp_media_path("video", "bin");
+                let temp_v = downloader::unique_temp_media_path_near(target_path, "video", "bin");
                 let temp_a = downloader::unique_temp_media_path("audio", "bin");
-                curl_download_to_file(url, referer, ua, cookie_header, &temp_v)?;
-                validate_or_remove_video_input(&temp_v, true)?;
-                let audio_ok = curl_download_to_file(a_url, referer, ua, cookie_header, &temp_a);
-                let mux_ok = if audio_ok.is_ok() {
-                    downloader::mux_video_audio_ffmpeg(ff, &temp_v, &temp_a, target_path)
+                let (video_res, audio_res) = std::thread::scope(|scope| {
+                    let v_handle = scope
+                        .spawn(|| curl_download_to_file(url, referer, ua, cookie_header, &temp_v));
+                    let a_handle = scope.spawn(|| {
+                        curl_download_to_file(a_url, referer, ua, cookie_header, &temp_a)
+                    });
+                    let v = v_handle
+                        .join()
+                        .unwrap_or_else(|_| Err("Video download thread panicked.".to_string()));
+                    let a = a_handle
+                        .join()
+                        .unwrap_or_else(|_| Err("Audio download thread panicked.".to_string()));
+                    (v, a)
+                });
+                if let Err(err) = video_res {
+                    let _ = fs::remove_file(&temp_v);
+                    let _ = fs::remove_file(&temp_a);
+                    return Err(err);
+                }
+                if let Err(err) = validate_or_remove_video_input(&temp_v, true) {
+                    let _ = fs::remove_file(&temp_a);
+                    return Err(err);
+                }
+                let mut muxed_ok = if audio_res.is_ok() {
+                    downloader::mux_video_audio_ffmpeg(ff, &temp_v, &temp_a, target_path).is_ok()
+                        && validate_or_remove_mp4(target_path).is_ok()
                 } else {
-                    Err("Audio stream download failed".to_string())
+                    false
                 };
                 let _ = fs::remove_file(&temp_a);
-                if mux_ok.is_ok() {
+                if !muxed_ok {
+                    if let Some(fb_url) = clean_fallback.filter(|fb| *fb != a_url) {
+                        let temp_fb = downloader::unique_temp_media_path("fallback-audio", "bin");
+                        if curl_download_to_file(fb_url, referer, ua, cookie_header, &temp_fb)
+                            .is_ok()
+                        {
+                            muxed_ok = downloader::mux_video_audio_ffmpeg(
+                                ff,
+                                &temp_v,
+                                &temp_fb,
+                                target_path,
+                            )
+                            .is_ok()
+                                && validate_or_remove_mp4(target_path).is_ok();
+                        }
+                        let _ = fs::remove_file(&temp_fb);
+                    }
+                }
+                if muxed_ok {
                     let _ = fs::remove_file(&temp_v);
-                    validate_or_remove_mp4(target_path)?;
                     return Ok((target_path.to_path_buf(), None));
                 }
-                let norm_res = downloader::normalize_video_mp4(ff, &temp_v, None, target_path);
+                let norm_res = downloader::normalize_video_mp4_with_streams_owned(
+                    ff,
+                    &temp_v,
+                    None,
+                    target_path,
+                    None,
+                );
                 let _ = fs::remove_file(&temp_v);
                 let warn = norm_res?;
                 validate_or_remove_mp4(target_path)?;
@@ -1552,7 +1744,7 @@ pub fn fetch_media_to_path(
         }
 
         if let Some(ref ff) = ffmpeg {
-            let temp_v = downloader::unique_temp_media_path("video", "bin");
+            let temp_v = downloader::unique_temp_media_path_near(target_path, "video", "bin");
             if let Err(err) = curl_download_to_file(url, referer, ua, cookie_header, &temp_v) {
                 let _ = fs::remove_file(&temp_v);
                 return Err(err);
@@ -1574,7 +1766,7 @@ pub fn fetch_media_to_path(
             } else {
                 None
             };
-            let ensure_res = downloader::normalize_video_mp4_with_streams(
+            let ensure_res = downloader::normalize_video_mp4_with_streams_owned(
                 ff,
                 &temp_v,
                 temp_fb.as_deref(),
@@ -1602,7 +1794,7 @@ pub fn fetch_media_to_path(
             return Err(err);
         }
         validate_or_remove_image(&temp_img)?;
-        let res = downloader::normalize_image_file(
+        let res = downloader::normalize_image_file_owned(
             downloader::find_ffmpeg_binary().as_deref(),
             &temp_img,
             target_path,
@@ -1626,7 +1818,9 @@ pub fn fetch_audio_only_to_path(
 ) -> Result<(), String> {
     let ffmpeg = downloader::find_ffmpeg_binary()
         .ok_or_else(|| "FFmpeg is required to extract Audio Only (.m4a) files.".to_string())?;
-    let clean_audio = audio_url.map(str::trim).filter(|s| is_safe_http_url(s));
+    let clean_audio = audio_url
+        .map(str::trim)
+        .filter(|s| downloader::is_safe_http_url(s));
     if let Some(a_url) = clean_audio {
         let temp_a = downloader::unique_temp_media_path("audio-src", "bin");
         if curl_download_to_file(a_url, referer, ua, cookie_header, &temp_a).is_ok() {
@@ -1674,7 +1868,7 @@ async fn download_media(
     user_agent: Option<String>,
     audio_url: Option<String>,
 ) -> Result<String, String> {
-    if !is_safe_http_url(&url) {
+    if !downloader::is_safe_http_url(&url) {
         return Err("Instagram did not provide a downloadable HTTP(S) media URL.".to_string());
     }
 
@@ -1685,7 +1879,7 @@ async fn download_media(
         file_stem.as_deref(),
     )?;
     let referer = referer
-        .filter(|value| is_safe_http_url(value))
+        .filter(|value| downloader::is_safe_http_url(value))
         .unwrap_or_else(|| "https://www.instagram.com/".to_string());
     let ua = user_agent
         .map(|s| sanitize_header_value(&s))
@@ -1766,7 +1960,8 @@ async fn probe_post_via_instagram_window(
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_nanos())
         .unwrap_or(0);
-    let request_id = format!("probe-{nanos}");
+    let seq = PROBE_SEQ.fetch_add(1, Ordering::Relaxed);
+    let request_id = format!("probe-{nanos}-{seq}");
     let (tx, rx) = tokio::sync::oneshot::channel();
     probe_state.register_probe(request_id.clone(), tx);
     let _guard = ProbeCancelGuard {
@@ -1782,7 +1977,7 @@ async fn probe_post_via_instagram_window(
     if ig_win.eval(&script).is_err() {
         return None;
     }
-    let waited = tokio::time::timeout(std::time::Duration::from_secs(15), rx).await;
+    let waited = tokio::time::timeout(std::time::Duration::from_secs(9), rx).await;
     if let Ok(Ok(raw_payload)) = waited {
         return downloader::extract_post_from_json_text(&raw_payload, shortcode, has_ffmpeg)
             .or_else(|| downloader::extract_post_from_html(&raw_payload, shortcode, has_ffmpeg));
@@ -1797,6 +1992,32 @@ async fn inspect_instagram_post(
     url: String,
     seed_payload_json: Option<String>,
 ) -> Result<downloader::InspectedPost, String> {
+    let clean_input = url.trim().to_string();
+    if let Some(mut entry) = probe_state.take_prefetch_for(&clean_input) {
+        let prefetched = entry.wait(std::time::Duration::from_secs(16)).await;
+        if let Some(Ok(post)) = prefetched {
+            let shortcode = downloader::shortcode_from_url(&clean_input);
+            let missing_video = crate::media_detect::is_video_route_url(Some(&clean_input))
+                && !post.items.iter().any(|i| i.kind == "video");
+            if is_complete_inspected_post(&post, shortcode.as_deref()) && !missing_video {
+                return Ok(post);
+            }
+            let fallback = inspect_instagram_post_core(&app, url, seed_payload_json).await;
+            return Ok(match fallback {
+                Ok(fresh) => downloader::pick_richer_inspected_post(fresh, post),
+                Err(_) => post,
+            });
+        }
+    }
+    inspect_instagram_post_core(&app, url, seed_payload_json).await
+}
+
+async fn inspect_instagram_post_core(
+    app: &AppHandle,
+    url: String,
+    seed_payload_json: Option<String>,
+) -> Result<downloader::InspectedPost, String> {
+    let probe_state = app.state::<downloader::DownloaderProbeState>();
     let clean_input = url.trim().to_string();
     let shortcode = downloader::shortcode_from_url(&clean_input);
     let has_ffmpeg = downloader::find_ffmpeg_binary().is_some();
@@ -1823,17 +2044,27 @@ async fn inspect_instagram_post(
 
     let seed_post = seed_post.map(|(_, post)| post);
 
-    let (cookie_header, csrf_token) = instagram_auth_headers(&app, None);
+    let (cookie_header, csrf_token) = instagram_auth_headers(app, None);
     let input_for_http = clean_input.clone();
+    struct CancelOnDrop(Arc<AtomicBool>);
+    impl Drop for CancelOnDrop {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::Release);
+        }
+    }
+    let cancel_http = Arc::new(AtomicBool::new(false));
+    let _cancel_guard = CancelOnDrop(Arc::clone(&cancel_http));
+    let cancel_for_http = Arc::clone(&cancel_http);
     let mut http_handle = tokio::task::spawn_blocking(move || {
-        downloader::inspect_via_http_cascade(
+        downloader::inspect_via_http_cascade_cancellable(
             &input_for_http,
             cookie_header.as_deref(),
             csrf_token.as_deref(),
+            &cancel_for_http,
         )
     });
     let probe_fut = probe_post_via_instagram_window(
-        &app,
+        app,
         &probe_state,
         &clean_input,
         shortcode.as_deref(),
@@ -1844,7 +2075,10 @@ async fn inspect_instagram_post(
     tokio::select! {
         probe_res = &mut probe_fut => {
             if let Some(probed) = probe_res {
-                if is_complete_inspected_post(&probed, shortcode.as_deref()) {
+                let missing_video = crate::media_detect::is_video_route_url(Some(&clean_input))
+                    && !probed.items.iter().any(|i| i.kind == "video");
+                if is_complete_inspected_post(&probed, shortcode.as_deref()) && !missing_video {
+                    cancel_http.store(true, Ordering::Release);
                     return Ok(match seed_post {
                         Some(seed) => downloader::pick_richer_inspected_post(probed, seed),
                         None => probed,
@@ -1882,7 +2116,12 @@ async fn inspect_instagram_post(
                     Some(seed) => downloader::pick_richer_inspected_post(post, seed),
                     None => post,
                 };
-                if best.username.is_empty() && best.items.len() <= 1 {
+                let missing_video = crate::media_detect::is_video_route_url(Some(&clean_input))
+                    && !best.items.iter().any(|i| i.kind == "video");
+                if !is_complete_inspected_post(&best, shortcode.as_deref())
+                    || missing_video
+                    || best.caption.trim().is_empty()
+                {
                     if let Some(probed) = probe_fut.await {
                         best = downloader::pick_richer_inspected_post(best, probed);
                     }
@@ -1900,6 +2139,31 @@ async fn inspect_instagram_post(
     }
 }
 
+pub fn save_caption_file_core(
+    base_dir: &Path,
+    post: downloader::InspectedPost,
+    custom_caption: Option<String>,
+    subfolder: Option<&str>,
+    file_stem: Option<&str>,
+) -> Result<String, String> {
+    let mut final_post = post;
+    if let Some(cap) = custom_caption {
+        final_post.caption = cap;
+    }
+    let stem = file_stem
+        .filter(|s| !s.trim().is_empty())
+        .map(str::to_string)
+        .unwrap_or_else(|| {
+            downloader::build_source_filename_stem(
+                &final_post.username,
+                &final_post.taken_at,
+                &final_post.shortcode,
+            )
+        });
+    let doc = downloader::format_caption_document(&final_post);
+    save_media_bytes_core(base_dir, doc.into_bytes(), "text", subfolder, Some(&stem))
+}
+
 #[tauri::command]
 async fn save_caption_file(
     app: AppHandle,
@@ -1908,43 +2172,125 @@ async fn save_caption_file(
     subfolder: Option<String>,
     file_stem: Option<String>,
 ) -> Result<String, String> {
-    let mut final_post = post;
-    if let Some(cap) = custom_caption {
-        final_post.caption = cap;
-    }
-    let stem = file_stem.unwrap_or_else(|| {
-        downloader::build_source_filename_stem(
-            &final_post.username,
-            &final_post.taken_at,
-            &final_post.shortcode,
+    let base_dir = app
+        .path()
+        .download_dir()
+        .map_err(|error| error.to_string())?
+        .join("IG-Now");
+    tokio::task::spawn_blocking(move || {
+        save_caption_file_core(
+            &base_dir,
+            post,
+            custom_caption,
+            subfolder.as_deref(),
+            file_stem.as_deref(),
         )
-    });
-    let doc = downloader::format_caption_document(&final_post);
-    save_media_bytes(
-        app,
-        doc.into_bytes(),
-        "text".to_string(),
-        subfolder,
-        Some(stem),
-    )
+    })
     .await
+    .map_err(|error| error.to_string())?
 }
 
-#[tauri::command]
-async fn download_post_selection(
-    app: AppHandle,
+fn finalize_bundle_outcome(
+    mut indexed_results: Vec<(usize, Result<(PathBuf, Option<String>), String>)>,
+    caption_path: Option<String>,
+    metadata_path: Option<String>,
+    subfolder: String,
+) -> Result<downloader::DownloadOutcome, String> {
+    indexed_results.sort_by_key(|(idx, _)| *idx);
+    let mut saved_paths = Vec::new();
+    let mut first_warning = None;
+    let mut failed_slides = Vec::new();
+    for (idx, res) in indexed_results {
+        match res {
+            Ok((final_path, warn_opt)) => {
+                saved_paths.push(final_path.to_string_lossy().into_owned());
+                if first_warning.is_none() {
+                    first_warning = warn_opt;
+                }
+            }
+            Err(err) => {
+                failed_slides.push(idx + 1);
+                if first_warning.is_none() {
+                    first_warning = Some(err);
+                }
+            }
+        }
+    }
+    if !failed_slides.is_empty() {
+        let slide_list: String = failed_slides
+            .iter()
+            .map(|n| n.to_string())
+            .collect::<Vec<_>>()
+            .join(", ");
+        let detail = first_warning.take().unwrap_or_default();
+        first_warning = Some(if detail.is_empty() {
+            format!("Slides [{slide_list}] could not be downloaded.")
+        } else {
+            format!("Slides [{slide_list}] failed ({detail}).")
+        });
+    }
+
+    if saved_paths.is_empty() {
+        return Err(first_warning.unwrap_or_else(|| "Post download failed.".to_string()));
+    }
+
+    Ok(downloader::DownloadOutcome {
+        saved_paths,
+        caption_path,
+        metadata_path,
+        subfolder: Some(subfolder),
+        warning: first_warning,
+    })
+}
+
+fn target_path_in_base_dir(
+    base_dir: &Path,
+    media_type: &str,
+    subfolder: Option<&str>,
+    file_stem: Option<&str>,
+) -> Result<PathBuf, String> {
+    let timestamp = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_err(|error| error.to_string())?
+        .as_millis();
+    let target = build_target_path(
+        base_dir.to_path_buf(),
+        media_type,
+        subfolder,
+        file_stem,
+        timestamp,
+    );
+    if let Some(parent) = target.parent() {
+        fs::create_dir_all(parent).map_err(|error| error.to_string())?;
+    }
+    Ok(target)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn download_post_selection_core<F>(
+    base_dir: PathBuf,
     post: downloader::InspectedPost,
     item_index: usize,
     format_id: Option<String>,
     mode: String,
     custom_caption: Option<String>,
-) -> Result<downloader::DownloadOutcome, String> {
+    cookie_header: Option<String>,
+    user_agent: &str,
+    mut on_progress: F,
+) -> Result<downloader::DownloadOutcome, String>
+where
+    F: FnMut(usize, usize),
+{
     let mut final_post = post;
     if let Some(cap) = custom_caption {
         final_post.caption = cap;
     }
     if mode.eq_ignore_ascii_case("caption") {
-        let cap_path = save_caption_file(app, final_post, None, None, None).await?;
+        let cap_path = tokio::task::spawn_blocking(move || {
+            save_caption_file_core(&base_dir, final_post, None, None, None)
+        })
+        .await
+        .map_err(|e| e.to_string())??;
         return Ok(downloader::DownloadOutcome {
             saved_paths: Vec::new(),
             caption_path: Some(cap_path),
@@ -1958,19 +2304,27 @@ async fn download_post_selection(
         return Err("No downloadable video or image items found for this post.".to_string());
     }
 
-    let referer = if is_safe_http_url(&final_post.post_url) {
+    let referer = if downloader::is_safe_http_url(&final_post.post_url) {
         final_post.post_url.clone()
     } else {
         "https://www.instagram.com/".to_string()
     };
-    let ua = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36".to_string();
-    let (cookie_header, _) = instagram_auth_headers(&app, None);
+    let ua = sanitize_header_value(user_agent);
+    let ua = if ua.is_empty() {
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36".to_string()
+    } else {
+        ua
+    };
 
     if mode.eq_ignore_ascii_case("audio") {
+        let resolved_idx = if item_index < final_post.items.len() {
+            item_index
+        } else {
+            0
+        };
         let item = final_post
             .items
-            .get(item_index)
-            .or_else(|| final_post.items.first())
+            .get(resolved_idx)
             .ok_or_else(|| "Selected media item not found.".to_string())?;
         if !item.kind.eq_ignore_ascii_case("video") {
             return Err("Audio Only (.m4a) is only available for video or Reel items.".to_string());
@@ -1989,10 +2343,10 @@ async fn download_post_selection(
             &final_post.username,
             &final_post.taken_at,
             &final_post.shortcode,
-            item.index,
+            resolved_idx,
             final_post.items.len(),
         );
-        let target_path = media_target_path(&app, "audio", None, Some(&stem))?;
+        let target_path = target_path_in_base_dir(&base_dir, "audio", None, Some(&stem))?;
         let target_str = target_path.to_string_lossy().into_owned();
         tokio::task::spawn_blocking(move || {
             fetch_audio_only_to_path(
@@ -2017,10 +2371,14 @@ async fn download_post_selection(
     }
 
     if mode.eq_ignore_ascii_case("single") {
+        let resolved_idx = if item_index < final_post.items.len() {
+            item_index
+        } else {
+            0
+        };
         let item = final_post
             .items
-            .get(item_index)
-            .or_else(|| final_post.items.first())
+            .get(resolved_idx)
             .ok_or_else(|| "Selected media item not found.".to_string())?;
         let chosen = format_id
             .as_deref()
@@ -2032,10 +2390,10 @@ async fn download_post_selection(
             &final_post.username,
             &final_post.taken_at,
             &final_post.shortcode,
-            item.index,
+            resolved_idx,
             final_post.items.len(),
         );
-        let target_path = media_target_path(&app, &item.kind, None, Some(&stem))?;
+        let target_path = target_path_in_base_dir(&base_dir, &item.kind, None, Some(&stem))?;
         let video_url = chosen.video_url.clone();
         let audio_url = chosen.audio_url.clone();
         let fallback_audio = select_fallback_audio(&item.formats, audio_url.as_deref());
@@ -2074,32 +2432,34 @@ async fn download_post_selection(
     let subfolder = post_stem.clone();
 
     let item_count = final_post.items.len();
+    let work_items: Vec<(usize, &downloader::MediaItemSpec, &downloader::VideoFormat)> = final_post
+        .items
+        .iter()
+        .enumerate()
+        .filter_map(|(idx, item)| {
+            let chosen = if idx == item_index {
+                format_id
+                    .as_deref()
+                    .and_then(|id| item.formats.iter().find(|f| f.id == id))
+                    .or_else(|| item.formats.first())
+            } else {
+                item.formats.first()
+            }?;
+            Some((idx, item, chosen))
+        })
+        .collect();
+    if work_items.is_empty() {
+        return Err("No downloadable video or image items found for this post.".to_string());
+    }
+    let total_work = work_items.len();
     let mut indexed_results: Vec<(usize, Result<(PathBuf, Option<String>), String>)> =
-        Vec::with_capacity(item_count);
+        Vec::with_capacity(total_work);
     let mut join_set = tokio::task::JoinSet::new();
-    let emit_progress = |completed: usize| {
-        if let Some(dl_win) = app.get_webview_window(DOWNLOADER_WINDOW_LABEL) {
-            let _ = dl_win.emit(
-                "downloader-progress",
-                serde_json::json!({ "completed": completed, "total": item_count }),
-            );
-        }
-    };
 
-    for (idx, item) in final_post.items.iter().enumerate() {
-        let chosen = if idx == item_index {
-            format_id
-                .as_deref()
-                .and_then(|id| item.formats.iter().find(|f| f.id == id))
-                .or_else(|| item.formats.first())
-        } else {
-            item.formats.first()
-        };
-        let Some(fmt) = chosen else {
-            continue;
-        };
+    for (idx, item, fmt) in work_items {
         let stem = carousel_slide_stem(&post_stem, idx, item_count);
-        let target_path = media_target_path(&app, &item.kind, Some(&subfolder), Some(&stem))?;
+        let target_path =
+            target_path_in_base_dir(&base_dir, &item.kind, Some(&subfolder), Some(&stem))?;
         let v_url = fmt.video_url.clone();
         let a_url = fmt.audio_url.clone();
         let fb_audio = select_fallback_audio(&item.formats, a_url.as_deref());
@@ -2112,7 +2472,7 @@ async fn download_post_selection(
         while join_set.len() >= 6 {
             if let Some(joined) = join_set.join_next().await {
                 indexed_results.push(joined.map_err(|e| e.to_string())?);
-                emit_progress(indexed_results.len());
+                on_progress(indexed_results.len(), total_work);
             }
         }
 
@@ -2134,77 +2494,158 @@ async fn download_post_selection(
 
     while let Some(joined) = join_set.join_next().await {
         indexed_results.push(joined.map_err(|e| e.to_string())?);
-        emit_progress(indexed_results.len());
+        on_progress(indexed_results.len(), total_work);
     }
 
-    indexed_results.sort_by_key(|(idx, _)| *idx);
-    let mut saved_paths = Vec::new();
-    let mut first_warning = None;
-    let mut failed_slides = Vec::new();
-    for (idx, res) in indexed_results {
-        match res {
-            Ok((final_path, warn_opt)) => {
-                saved_paths.push(final_path.to_string_lossy().into_owned());
-                if first_warning.is_none() {
-                    first_warning = warn_opt;
-                }
-            }
-            Err(err) => {
-                failed_slides.push(idx + 1);
-                if first_warning.is_none() {
-                    first_warning = Some(err);
-                }
-            }
-        }
-    }
-    if !failed_slides.is_empty() {
-        let slide_list: String = failed_slides
-            .iter()
-            .map(|n| n.to_string())
-            .collect::<Vec<_>>()
-            .join(", ");
-        let detail = first_warning.take().unwrap_or_default();
-        first_warning = Some(if detail.is_empty() {
-            format!("Slides [{slide_list}] could not be downloaded.")
-        } else {
-            format!("Slides [{slide_list}] failed ({detail}).")
-        });
-    }
-
-    let caption_path = save_caption_file(
-        app.clone(),
-        final_post.clone(),
-        None,
-        Some(subfolder.clone()),
-        Some("caption".to_string()),
-    )
-    .await
-    .ok();
-
-    let metadata_path = match downloader::build_metadata_json(&final_post) {
-        Ok(meta_json) => save_media_bytes(
-            app,
-            meta_json.into_bytes(),
-            "json".to_string(),
-            Some(subfolder.clone()),
-            Some("metadata".to_string()),
-        )
+    let any_media_saved = indexed_results.iter().any(|(_, res)| res.is_ok());
+    let (caption_path, metadata_path) = if any_media_saved {
+        let sub_cap = subfolder.clone();
+        let base_cap = base_dir.clone();
+        let post_cap = final_post.clone();
+        let cap = tokio::task::spawn_blocking(move || {
+            save_caption_file_core(&base_cap, post_cap, None, Some(&sub_cap), Some("caption"))
+        })
         .await
-        .ok(),
-        Err(_) => None,
+        .ok()
+        .and_then(|r| r.ok());
+        let meta = match downloader::build_metadata_json(&final_post) {
+            Ok(meta_json) => {
+                let sub_meta = subfolder.clone();
+                tokio::task::spawn_blocking(move || {
+                    save_media_bytes_core(
+                        &base_dir,
+                        meta_json.into_bytes(),
+                        "json",
+                        Some(&sub_meta),
+                        Some("metadata"),
+                    )
+                })
+                .await
+                .ok()
+                .and_then(|r| r.ok())
+            }
+            Err(_) => None,
+        };
+        (cap, meta)
+    } else {
+        (None, None)
     };
 
-    if saved_paths.is_empty() && caption_path.is_none() {
-        return Err(first_warning.unwrap_or_else(|| "Post download failed.".to_string()));
-    }
+    finalize_bundle_outcome(indexed_results, caption_path, metadata_path, subfolder)
+}
 
-    Ok(downloader::DownloadOutcome {
-        saved_paths,
-        caption_path,
-        metadata_path,
-        subfolder: Some(subfolder),
-        warning: first_warning,
-    })
+#[tauri::command]
+async fn download_post_selection(
+    app: AppHandle,
+    post: downloader::InspectedPost,
+    item_index: usize,
+    format_id: Option<String>,
+    mode: String,
+    custom_caption: Option<String>,
+) -> Result<downloader::DownloadOutcome, String> {
+    let base_dir = app
+        .path()
+        .download_dir()
+        .map_err(|error| error.to_string())?
+        .join("IG-Now");
+    let (cookie_header, _) = instagram_auth_headers(&app, None);
+    let ua = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36";
+    let app_progress = app.clone();
+    download_post_selection_core(
+        base_dir,
+        post,
+        item_index,
+        format_id,
+        mode,
+        custom_caption,
+        cookie_header,
+        ua,
+        move |completed, total| {
+            if let Some(dl_win) = app_progress.get_webview_window(DOWNLOADER_WINDOW_LABEL) {
+                let _ = dl_win.emit(
+                    "downloader-progress",
+                    serde_json::json!({ "completed": completed, "total": total }),
+                );
+            }
+        },
+    )
+    .await
+}
+
+pub fn save_media_bytes_core(
+    base_dir: &Path,
+    data: Vec<u8>,
+    media_type: &str,
+    subfolder: Option<&str>,
+    file_stem: Option<&str>,
+) -> Result<String, String> {
+    if data.is_empty() {
+        return Err("Instagram returned an empty media response.".to_string());
+    }
+    let target_path = target_path_in_base_dir(base_dir, media_type, subfolder, file_stem)?;
+    if media_type.eq_ignore_ascii_case("video") {
+        let ffmpeg = downloader::find_ffmpeg_binary();
+        if !downloader::is_valid_download_video_header(&data, ffmpeg.is_some()) {
+            return Err(
+                "The downloaded video was only a media fragment, not a complete MP4.".to_string(),
+            );
+        }
+        let temp_path = downloader::unique_temp_media_path_near(&target_path, "vbytes", "bin");
+        if let Err(err) = fs::write(&temp_path, data) {
+            let _ = fs::remove_file(&temp_path);
+            return Err(err.to_string());
+        }
+        let res = if let Some(ref ff) = ffmpeg {
+            downloader::normalize_video_mp4_with_streams_owned(
+                ff,
+                &temp_path,
+                None,
+                &target_path,
+                None,
+            )
+            .map(|_| ())
+        } else {
+            downloader::replace_file_atomically(&temp_path, &target_path)
+        };
+        let _ = fs::remove_file(&temp_path);
+        res?;
+        validate_or_remove_mp4(&target_path)?;
+        return Ok(target_path.to_string_lossy().into_owned());
+    }
+    if media_type.eq_ignore_ascii_case("image") {
+        if !downloader::is_valid_image_header(&data) {
+            return Err(
+                "Instagram returned a non-image response (expired link or login page).".to_string(),
+            );
+        }
+        let temp_path = downloader::unique_temp_media_path_near(&target_path, "ibytes", "tmp");
+        if let Err(err) = fs::write(&temp_path, data) {
+            let _ = fs::remove_file(&temp_path);
+            return Err(err.to_string());
+        }
+        let res = downloader::normalize_image_file_owned(
+            downloader::find_ffmpeg_binary().as_deref(),
+            &temp_path,
+            &target_path,
+        );
+        let _ = fs::remove_file(&temp_path);
+        let final_path = res?;
+        return Ok(final_path.to_string_lossy().into_owned());
+    }
+    let temp_path = downloader::unique_temp_media_path_near(&target_path, "bytes", "tmp");
+    if let Err(err) = fs::write(&temp_path, data) {
+        let _ = fs::remove_file(&temp_path);
+        return Err(err.to_string());
+    }
+    let res = downloader::replace_file_atomically(&temp_path, &target_path);
+    let _ = fs::remove_file(&temp_path);
+    res?;
+    let metadata = fs::metadata(&target_path).map_err(|error| error.to_string())?;
+    if metadata.len() == 0 {
+        let _ = fs::remove_file(&target_path);
+        return Err("The saved media file was empty.".to_string());
+    }
+    Ok(target_path.to_string_lossy().into_owned())
 }
 
 #[tauri::command]
@@ -2215,71 +2656,75 @@ async fn save_media_bytes(
     subfolder: Option<String>,
     file_stem: Option<String>,
 ) -> Result<String, String> {
-    if data.is_empty() {
-        return Err("Instagram returned an empty media response.".to_string());
-    }
-
-    let target_path = media_target_path(
-        &app,
-        &media_type,
-        subfolder.as_deref(),
-        file_stem.as_deref(),
-    )?;
-    tokio::task::spawn_blocking(move || -> Result<String, String> {
-        if media_type.eq_ignore_ascii_case("video") {
-            let ffmpeg = downloader::find_ffmpeg_binary();
-            if !downloader::is_valid_download_video_header(&data, ffmpeg.is_some()) {
-                return Err(
-                    "The downloaded video was only a media fragment, not a complete MP4."
-                        .to_string(),
-                );
-            }
-            let temp_path = downloader::unique_temp_media_path_near(&target_path, "vbytes", "bin");
-            if let Err(err) = fs::write(&temp_path, data) {
-                let _ = fs::remove_file(&temp_path);
-                return Err(err.to_string());
-            }
-            let res = if let Some(ref ff) = ffmpeg {
-                downloader::normalize_video_mp4(ff, &temp_path, None, &target_path).map(|_| ())
-            } else {
-                downloader::replace_file_atomically(&temp_path, &target_path)
-            };
-            let _ = fs::remove_file(&temp_path);
-            res?;
-            validate_or_remove_mp4(&target_path)?;
-            return Ok(target_path.to_string_lossy().into_owned());
-        }
-        if media_type.eq_ignore_ascii_case("image") {
-            if !downloader::is_valid_image_header(&data) {
-                return Err(
-                    "Instagram returned a non-image response (expired link or login page)."
-                        .to_string(),
-                );
-            }
-            let temp_path = downloader::unique_temp_media_path_near(&target_path, "ibytes", "tmp");
-            if let Err(err) = fs::write(&temp_path, data) {
-                let _ = fs::remove_file(&temp_path);
-                return Err(err.to_string());
-            }
-            let res = downloader::normalize_image_file(
-                downloader::find_ffmpeg_binary().as_deref(),
-                &temp_path,
-                &target_path,
-            );
-            let _ = fs::remove_file(&temp_path);
-            let final_path = res?;
-            return Ok(final_path.to_string_lossy().into_owned());
-        }
-        fs::write(&target_path, data).map_err(|error| error.to_string())?;
-        let metadata = fs::metadata(&target_path).map_err(|error| error.to_string())?;
-        if metadata.len() == 0 {
-            let _ = fs::remove_file(&target_path);
-            return Err("The saved media file was empty.".to_string());
-        }
-        Ok(target_path.to_string_lossy().into_owned())
+    let base_dir = app
+        .path()
+        .download_dir()
+        .map_err(|error| error.to_string())?
+        .join("IG-Now");
+    tokio::task::spawn_blocking(move || {
+        save_media_bytes_core(
+            &base_dir,
+            data,
+            &media_type,
+            subfolder.as_deref(),
+            file_stem.as_deref(),
+        )
     })
     .await
     .map_err(|error| error.to_string())?
+}
+
+fn spawn_startup_auto_update_check(app: AppHandle) {
+    std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_secs(6));
+        loop {
+            let Some(settings_state) = app.try_state::<settings::SettingsState>() else {
+                break;
+            };
+            let current = settings_state.get();
+            if !current.auto_check_updates {
+                std::thread::sleep(std::time::Duration::from_secs(86_400));
+                continue;
+            }
+            let now_sec = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.as_secs())
+                .unwrap_or(0);
+            let elapsed = now_sec.saturating_sub(current.last_update_check_at);
+            if elapsed >= 86_400 {
+                if let Ok(res) = updater::check_for_updates(env!("CARGO_PKG_VERSION")) {
+                    if let Some(verified) = app.try_state::<updater::VerifiedUpdateState>() {
+                        verified.set(res.clone());
+                    }
+                    if let Ok(dir) = app.path().app_data_dir() {
+                        let _ = settings_state.update_with(
+                            settings::SettingsPatch {
+                                last_update_check_at: Some(now_sec),
+                                ..Default::default()
+                            },
+                            |candidate| settings::save_settings(&dir, candidate),
+                        );
+                    }
+                    if res.has_update {
+                        if let Some(win) = app.get_webview_window(INSTAGRAM_WINDOW_LABEL) {
+                            let msg = format!(
+                                "IG-Now v{} is available. Open Settings to update.",
+                                res.latest_version
+                            );
+                            if let Ok(msg_json) = serde_json::to_string(&msg) {
+                                let _ = win.eval(&format!(
+                                    "if (window.showToast) window.showToast({msg_json});"
+                                ));
+                            }
+                        }
+                    }
+                }
+                std::thread::sleep(std::time::Duration::from_secs(86_400));
+            } else {
+                std::thread::sleep(std::time::Duration::from_secs((86_400 - elapsed).max(60)));
+            }
+        }
+    });
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
@@ -2289,6 +2734,7 @@ pub fn run() {
         .manage(notifications::MessageNotifications::default())
         .manage(downloader::DownloaderProbeState::default())
         .manage(settings::SettingsState::default())
+        .manage(updater::VerifiedUpdateState::default())
         .manage(zoom::ZoomState::default())
         .plugin(tauri_plugin_shell::init())
         // Launch-on-startup support; the app reads the `--minimized` argument
@@ -2299,9 +2745,7 @@ pub fn run() {
         ))
         .invoke_handler(tauri::generate_handler![
             notifications::report_dm_unread,
-            notifications::test_message_notification,
             open_external_url,
-            prepare_download_folder,
             open_downloads_folder,
             download_media,
             save_media_bytes,
@@ -2312,7 +2756,6 @@ pub fn run() {
             download_post_selection,
             save_caption_file,
             adjust_zoom,
-            get_settings,
             update_settings,
             window_control,
             check_for_updates,
@@ -2331,6 +2774,8 @@ pub fn run() {
             if let Err(error) = launch_instagram_internal(app.handle(), start_minimized) {
                 eprintln!("[IG-Now] Failed to launch Instagram: {error}");
             }
+
+            spawn_startup_auto_update_check(app.handle().clone());
 
             Ok(())
         })
@@ -2607,8 +3052,8 @@ mod download_tests {
         assert_eq!(fhd.outer_x, 1920 + 158);
         assert_eq!(fhd.outer_y, 0);
 
-        assert_eq!(super::DOWNLOADER_WINDOW_WIDTH, 765.0);
-        assert_eq!(super::DOWNLOADER_WINDOW_HEIGHT, 885.0);
+        assert_eq!(super::DOWNLOADER_WINDOW_WIDTH, 1040.0);
+        assert_eq!(super::DOWNLOADER_WINDOW_HEIGHT, 720.0);
         let dl = super::compute_centered_work_area_frame(
             0,
             0,
@@ -2622,10 +3067,10 @@ mod download_tests {
             super::DOWNLOADER_MIN_WIDTH,
             super::DOWNLOADER_MIN_HEIGHT,
         );
-        assert_eq!(dl.target_width, 765.0);
-        assert_eq!(dl.target_height, 885.0);
-        assert_eq!(dl.outer_x, 889);
-        assert_eq!(dl.outer_y, 234);
+        assert_eq!(dl.target_width, 1040.0);
+        assert_eq!(dl.target_height, 720.0);
+        assert_eq!(dl.outer_x, 752);
+        assert_eq!(dl.outer_y, 316);
 
         // Secondary left monitor at negative origin (-1920, 0) and 125% DPI scaling (1536x825 work area):
         let scaled_dl = super::compute_centered_work_area_frame(
@@ -2641,16 +3086,16 @@ mod download_tests {
             super::DOWNLOADER_MIN_WIDTH,
             super::DOWNLOADER_MIN_HEIGHT,
         );
-        assert_eq!(scaled_dl.target_width, 765.0);
+        assert_eq!(scaled_dl.target_width, 1040.0);
         assert!(
-            scaled_dl.target_height < 800.0 && scaled_dl.target_height >= 620.0,
-            "125% scaled 1080p work area must clamp Downloader height cleanly: {}",
+            scaled_dl.target_height <= 720.0 && scaled_dl.target_height >= 600.0,
+            "125% scaled 1080p work area must fit Studio Deck Downloader cleanly: {}",
             scaled_dl.target_height
         );
         let expected_dl_x =
-            -1920 + ((1920.0 - ((765.0 * 1.25_f64).round() + 20.0)) / 2.0).floor() as i32;
+            -1920 + ((1920.0 - ((1040.0 * 1.25_f64).round() + 20.0)) / 2.0).floor() as i32;
         assert_eq!(scaled_dl.outer_x, expected_dl_x);
-        assert_eq!(scaled_dl.outer_y, 0);
+        assert_eq!(scaled_dl.outer_y, 41);
     }
 
     #[test]
@@ -2659,6 +3104,7 @@ mod download_tests {
             index: 0,
             kind: "video".to_string(),
             thumbnail_url: None,
+            output_filename_preview: String::new(),
             formats: vec![
                 super::downloader::VideoFormat {
                     id: "dash-0".to_string(),
@@ -2855,6 +3301,52 @@ mod download_tests {
                     .contains("@media (prefers-reduced-motion:reduce){#' + ID + ',#' + ID + '_card,#' + ID + ' .ignow-ab-btn,#' + ID + ' .ignow-ab-ver{transition:none!important;}}")
                 || super::tray::ABOUT_JS.contains(".ignow-ab-ver{transition:none"),
             "tray::ABOUT_JS prefers-reduced-motion must cover .ignow-ab-ver"
+        );
+    }
+
+    #[test]
+    fn bundle_returns_error_when_all_media_items_fail_even_if_caption_saved() {
+        let res = super::finalize_bundle_outcome(
+            vec![
+                (0, Err("network error".to_string())),
+                (1, Err("403 forbidden".to_string())),
+            ],
+            Some("C:\\Downloads\\IG-Now\\post\\caption.txt".to_string()),
+            Some("C:\\Downloads\\IG-Now\\post\\metadata.json".to_string()),
+            "post".to_string(),
+        );
+        assert!(
+            res.is_err(),
+            "bundle must return Err when zero media files were saved even if caption.txt succeeded"
+        );
+    }
+
+    #[test]
+    fn instagram_cookie_domain_matches_dot_prefixed_and_www_hosts() {
+        assert!(super::is_instagram_cookie_domain(".instagram.com"));
+        assert!(super::is_instagram_cookie_domain("instagram.com"));
+        assert!(super::is_instagram_cookie_domain("www.instagram.com"));
+        assert!(super::is_instagram_cookie_domain(".www.instagram.com"));
+        assert!(super::is_instagram_cookie_domain("INSTAGRAM.COM"));
+        assert!(!super::is_instagram_cookie_domain("evil-instagram.com"));
+        assert!(!super::is_instagram_cookie_domain("instagram.com.evil.com"));
+        assert!(!super::is_instagram_cookie_domain("sub.instagram.com"));
+        assert!(!super::is_instagram_cookie_domain(""));
+    }
+
+    #[test]
+    fn download_update_guard_rejects_concurrent_reentry_and_releases_on_drop() {
+        let first = super::UpdateDownloadGuard::try_acquire();
+        assert!(first.is_some(), "first acquisition must succeed");
+        assert!(
+            super::UpdateDownloadGuard::try_acquire().is_none(),
+            "concurrent acquisition must be rejected while guard is held"
+        );
+        drop(first);
+        let second = super::UpdateDownloadGuard::try_acquire();
+        assert!(
+            second.is_some(),
+            "acquisition must succeed again after guard is dropped"
         );
     }
 }

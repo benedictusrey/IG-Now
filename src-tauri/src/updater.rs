@@ -51,30 +51,144 @@ pub struct DownloadedUpdate {
     pub verified: bool,
 }
 
-fn parse_semver_parts(raw: &str) -> (u64, u64, u64) {
+#[derive(Default)]
+pub struct VerifiedUpdateState(pub std::sync::Mutex<Option<UpdateCheckResult>>);
+
+impl VerifiedUpdateState {
+    pub fn set(&self, result: UpdateCheckResult) {
+        if let Ok(mut guard) = self.0.lock() {
+            *guard = Some(result);
+        }
+    }
+
+    pub fn get(&self) -> Option<UpdateCheckResult> {
+        self.0.lock().ok().and_then(|g| g.clone())
+    }
+}
+
+fn parse_semver(raw: &str) -> ((u64, u64, u64), Option<String>) {
     let trimmed = raw.trim().trim_start_matches(['v', 'V']);
-    let core = trimmed.split(['-', '+']).next().unwrap_or(trimmed);
+    let without_build = trimmed.split('+').next().unwrap_or(trimmed);
+    let (core, pre) = match without_build.split_once('-') {
+        Some((c, p)) if !p.is_empty() => (c, Some(p.to_string())),
+        Some((c, _)) => (c, None),
+        None => (without_build, None),
+    };
     let mut parts = core.split('.').map(|p| p.parse::<u64>().unwrap_or(0));
     (
-        parts.next().unwrap_or(0),
-        parts.next().unwrap_or(0),
-        parts.next().unwrap_or(0),
+        (
+            parts.next().unwrap_or(0),
+            parts.next().unwrap_or(0),
+            parts.next().unwrap_or(0),
+        ),
+        pre,
     )
 }
 
+fn compare_prerelease(a: &str, b: &str) -> Ordering {
+    let mut ia = a.split('.');
+    let mut ib = b.split('.');
+    loop {
+        match (ia.next(), ib.next()) {
+            (None, None) => return Ordering::Equal,
+            (None, Some(_)) => return Ordering::Less,
+            (Some(_), None) => return Ordering::Greater,
+            (Some(pa), Some(pb)) => {
+                let ord = match (pa.parse::<u64>(), pb.parse::<u64>()) {
+                    (Ok(na), Ok(nb)) => na.cmp(&nb),
+                    (Ok(_), Err(_)) => Ordering::Less,
+                    (Err(_), Ok(_)) => Ordering::Greater,
+                    (Err(_), Err(_)) => pa.cmp(pb),
+                };
+                if ord != Ordering::Equal {
+                    return ord;
+                }
+            }
+        }
+    }
+}
+
 pub fn compare_semver(current: &str, candidate: &str) -> Ordering {
-    parse_semver_parts(current).cmp(&parse_semver_parts(candidate))
+    let (cur_core, cur_pre) = parse_semver(current);
+    let (cand_core, cand_pre) = parse_semver(candidate);
+    match cur_core.cmp(&cand_core) {
+        Ordering::Equal => match (cur_pre.as_deref(), cand_pre.as_deref()) {
+            (None, None) => Ordering::Equal,
+            (Some(_), None) => Ordering::Less,
+            (None, Some(_)) => Ordering::Greater,
+            (Some(a), Some(b)) => compare_prerelease(a, b),
+        },
+        other => other,
+    }
+}
+
+pub fn is_newer_version(current: &str, candidate: &str) -> bool {
+    compare_semver(current, candidate) == Ordering::Less
+}
+
+pub fn is_allowed_installer_ext(name: &str) -> bool {
+    let trimmed = name.trim();
+    let lower = trimmed.to_ascii_lowercase();
+    [".exe", ".msi", ".dmg", ".appimage", ".deb"]
+        .iter()
+        .any(|ext| lower.ends_with(ext) && lower.len() > ext.len())
 }
 
 pub fn is_allowed_update_url(raw: &str) -> bool {
-    let lower = raw.trim().to_ascii_lowercase();
-    if lower.contains(['\r', '\n', ' ']) {
+    if raw.is_empty()
+        || raw.chars().any(char::is_control)
+        || raw.chars().any(char::is_whitespace)
+        || raw.contains('\\')
+    {
         return false;
     }
-    lower.starts_with("https://github.com/benedictusrey/ig-now/releases/")
-        || lower.starts_with("https://api.github.com/repos/benedictusrey/ig-now/releases/")
-        || lower.starts_with("https://objects.githubusercontent.com/")
-        || lower.starts_with("https://release-assets.githubusercontent.com/")
+    let Ok(parsed) = tauri::Url::parse(raw) else {
+        return false;
+    };
+    if parsed.scheme() != "https"
+        || !parsed.username().is_empty()
+        || parsed.password().is_some()
+        || parsed.port().is_some()
+    {
+        return false;
+    }
+    let Some(after_scheme) = raw.split_once("://").map(|(_, rest)| rest) else {
+        return false;
+    };
+    let raw_path = after_scheme
+        .split_once('/')
+        .map(|(_, p)| p)
+        .unwrap_or("")
+        .split(['?', '#'])
+        .next()
+        .unwrap_or("");
+    let raw_path_lower = raw_path.to_ascii_lowercase();
+    let has_traversal = raw_path_lower.contains("%2f")
+        || raw_path_lower.contains("%5c")
+        || raw_path_lower
+            .split('/')
+            .any(|s| matches!(s, ".." | "%2e%2e" | "%2e." | ".%2e"))
+        || parsed.path().split('/').any(|s| s == "..");
+    if has_traversal {
+        return false;
+    }
+    let Some(host) = parsed.host_str().map(|h| h.to_ascii_lowercase()) else {
+        return false;
+    };
+    let path_lower = parsed.path().to_ascii_lowercase();
+    match host.as_str() {
+        "github.com" => {
+            path_lower.starts_with("/benedictusrey/ig-now/releases/download/")
+                || path_lower.starts_with("/benedictusrey/ig-now/releases/tag/")
+                || path_lower == "/benedictusrey/ig-now/releases/latest"
+        }
+        "api.github.com" => path_lower.starts_with("/repos/benedictusrey/ig-now/releases/"),
+        // Scoped to IG-Now's GitHub production release asset ID to block other repos.
+        "release-assets.githubusercontent.com" => {
+            path_lower.starts_with("/github-production-release-asset/1323524194/")
+        }
+        _ => false,
+    }
 }
 
 pub fn current_platform_key() -> &'static str {
@@ -87,39 +201,53 @@ pub fn current_platform_key() -> &'static str {
     }
 }
 
+pub fn select_release_asset_for<'a>(
+    assets: &'a [ReleaseAsset],
+    platform: &str,
+    is_arm64: bool,
+) -> Option<&'a ReleaseAsset> {
+    let suffixes: &[&str] = match (platform, is_arm64) {
+        ("windows", true) => &[
+            "_arm64-setup.exe",
+            "_arm64_en-US.msi",
+            "_x64-setup.exe",
+            "_x64_en-US.msi",
+        ],
+        ("windows", false) => &["_x64-setup.exe", "_x64_en-US.msi"],
+        ("macos", true) => &["_universal.dmg", "_aarch64.dmg", "_arm64.dmg"],
+        ("macos", false) => &["_universal.dmg", "_x64.dmg"],
+        ("linux", true) => &["_aarch64.AppImage", "_arm64.AppImage", "_arm64.deb"],
+        ("linux", false) => &["_amd64.AppImage", "_amd64.deb"],
+        _ => return None,
+    };
+    suffixes.iter().find_map(|suffix| {
+        assets
+            .iter()
+            .find(|a| is_allowed_installer_ext(&a.name) && a.name.ends_with(suffix))
+    })
+}
+
 pub fn select_release_asset<'a>(
     assets: &'a [ReleaseAsset],
     platform: &str,
 ) -> Option<&'a ReleaseAsset> {
-    let match_primary = |name: &str| match platform {
-        "windows" => name.ends_with("_x64-setup.exe"),
-        "macos" => name.ends_with("_universal.dmg"),
-        "linux" => name.ends_with("_amd64.AppImage"),
-        _ => false,
-    };
-    let match_fallback = |name: &str| match platform {
-        "windows" => name.ends_with("_x64_en-US.msi"),
-        "linux" => name.ends_with("_amd64.deb"),
-        _ => false,
-    };
-    assets
-        .iter()
-        .find(|a| match_primary(&a.name))
-        .or_else(|| assets.iter().find(|a| match_fallback(&a.name)))
+    select_release_asset_for(assets, platform, cfg!(target_arch = "aarch64"))
 }
 
 pub fn parse_checksum_for_asset(manifest: &str, asset_name: &str) -> Option<String> {
     let target = asset_name.trim();
     for line in manifest.lines() {
         let trimmed = line.trim();
-        if trimmed.is_empty() {
+        if trimmed.is_empty() || trimmed.starts_with('#') {
             continue;
         }
         let mut parts = trimmed.split_whitespace();
-        let hash = parts.next()?;
-        let name = parts.next()?;
-        let clean_name = name.trim_start_matches('*');
-        if clean_name == target && hash.len() == 64 && hash.bytes().all(|b| b.is_ascii_hexdigit()) {
+        let (Some(hash), Some(raw_name)) = (parts.next(), parts.next()) else {
+            continue;
+        };
+        let clean_name = raw_name.trim_start_matches('*');
+        let base_name = clean_name.rsplit(['/', '\\']).next().unwrap_or(clean_name);
+        if base_name == target && hash.len() == 64 && hash.bytes().all(|b| b.is_ascii_hexdigit()) {
             return Some(hash.to_ascii_lowercase());
         }
     }
@@ -203,7 +331,7 @@ pub fn parse_release_json(
         .map(|a| a.browser_download_url.clone());
 
     let latest_version = latest_tag.trim().trim_start_matches(['v', 'V']).to_string();
-    let has_update = compare_semver(current_version, &latest_version) == Ordering::Less;
+    let has_update = is_newer_version(current_version, &latest_version);
 
     Ok(UpdateCheckResult {
         current_version: current_version.trim_start_matches(['v', 'V']).to_string(),
@@ -229,6 +357,7 @@ fn curl_fetch_text(url: &str, max_time_secs: u32) -> Result<String, String> {
     let output = cmd
         .args([
             "--fail",
+            "--globoff",
             "--location",
             "--proto",
             "=https",
@@ -267,6 +396,7 @@ fn curl_download_file(url: &str, target: &Path) -> Result<(), String> {
     let output = cmd
         .args([
             "--fail",
+            "--globoff",
             "--location",
             "--proto",
             "=https",
@@ -312,6 +442,20 @@ pub fn check_for_updates(current_version: &str) -> Result<UpdateCheckResult, Str
     Ok(result)
 }
 
+fn safe_update_file_name(asset_name: &str) -> Option<&str> {
+    Path::new(asset_name)
+        .file_name()
+        .and_then(|n| n.to_str())
+        .filter(|n| {
+            !n.is_empty()
+                && !n.contains("..")
+                && !n.contains(['/', '\\', ':'])
+                && !n.chars().any(char::is_control)
+                && *n == asset_name
+                && is_allowed_installer_ext(n)
+        })
+}
+
 pub fn download_verified_update(
     asset_url: &str,
     asset_name: &str,
@@ -319,11 +463,8 @@ pub fn download_verified_update(
     checksums_url: Option<&str>,
     updates_dir: &Path,
 ) -> Result<DownloadedUpdate, String> {
-    let safe_name = Path::new(asset_name)
-        .file_name()
-        .and_then(|n| n.to_str())
-        .filter(|n| !n.is_empty() && !n.contains(".."))
-        .ok_or_else(|| "Invalid update file name.".to_string())?;
+    let safe_name = safe_update_file_name(asset_name)
+        .ok_or_else(|| "Invalid or disallowed update file name.".to_string())?;
     if !is_allowed_update_url(asset_url) {
         return Err("Blocked disallowed update download URL.".to_string());
     }
@@ -344,8 +485,8 @@ pub fn download_verified_update(
 
     fs::create_dir_all(updates_dir).map_err(|e| e.to_string())?;
     let target: PathBuf = updates_dir.join(safe_name);
-    let tmp: PathBuf = updates_dir.join(format!("{safe_name}.download"));
-    let _ = fs::remove_file(&tmp);
+    let tmp: PathBuf =
+        crate::downloader::unique_temp_media_path_near(&target, "update", "download");
 
     curl_download_file(asset_url, &tmp)?;
     let actual = match sha256_file_hex(&tmp) {
@@ -363,7 +504,7 @@ pub fn download_verified_update(
     }
     crate::downloader::replace_file_atomically(&tmp, &target)?;
     #[cfg(unix)]
-    if safe_name.ends_with(".AppImage") {
+    if safe_name.to_ascii_lowercase().ends_with(".appimage") {
         use std::os::unix::fs::PermissionsExt;
         if let Ok(meta) = fs::metadata(&target) {
             let mut perms = meta.permissions();
@@ -576,10 +717,85 @@ mod tests {
             Some("ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad")
         );
 
-        let linux = parse_release_json(sample, "2.5.5", "linux").expect("parsed linux");
+        let mac = parse_release_json(sample, "2.5.5", "macos").expect("parsed macos");
         assert_eq!(
-            linux.asset_name.as_deref(),
+            mac.asset_name.as_deref(),
+            Some("IG-Now_2.5.6_universal.dmg")
+        );
+
+        let x64_only_assets = vec![
+            ReleaseAsset {
+                name: "IG-Now_2.5.6_x64-setup.exe".to_string(),
+                browser_download_url: "https://github.com/benedictusrey/IG-Now/releases/download/v2.5.6/IG-Now_2.5.6_x64-setup.exe".to_string(),
+                size: 100,
+                digest: None,
+            },
+            ReleaseAsset {
+                name: "IG-Now_2.5.6_universal.dmg".to_string(),
+                browser_download_url: "https://github.com/benedictusrey/IG-Now/releases/download/v2.5.6/IG-Now_2.5.6_universal.dmg".to_string(),
+                size: 200,
+                digest: None,
+            },
+            ReleaseAsset {
+                name: "IG-Now_2.5.6_amd64.AppImage".to_string(),
+                browser_download_url: "https://github.com/benedictusrey/IG-Now/releases/download/v2.5.6/IG-Now_2.5.6_amd64.AppImage".to_string(),
+                size: 300,
+                digest: None,
+            },
+        ];
+        assert_eq!(
+            select_release_asset_for(&x64_only_assets, "windows", false).map(|a| a.name.as_str()),
+            Some("IG-Now_2.5.6_x64-setup.exe")
+        );
+        assert_eq!(
+            select_release_asset_for(&x64_only_assets, "windows", true).map(|a| a.name.as_str()),
+            Some("IG-Now_2.5.6_x64-setup.exe"),
+            "Windows ARM64 must fall back to x64 installer when no ARM64 asset is published"
+        );
+        assert_eq!(
+            select_release_asset_for(&x64_only_assets, "linux", false).map(|a| a.name.as_str()),
             Some("IG-Now_2.5.6_amd64.AppImage")
+        );
+        assert_eq!(
+            select_release_asset_for(&x64_only_assets, "linux", true).map(|a| a.name.as_str()),
+            None
+        );
+        assert_eq!(
+            select_release_asset_for(&x64_only_assets, "macos", false).map(|a| a.name.as_str()),
+            Some("IG-Now_2.5.6_universal.dmg")
+        );
+        assert_eq!(
+            select_release_asset_for(&x64_only_assets, "macos", true).map(|a| a.name.as_str()),
+            Some("IG-Now_2.5.6_universal.dmg")
+        );
+
+        let arm_assets = vec![
+            ReleaseAsset {
+                name: "IG-Now_2.5.6_x64-setup.exe".to_string(),
+                browser_download_url: "https://github.com/benedictusrey/IG-Now/releases/download/v2.5.6/IG-Now_2.5.6_x64-setup.exe".to_string(),
+                size: 100,
+                digest: None,
+            },
+            ReleaseAsset {
+                name: "IG-Now_2.5.6_arm64-setup.exe".to_string(),
+                browser_download_url: "https://github.com/benedictusrey/IG-Now/releases/download/v2.5.6/IG-Now_2.5.6_arm64-setup.exe".to_string(),
+                size: 110,
+                digest: None,
+            },
+            ReleaseAsset {
+                name: "IG-Now_2.5.6_aarch64.AppImage".to_string(),
+                browser_download_url: "https://github.com/benedictusrey/IG-Now/releases/download/v2.5.6/IG-Now_2.5.6_aarch64.AppImage".to_string(),
+                size: 310,
+                digest: None,
+            },
+        ];
+        assert_eq!(
+            select_release_asset_for(&arm_assets, "windows", true).map(|a| a.name.as_str()),
+            Some("IG-Now_2.5.6_arm64-setup.exe")
+        );
+        assert_eq!(
+            select_release_asset_for(&arm_assets, "linux", true).map(|a| a.name.as_str()),
+            Some("IG-Now_2.5.6_aarch64.AppImage")
         );
 
         let manifest = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad  IG-Now_2.5.6_amd64.AppImage\n";
@@ -587,5 +803,126 @@ mod tests {
             parse_checksum_for_asset(manifest, "IG-Now_2.5.6_amd64.AppImage").as_deref(),
             Some("ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad")
         );
+    }
+
+    #[test]
+    fn sha256_matches_nist_multi_block_vectors() {
+        let cases: &[(&[u8], &str)] = &[
+            (
+                &[b'a'; 55],
+                "9f4390f8d30c2dd92ec9f095b65e2b9ae9b0a925a5258e241c9f1e910f734318",
+            ),
+            (
+                b"abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq",
+                "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1",
+            ),
+            (
+                &[b'a'; 64],
+                "ffe054fe7ae0cb6dc65c3af9b61d5209f439851db43d0ba5997337df154668eb",
+            ),
+            (
+                &[b'a'; 128],
+                "6836cf13bac400e9105071cd6af47084dfacad4e5e302c94bfed24e013afb73e",
+            ),
+        ];
+        for (input, expected) in cases {
+            assert_eq!(sha256_hex(input), *expected);
+            for chunk_size in [1usize, 7, 13, 31] {
+                let mut hasher = Sha256::new();
+                for chunk in input.chunks(chunk_size) {
+                    hasher.update(chunk);
+                }
+                assert_eq!(hasher.finalize_hex(), *expected);
+            }
+        }
+    }
+
+    #[test]
+    fn parse_checksum_skips_comments_blank_lines_and_path_prefixes() {
+        let hash = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
+        let manifest = format!("# comment\n\n{hash}  ./IG-Now_2.5.7_x64-setup.exe\n");
+        assert_eq!(
+            parse_checksum_for_asset(&manifest, "IG-Now_2.5.7_x64-setup.exe").as_deref(),
+            Some(hash)
+        );
+        let single_token = format!("orphan\n{hash} *dist/IG-Now_2.5.7_x64-setup.exe\n");
+        assert_eq!(
+            parse_checksum_for_asset(&single_token, "IG-Now_2.5.7_x64-setup.exe").as_deref(),
+            Some(hash)
+        );
+    }
+
+    #[test]
+    fn semver_compares_prerelease_lower_than_stable() {
+        assert!(is_newer_version("2.5.7-rc.1", "2.5.7"));
+        assert!(!is_newer_version("2.5.7", "2.5.7-rc.1"));
+        assert!(is_newer_version("2.5.7-alpha.2", "2.5.7-alpha.10"));
+        assert!(is_newer_version("2.5.7-alpha.1", "2.5.7-beta.1"));
+        assert!(!is_newer_version("2.5.7+build.1", "2.5.7+build.2"));
+    }
+
+    #[test]
+    fn allowed_update_url_rejects_traversal_and_arbitrary_github_objects() {
+        assert!(!is_allowed_update_url(
+            "https://github.com/benedictusrey/ig-now/releases/../../../evil/repo/x.exe"
+        ));
+        assert!(!is_allowed_update_url(
+            "https://github.com/benedictusrey/ig-now/releases/download/v2.5.7/%2e%2e/x.exe"
+        ));
+        assert!(!is_allowed_update_url(
+            "https://user:pass@github.com/benedictusrey/IG-Now/releases/download/v2.5.7/IG-Now_2.5.7_x64-setup.exe"
+        ));
+        assert!(!is_allowed_update_url(
+            "https://github.com/benedictusrey/IG-Now/releases/download/v2.5.7/IG-Now_2.5.7_x64-setup.exe\t"
+        ));
+        assert!(!is_allowed_update_url(
+            " https://github.com/benedictusrey/IG-Now/releases/download/v2.5.7/IG-Now_2.5.7_x64-setup.exe"
+        ));
+        assert!(!is_allowed_update_url(
+            "https://github.com/benedictusrey/IG-Now/releases/download/v2.5.7/IG-Now_2.5.7_x64-setup.exe "
+        ));
+        assert!(!is_allowed_update_url(
+            "https://github.com/benedictusrey/ig-now/releases/download/v2.5.7/..%2Fevil.exe"
+        ));
+        assert!(!is_allowed_update_url(
+            "https://github.com/benedictusrey/ig-now/releases/download/v2.5.7/..%5Cevil.exe"
+        ));
+        assert!(!is_allowed_update_url(
+            "https://objects.githubusercontent.com/evil"
+        ));
+        assert!(!is_allowed_update_url(
+            "https://release-assets.githubusercontent.com/github-production-release-asset/999999/evil"
+        ));
+        assert!(is_allowed_update_url(
+            "https://github.com/benedictusrey/IG-Now/releases/download/v2.5.7/IG-Now_2.5.7_x64-setup.exe"
+        ));
+    }
+
+    #[test]
+    fn safe_update_file_name_rejects_separators_colons_and_control_chars() {
+        assert_eq!(
+            safe_update_file_name("IG-Now_2.5.7_x64-setup.exe"),
+            Some("IG-Now_2.5.7_x64-setup.exe")
+        );
+        assert!(safe_update_file_name("../evil.exe").is_none());
+        assert!(safe_update_file_name("dir/evil.exe").is_none());
+        assert!(safe_update_file_name(r"dir\evil.exe").is_none());
+        assert!(safe_update_file_name("C:evil.exe").is_none());
+        assert!(safe_update_file_name("evil:stream.exe").is_none());
+        assert!(safe_update_file_name("evil\n.exe").is_none());
+        assert!(safe_update_file_name("evil\0.exe").is_none());
+    }
+
+    #[test]
+    fn allowed_installer_ext_rejects_scripts() {
+        assert!(!is_allowed_installer_ext("payload.bat"));
+        assert!(!is_allowed_installer_ext("run.vbs"));
+        assert!(!is_allowed_installer_ext("dropper.ps1"));
+        assert!(!is_allowed_installer_ext(".exe"));
+        assert!(is_allowed_installer_ext("IG-Now_2.5.7_x64-setup.exe"));
+        assert!(is_allowed_installer_ext("IG-Now_2.5.7_x64_en-US.msi"));
+        assert!(is_allowed_installer_ext("IG-Now_2.5.7_universal.dmg"));
+        assert!(is_allowed_installer_ext("IG-Now_2.5.7_amd64.AppImage"));
+        assert!(is_allowed_installer_ext("IG-Now_2.5.7_amd64.deb"));
     }
 }

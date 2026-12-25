@@ -4,6 +4,20 @@ All notable changes to **IG-Now** are documented here. The format follows [Keep 
 
 ---
 
+## [2.5.7] - 2026-12-25
+
+### Added
+- **Sunset Darkroom Studio Redesign (`frontend/downloader.html`, `frontend/downloader.js`, `frontend/instagram-tools.js`, `src-tauri/src/tray.rs`):** Redesigned the Downloader workbench (`1040 × 720` borderless window with custom minimize/maximize/close controls, auto-inspect on launch, clamped pan/zoom preview, dynamic PNG/WEBP/GIF format labels, and keyboard shortcuts overlay), Settings modal, and About dialog, with borderless title bar enabled by default.
+- **Left Sidebar Refresh Button & Unified Smart Refresh (`frontend/instagram-tools.js`, `src-tauri/src/tray.rs`, `electron-linux/main.js`):** Added a native-styled Refresh button above Downloader across expanded, compact, dark, light, and floating layouts, unifying Sidebar, `F5` / `Ctrl+R` / `Cmd+R`, and Tray **Refresh page** through `window.__ignowRefresh` (in-place refresh on `/`, `/explore/`, `/reels/`; history- and audio-preserving reload on `/reel/<id>/`, profiles, Following, and DMs; unsent-draft warning guard).
+
+### Changed & Optimized
+- **Rust Single-Source-of-Truth Consolidation (`src-tauri/`, `electron-linux/`):** Consolidated About modal generation, zoom, DM unread tracking, settings, probe parsing, media/caption saving, and post bundle downloads into the concurrent Tokio `ig-now-backend` RPC engine; added cooperative HTTP cascade cancellation, concurrent DASH video+audio downloads, and single-pass UTF-8-safe URL unescaping.
+- **Smaller Embedded Bundle & Hybrid Release CI (`.github/workflows/release.yml`, `tests/frontend/`):** Removed ~491 KB from the embedded Tauri bundle by relocating tests and unused assets out of `frontend/`, and updated CI to run macOS Universal builds by default while running `--all-targets` Rust tests.
+
+### Fixed
+- **macOS 11+ Parity (`src-tauri/`, `frontend/instagram-tools.js`):** Fixed WKWebView `.instagram.com` auth cookie filtering, `Option+Arrow` word editing inside text inputs, macOS 11+ `minimumSystemVersion` (`WKWebView.setPageZoom:`), runtime borderless restart handling, and Apple Silicon CI asset selection.
+- **Windows, Linux & Frontend Reliability (`src-tauri/`, `electron-linux/`, `frontend/`):** Fixed Windows `--minimized` Core Audio state locking, concurrent update download race, updater host allowlist (`github.com` and `release-assets.githubusercontent.com`), Electron-for-Linux live Settings propagation and AppImage `restart_app`, modal `z-index` stacking below borderless controls, DM unread observer reconnection, and Note Clip `fetch`/XHR commit reliability.
+
 ## [2.5.6] - 2026-12-24
 
 ### Added

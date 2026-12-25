@@ -1,6 +1,6 @@
 const test = require("node:test");
 const assert = require("node:assert/strict");
-const { safeUrl, extractLinks, parsePayload, badgeCount } = require("./direct-messages.js");
+const { safeUrl, extractLinks, parsePayload, badgeCount } = require("../../frontend/direct-messages.js");
 const payload = (thread, text, url) => ({ thread_id: thread, items: [{ item_id: "m1", xma: {
   title_text: text, cta_buttons: [{ cta_type: "xma_web_url", title: "Open", action_url: url }]
 } }] });

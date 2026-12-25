@@ -4,8 +4,8 @@ const fs = require("node:fs");
 const path = require("node:path");
 const { JSDOM } = require("jsdom");
 
-const htmlPath = path.join(__dirname, "downloader.html");
-const scriptPath = path.join(__dirname, "downloader.js");
+const htmlPath = path.join(__dirname, "../../frontend", "downloader.html");
+const scriptPath = path.join(__dirname, "../../frontend", "downloader.js");
 
 const SAMPLE_POST = {
   shortcode: "C9xTokyoNight",
@@ -516,9 +516,9 @@ test("mixed 1-photo + 1-video carousel uses singular counts, updates slide statu
     );
 
     const htmlSource = fs.readFileSync(htmlPath, "utf8");
-    assert.match(htmlSource, /\.workbench-app\s*\{[^}]*height:\s*100vh;[^}]*overflow:\s*hidden;/);
+    assert.match(htmlSource, /\.studio-shell\s*\{[^}]*height:\s*100dvh;[^}]*overflow:\s*hidden;/);
     assert.match(htmlSource, /textarea\s*\{[^}]*overflow-y:\s*auto;/);
-    assert.match(htmlSource, /\.preview-box\s*\{[^}]*flex:\s*1\s+1\s+228px;/);
+    assert.match(htmlSource, /\.preview-box\s*\{[^}]*flex:\s*1\s+1\s+0;/);
     assert.match(htmlSource, /\.slide-strip\s*\{[^}]*justify-content:\s*safe center;/);
   } finally {
     f.win.close();
@@ -676,7 +676,8 @@ test("20-slide mixed photo+video carousel renders thumbnail strip, honors initia
     const audioBtn = win.document.getElementById("download-audio-btn");
     const statusBox = win.document.getElementById("status-box");
 
-    assert(summary.textContent.includes("20 items") && summary.textContent.includes("18 photos") && summary.textContent.includes("2 videos"), summary.textContent);
+    assert(summary.textContent.includes("20 items"), summary.textContent);
+    assert(statusBox.textContent.includes("18 photos") && statusBox.textContent.includes("2 videos"), statusBox.textContent);
     assert.equal(slideSelect.value, "11", "must open directly on hinted slide 12");
     assert.equal(selectedLabel.textContent, "Download Slide 12 (.jpg)");
     assert.equal(audioBtn.hidden, false, "mixed carousel keeps Audio Only visible");
@@ -699,7 +700,7 @@ test("20-slide mixed photo+video carousel renders thumbnail strip, honors initia
     win.document.getElementById("download-bundle-btn").click();
     await new Promise(r => setTimeout(r, 15));
     assert.equal(inspectBtn.disabled, true);
-    assert.equal(inspectBtn.textContent, "Inspect Link", "download busy state must not rename Inspect Link button to Inspecting...");
+    assert.equal(inspectBtn.textContent, "Inspect", "download busy state must not rename Inspect button to Inspecting...");
     assert.equal(postSection.getAttribute("aria-busy"), "true");
     assert(progressListener, "must subscribe to downloader-progress events");
     progressListener({ payload: { completed: 8, total: 20 } });
@@ -777,8 +778,8 @@ test("uses Cmd hints on macOS and avoids hardcoded .jpg in single-image in-fligh
 });
 
 test("Downloader handles bare D/+/A/- and Ctrl/Cmd + =/+/-/0 zoom shortcuts without hijacking inputs or Ctrl+A", async () => {
-  const html = fs.readFileSync(path.join(__dirname, "downloader.html"), "utf8");
-  const script = fs.readFileSync(path.join(__dirname, "downloader.js"), "utf8");
+  const html = fs.readFileSync(path.join(__dirname, "../../frontend", "downloader.html"), "utf8");
+  const script = fs.readFileSync(path.join(__dirname, "../../frontend", "downloader.js"), "utf8");
   const dom = new JSDOM(html, { runScripts: "outside-only", url: "file:///downloader.html" });
   const win = dom.window;
   const actions = [];
@@ -822,8 +823,8 @@ test("Downloader handles bare D/+/A/- and Ctrl/Cmd + =/+/-/0 zoom shortcuts with
 });
 
 test("Downloader preview badge reflects detected PNG/WEBP/GIF image extensions", async () => {
-  const html = fs.readFileSync(path.join(__dirname, "downloader.html"), "utf8");
-  const script = fs.readFileSync(path.join(__dirname, "downloader.js"), "utf8");
+  const html = fs.readFileSync(path.join(__dirname, "../../frontend", "downloader.html"), "utf8");
+  const script = fs.readFileSync(path.join(__dirname, "../../frontend", "downloader.js"), "utf8");
   const dom = new JSDOM(html, { runScripts: "outside-only", url: "file:///downloader.html" });
   const win = dom.window;
   const pngPost = {
@@ -854,6 +855,407 @@ test("Downloader preview badge reflects detected PNG/WEBP/GIF image extensions",
     win.eval(script);
     await new Promise(r => setTimeout(r, 40));
     assert.equal(win.document.getElementById("preview-tag").textContent, "PNG");
+  } finally {
+    win.close();
+  }
+});
+
+test("Downloader v2.5.7 design system avoids middle dots, em dashes, transition:all, and syncs status footer tone", async () => {
+  const html = fs.readFileSync(htmlPath, "utf8");
+  const script = fs.readFileSync(scriptPath, "utf8");
+  assert.equal(html.includes("&middot;"), false, "no middle-dot meta entities");
+  assert.equal(html.replace(/\/\*[\s\S]*?\*\//g, "").includes("\u00b7"), false, "no middle dots outside CSS stamp comments");
+  assert.equal(script.includes("\u00b7"), false, "no middle dots in js");
+  assert.equal(script.includes("\u2022"), false, "no bullet separators in js");
+  assert.equal(script.includes("\u2014"), false, "no em dashes in js");
+  assert.equal(/transition\s*:\s*all\b/i.test(html), false, "never transition: all");
+  assert.equal(html.includes(".engine-status::before"), false, "no decorative status dot");
+  assert.match(html, /html,\s*body\s*\{[^}]*overflow-x:\s*clip;/, "overflow-x: clip on html, body");
+  assert.match(html, /prefers-reduced-motion:\s*reduce/, "reduced-motion fallback required");
+  assert.match(html, /cubic-bezier\(0\.23,\s*1,\s*0\.32,\s*1\)/, "shared ease-out curve required");
+
+  const f = setupDownloaderDom({ url: SAMPLE_POST.postUrl, payloadJson: JSON.stringify(SAMPLE_POST) });
+  try {
+    await new Promise(r => setTimeout(r, 40));
+    assert.equal(f.win.document.getElementById("status-footer").getAttribute("data-tone"), "info");
+    assert.equal(f.win.document.getElementById("engine-badge").textContent, "FFmpeg AAC");
+    assert.equal(f.win.document.getElementById("preview-tag").textContent, "1/2 | MP4 AAC");
+    assert.equal(f.win.document.getElementById("preview-tag").getAttribute("data-kind"), "video");
+    assert.equal(f.win.document.querySelectorAll("#post-summary .meta-chip").length, 4);
+    assert.equal(f.win.document.getElementById("studio-shell").getAttribute("data-loaded"), "1");
+  } finally {
+    f.dom.window.close();
+  }
+});
+
+test("Downloader borderless window controls, stale-state clearing on switch, and determinate progress bar", async () => {
+  const html = fs.readFileSync(htmlPath, "utf8");
+  const script = fs.readFileSync(scriptPath, "utf8");
+  const dom = new JSDOM(html, {
+    url: "https://tauri.localhost/downloader.html",
+    runScripts: "outside-only"
+  });
+  const win = dom.window;
+  const actions = [];
+  let isMax = false;
+  let progressListener = null;
+  let releaseSecond = null;
+  let inspectCallCount = 0;
+  win.__TAURI__ = {
+    event: {
+      listen: async (name, cb) => {
+        if (name === "downloader-progress") progressListener = cb;
+        return () => {};
+      }
+    },
+    core: {
+      invoke: async (cmd, args) => {
+        if (cmd === "window_control") {
+          actions.push(args.action);
+          if (args.action === "toggle_maximize") isMax = !isMax;
+          return { maximized: isMax };
+        }
+        if (cmd === "take_pending_downloader_context") return null;
+        if (cmd === "inspect_instagram_post") {
+          inspectCallCount += 1;
+          if (inspectCallCount === 2) {
+            await new Promise(resolve => { releaseSecond = resolve; });
+            return { ...SAMPLE_POST, shortcode: "SecondPost", postUrl: "https://www.instagram.com/p/SecondPost/" };
+          }
+          return SAMPLE_POST;
+        }
+        if (cmd === "download_post_selection") {
+          await new Promise(resolve => { releaseSecond = resolve; });
+          return { savedPaths: ["a.mp4"], captionPath: null, metadataPath: null, subfolder: null, warning: null };
+        }
+        return null;
+      }
+    }
+  };
+  try {
+    win.eval(script);
+    await new Promise(r => setTimeout(r, 20));
+    const maxBtn = win.document.getElementById("win-max-btn");
+    win.document.getElementById("win-min-btn").click();
+    maxBtn.click();
+    await new Promise(r => setTimeout(r, 15));
+    assert.equal(maxBtn.dataset.maximized, "true");
+    assert.equal(maxBtn.getAttribute("aria-label"), "Restore window");
+    win.document.getElementById("win-close-btn").click();
+    assert.ok(actions.includes("minimize") && actions.includes("toggle_maximize") && actions.includes("close"));
+
+    // Load first post, then switch to second URL -> stale thumbnail/caption must clear immediately
+    const urlInput = win.document.getElementById("url-input");
+    urlInput.value = SAMPLE_POST.postUrl;
+    win.document.getElementById("inspect-btn").click();
+    await new Promise(r => setTimeout(r, 25));
+    assert.ok(win.document.getElementById("preview-thumb"), "first post thumbnail mounted");
+
+    urlInput.value = "https://www.instagram.com/p/SecondPost/";
+    win.document.getElementById("inspect-btn").click();
+    await new Promise(r => setTimeout(r, 10));
+    assert.equal(win.document.getElementById("preview-thumb"), null, "stale thumbnail must clear on post switch");
+    assert.equal(win.document.getElementById("caption-input").value, "", "stale caption must clear on post switch");
+    releaseSecond();
+    await new Promise(r => setTimeout(r, 25));
+
+    // Real determinate progress bar transform updates during bundle download
+    win.document.getElementById("download-bundle-btn").click();
+    await new Promise(r => setTimeout(r, 15));
+    progressListener({ payload: { completed: 3, total: 4 } });
+    assert.equal(win.document.getElementById("status-footer").getAttribute("data-progress"), "determinate");
+    assert.equal(win.document.getElementById("progress-track").hidden, false);
+    assert.equal(win.document.getElementById("progress-track").getAttribute("aria-valuenow"), "75");
+    assert.equal(win.document.getElementById("status-progress-fill").style.transform, "scaleX(0.750)");
+    releaseSecond();
+    await new Promise(r => setTimeout(r, 20));
+    assert.equal(win.document.getElementById("status-footer").getAttribute("data-progress"), null);
+    assert.equal(win.document.getElementById("progress-track").hidden, true);
+  } finally {
+    win.close();
+  }
+});
+
+test("Studio Deck adds format preset pills, preview zoom bar, shortcuts modal, and drag-drop URL", async () => {
+  const f = setupDownloaderDom({
+    url: SAMPLE_POST.postUrl,
+    payloadJson: JSON.stringify(SAMPLE_POST)
+  });
+  const doc = f.win.document;
+  try {
+    await new Promise(r => setTimeout(r, 40));
+
+    // Format presets synced bidirectionally with #format-select
+    const presets = doc.querySelectorAll("#format-presets .preset-chip");
+    assert.equal(presets.length, 2);
+    assert.equal(doc.getElementById("pickers-grid").getAttribute("data-presets"), "1");
+    presets[1].click();
+    assert.equal(doc.getElementById("format-select").value, "prog-0");
+    assert.equal(presets[1].getAttribute("aria-pressed"), "true");
+    assert.equal(presets[0].getAttribute("aria-pressed"), "false");
+
+    // Preview zoom bar appears when thumbnail is present and responds to +/-/Fit
+    const zoomBar = doc.getElementById("preview-zoom-bar");
+    assert.equal(zoomBar.hidden, false);
+    doc.getElementById("preview-zoom-in-btn").click();
+    assert.equal(doc.getElementById("preview-zoom-label").textContent, "125%");
+    assert.equal(doc.getElementById("preview-box").classList.contains("is-zoomable"), true);
+    doc.getElementById("preview-zoom-reset-btn").click();
+    assert.equal(doc.getElementById("preview-zoom-label").textContent, "100%");
+    assert.equal(doc.getElementById("preview-box").classList.contains("is-zoomable"), false);
+
+    // Shortcuts modal opens and closes with Esc
+    doc.getElementById("shortcuts-btn").click();
+    const modal = doc.getElementById("shortcuts-modal");
+    assert.equal(modal.hidden, false);
+    f.win.dispatchEvent(new f.win.KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true }));
+    assert.equal(modal.hidden, true);
+  } finally {
+    f.dom.window.close();
+  }
+});
+
+test("removePreviewThumb clears stale onerror handler, shortcuts modal blocks background hotkeys, pan stays clamped, and loadPendingContext serializes overlaps", async () => {
+  const html = fs.readFileSync(htmlPath, "utf8");
+  const script = fs.readFileSync(scriptPath, "utf8");
+  const dom = new JSDOM(html, {
+    url: "https://tauri.localhost/downloader.html",
+    runScripts: "outside-only"
+  });
+  const win = dom.window;
+  const doc = win.document;
+  const zoomActions = [];
+  let pendingCallCount = 0;
+  let inFlightPending = 0;
+  let maxConcurrentPending = 0;
+  let releaseFirstPending = null;
+  let nextPendingQueue = [
+    { url: SAMPLE_POST.postUrl, payloadJson: JSON.stringify(SAMPLE_POST) }
+  ];
+
+  win.__TAURI__ = {
+    core: {
+      invoke: async (cmd, args) => {
+        if (cmd === "adjust_zoom") {
+          zoomActions.push(args.action);
+          return 1;
+        }
+        if (cmd === "take_pending_downloader_context") {
+          pendingCallCount += 1;
+          inFlightPending += 1;
+          maxConcurrentPending = Math.max(maxConcurrentPending, inFlightPending);
+          try {
+            if (pendingCallCount === 2) {
+              await new Promise(resolve => { releaseFirstPending = resolve; });
+            }
+            return nextPendingQueue.shift() || null;
+          } finally {
+            inFlightPending -= 1;
+          }
+        }
+        if (cmd === "inspect_instagram_post") {
+          if (String(args.url || "").includes("SecondClamped")) {
+            return { ...SAMPLE_POST, shortcode: "SecondClamped", postUrl: "https://www.instagram.com/p/SecondClamped/" };
+          }
+          return SAMPLE_POST;
+        }
+        return null;
+      }
+    }
+  };
+
+  try {
+    win.eval(script);
+    await new Promise(r => setTimeout(r, 40));
+
+    // 1. removePreviewThumb clears onload/onerror/src so stale error handler cannot corrupt new preview
+    const oldThumb = doc.getElementById("preview-thumb");
+    assert(oldThumb, "initial preview thumb must be mounted");
+    const urlInput = doc.getElementById("url-input");
+    urlInput.value = "https://www.instagram.com/p/SecondClamped/";
+    doc.getElementById("inspect-btn").click();
+    await new Promise(r => setTimeout(r, 40));
+
+    assert.equal(oldThumb.onerror, null, "removePreviewThumb must clear stale onerror");
+    assert.equal(oldThumb.onload, null, "removePreviewThumb must clear stale onload");
+    assert.equal(oldThumb.getAttribute("src"), "", "removePreviewThumb must clear stale src");
+    const previewBox = doc.getElementById("preview-box");
+    assert.equal(previewBox.getAttribute("data-state"), "ready");
+    oldThumb.dispatchEvent(new win.Event("error"));
+    assert.equal(previewBox.getAttribute("data-state"), "ready", "stale removed thumb error must not corrupt current preview");
+
+    // 2. Shortcuts modal blocks background hotkeys (D/A/+/-/0/ArrowRight/Ctrl+L) while allowing Escape
+    doc.getElementById("shortcuts-btn").click();
+    const shortcutsModal = doc.getElementById("shortcuts-modal");
+    assert.equal(shortcutsModal.hidden, false);
+    const zoomLabel = doc.getElementById("preview-zoom-label");
+    const slideSelect = doc.getElementById("slide-select");
+    const initialSlide = slideSelect.value;
+    zoomActions.length = 0;
+
+    for (const evInit of [
+      { key: "+", code: "Equal" },
+      { key: "-", code: "Minus" },
+      { key: "d", code: "KeyD" },
+      { key: "a", code: "KeyA" },
+      { key: "ArrowRight" },
+      { key: "l", ctrlKey: true }
+    ]) {
+      win.dispatchEvent(new win.KeyboardEvent("keydown", { ...evInit, bubbles: true, cancelable: true }));
+    }
+    assert.equal(zoomLabel.textContent, "100%", "shortcuts modal must block preview zoom +/- keys");
+    assert.deepEqual(zoomActions, [], "shortcuts modal must block app zoom D/A keys");
+    assert.equal(slideSelect.value, initialSlide, "shortcuts modal must block slide ArrowRight key");
+    assert.notEqual(doc.activeElement, urlInput, "shortcuts modal must block Ctrl+L focus steal");
+
+    win.dispatchEvent(new win.KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true }));
+    assert.equal(shortcutsModal.hidden, true, "Escape must still close shortcuts modal");
+
+    // 3. Preview pan stays clamped within scaled image bounds and resets cleanly at 100%
+    const thumb = doc.getElementById("preview-thumb");
+    previewBox.getBoundingClientRect = () => ({ left: 0, top: 0, width: 400, height: 300, right: 400, bottom: 300 });
+    thumb.getBoundingClientRect = () => ({ left: 0, top: 0, width: 400, height: 300, right: 400, bottom: 300 });
+    doc.getElementById("preview-zoom-in-btn").click(); // 125%
+    doc.getElementById("preview-zoom-in-btn").click(); // 150%
+    doc.getElementById("preview-zoom-in-btn").click(); // 175%
+    doc.getElementById("preview-zoom-in-btn").click(); // 200% (maxX=200, maxY=150)
+    assert.equal(zoomLabel.textContent, "200%");
+
+    previewBox.dispatchEvent(new win.MouseEvent("pointerdown", { bubbles: true, button: 0, clientX: 100, clientY: 100 }));
+    previewBox.dispatchEvent(new win.MouseEvent("pointermove", { bubbles: true, button: 0, clientX: 5100, clientY: 5100 }));
+    previewBox.dispatchEvent(new win.MouseEvent("pointerup", { bubbles: true, button: 0, clientX: 5100, clientY: 5100 }));
+    const m = thumb.style.transform.match(/translate3d\((-?\d+)px,\s*(-?\d+)px/);
+    assert(m, `expected translate3d transform on zoomed preview, got: ${thumb.style.transform}`);
+    assert(Math.abs(Number(m[1])) <= 200, `pan X must be clamped <= 200px, got ${m[1]}`);
+    assert(Math.abs(Number(m[2])) <= 150, `pan Y must be clamped <= 150px, got ${m[2]}`);
+
+    doc.getElementById("preview-zoom-reset-btn").click();
+    assert.equal(thumb.style.transform, "", "zooming back to 100% must reset pan cleanly");
+
+    // 4. Overlapping loadPendingContext calls serialize cleanly without concurrent take_pending_downloader_context
+    nextPendingQueue = [
+      { url: SAMPLE_POST.postUrl, payloadJson: JSON.stringify(SAMPLE_POST) },
+      { url: "https://www.instagram.com/p/SecondClamped/", payloadJson: null }
+    ];
+    const p1 = win.__ignowLoadDownloaderContext();
+    const p2 = win.__ignowLoadDownloaderContext();
+    await new Promise(r => setTimeout(r, 15));
+    assert.equal(maxConcurrentPending, 1, "overlapping loadPendingContext calls must not invoke take_pending_downloader_context concurrently");
+    releaseFirstPending();
+    await Promise.all([p1, p2]);
+    assert.equal(maxConcurrentPending, 1, "serialized loadPendingContext must never exceed 1 concurrent call");
+    assert.equal(urlInput.value, "https://www.instagram.com/p/SecondClamped/", "queued overlapping context must run after first completes");
+  } finally {
+    win.close();
+  }
+});
+
+test("failed post switch clears stale slide/format options and resets postSummary, horizontal wheel deltaY === 0 does not zoom out, blur ends pan, and PNG/WEBP labels reflect actual extension", async () => {
+  const html = fs.readFileSync(htmlPath, "utf8");
+  const script = fs.readFileSync(scriptPath, "utf8");
+  const pngCarousel = {
+    shortcode: "C9xPngWebp",
+    pk: "424242",
+    username: "pixelartist",
+    postUrl: "https://www.instagram.com/p/C9xPngWebp/",
+    takenAt: "2026-12-25T00:00:00Z",
+    caption: "Lossless artwork",
+    ffmpegAvailable: true,
+    items: [
+      {
+        index: 0,
+        kind: "image",
+        thumbnailUrl: "https://cdn.instagram.com/v/art1.png",
+        formats: [{ id: "img-0", label: "1080x1080 PNG", width: 1080, height: 1080, bandwidth: 1, ext: "png", requiresMux: false, videoUrl: "https://cdn.instagram.com/v/art1.png", audioUrl: null }]
+      },
+      {
+        index: 1,
+        kind: "image",
+        thumbnailUrl: "https://cdn.instagram.com/v/art2.webp",
+        formats: [{ id: "img-1", label: "1080x1080 WEBP", width: 1080, height: 1080, bandwidth: 1, ext: "webp", requiresMux: false, videoUrl: "https://cdn.instagram.com/v/art2.webp", audioUrl: null }]
+      }
+    ]
+  };
+  let failNextInspect = false;
+  const dom = new JSDOM(html, {
+    url: "https://tauri.localhost/downloader.html",
+    runScripts: "outside-only"
+  });
+  const win = dom.window;
+  const doc = win.document;
+  win.__TAURI__ = {
+    core: {
+      invoke: async (cmd) => {
+        if (cmd === "take_pending_downloader_context") {
+          return { url: pngCarousel.postUrl, payloadJson: JSON.stringify(pngCarousel) };
+        }
+        if (cmd === "inspect_instagram_post") {
+          if (failNextInspect) throw new Error("Private or unavailable post");
+          return pngCarousel;
+        }
+        return null;
+      }
+    }
+  };
+  try {
+    win.eval(script);
+    await new Promise(r => setTimeout(r, 40));
+
+    // 1. Dynamic PNG/WEBP labels (primary button, slide dropdown, slide strip tooltip, ready status, filename preview)
+    const slideSelect = doc.getElementById("slide-select");
+    const formatSelect = doc.getElementById("format-select");
+    const selectedLabel = doc.getElementById("download-selected-label");
+    const statusBox = doc.getElementById("status-box");
+    const outputPreview = doc.getElementById("output-name-preview");
+    const stripBtns = doc.querySelectorAll("#slide-strip button[data-slide-idx]");
+
+    assert.equal(selectedLabel.textContent, "Download Slide 1 (.png)");
+    assert(slideSelect.options[0].textContent.includes(".png"), slideSelect.options[0].textContent);
+    assert(slideSelect.options[1].textContent.includes(".webp"), slideSelect.options[1].textContent);
+    assert(stripBtns[0].title.includes(".png"), stripBtns[0].title);
+    assert(stripBtns[1].title.includes(".webp"), stripBtns[1].title);
+    assert(statusBox.textContent.includes("(.png)"), statusBox.textContent);
+    assert(outputPreview.textContent.endsWith(".png"), outputPreview.textContent);
+
+    // Switch to slide 2 (webp)
+    slideSelect.value = "1";
+    slideSelect.dispatchEvent(new win.Event("change"));
+    assert.equal(selectedLabel.textContent, "Download Slide 2 (.webp)");
+    assert(statusBox.textContent.includes("(.webp)"), statusBox.textContent);
+    assert(outputPreview.textContent.endsWith(".webp"), outputPreview.textContent);
+
+    // 2. Horizontal trackpad wheel (deltaY === 0) must NOT zoom out preview
+    const previewBox = doc.getElementById("preview-box");
+    const thumb = doc.getElementById("preview-thumb");
+    previewBox.getBoundingClientRect = () => ({ left: 0, top: 0, width: 400, height: 300, right: 400, bottom: 300 });
+    thumb.getBoundingClientRect = () => ({ left: 0, top: 0, width: 400, height: 300, right: 400, bottom: 300 });
+    doc.getElementById("preview-zoom-in-btn").click(); // 125%
+    assert.equal(doc.getElementById("preview-zoom-label").textContent, "125%");
+    previewBox.dispatchEvent(new win.WheelEvent("wheel", { deltaX: 80, deltaY: 0, bubbles: true, cancelable: true }));
+    assert.equal(doc.getElementById("preview-zoom-label").textContent, "125%", "horizontal wheel deltaY === 0 must not zoom out");
+
+    // 3. window.blur ends active pan cleanly
+    previewBox.dispatchEvent(new win.MouseEvent("pointerdown", { bubbles: true, button: 0, clientX: 50, clientY: 50 }));
+    assert.equal(previewBox.classList.contains("is-panning"), true);
+    win.dispatchEvent(new win.Event("blur"));
+    assert.equal(previewBox.classList.contains("is-panning"), false, "window blur must end active pan");
+
+    // 4. Failed post switch clears stale slide/format options and resets postSummary
+    failNextInspect = true;
+    const urlInput = doc.getElementById("url-input");
+    urlInput.value = "https://www.instagram.com/p/C9xBroken99/";
+    doc.getElementById("inspect-btn").click();
+    await new Promise(r => setTimeout(r, 40));
+
+    assert.equal(slideSelect.options.length, 1, "failed post switch must reset slideSelect to empty placeholder");
+    assert.equal(slideSelect.options[0].value, "");
+    assert.equal(formatSelect.options.length, 1, "failed post switch must reset formatSelect to empty placeholder");
+    assert.equal(formatSelect.options[0].value, "");
+    assert.equal(
+      doc.getElementById("post-summary").textContent,
+      "Paste or drop any Reel or post link to inspect.",
+      "failed post switch must reset postSummary instead of sticking on Inspecting new link..."
+    );
   } finally {
     win.close();
   }

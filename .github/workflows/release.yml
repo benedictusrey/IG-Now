@@ -6,9 +6,23 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: 'Release tag (e.g. v2.5.3)'
+        description: 'Release tag (e.g. v2.5.7)'
         required: true
-        default: 'v2.5.3'
+        default: 'v2.5.7'
+        type: string
+      platforms:
+        description: 'Target platforms to build in CI'
+        required: true
+        default: 'macos-only'
+        type: choice
+        options:
+          - macos-only
+          - all
+      publish_release:
+        description: 'Publish release automatically after all-platform build'
+        required: true
+        default: false
+        type: boolean
 
 concurrency:
   group: release-${{ inputs.tag || github.ref_name }}
@@ -20,10 +34,33 @@ jobs:
       contents: write
     runs-on: ubuntu-22.04
     name: Prepare release draft
+    outputs:
+      matrix: ${{ steps.select-matrix.outputs.matrix }}
+      should_publish: ${{ steps.select-matrix.outputs.should_publish }}
     steps:
       - uses: actions/checkout@v4
         with:
           ref: ${{ inputs.tag || github.ref_name }}
+      - name: Select build matrix
+        id: select-matrix
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          PLATFORMS: ${{ inputs.platforms || 'macos-only' }}
+          PUBLISH_RELEASE: ${{ inputs.publish_release || false }}
+        run: |
+          if [ "$EVENT_NAME" = "workflow_dispatch" ] && [ "$PLATFORMS" = "all" ]; then
+            MATRIX='{"include":[{"platform":"windows-latest","engine":"tauri","args":"","name":"Windows (x64)","rust_targets":"x86_64-pc-windows-msvc"},{"platform":"macos-latest","engine":"tauri","args":"--target universal-apple-darwin","name":"macOS (Universal)","rust_targets":"aarch64-apple-darwin x86_64-apple-darwin"},{"platform":"ubuntu-22.04","engine":"electron-linux","args":"","name":"Linux (x64 · Electron)","rust_targets":"x86_64-unknown-linux-gnu"}]}'
+            if [ "$PUBLISH_RELEASE" = "true" ]; then
+              SHOULD_PUBLISH="true"
+            else
+              SHOULD_PUBLISH="false"
+            fi
+          else
+            MATRIX='{"include":[{"platform":"macos-latest","engine":"tauri","args":"--target universal-apple-darwin","name":"macOS (Universal)","rust_targets":"aarch64-apple-darwin x86_64-apple-darwin"}]}'
+            SHOULD_PUBLISH="false"
+          fi
+          echo "matrix=$MATRIX" >> "$GITHUB_OUTPUT"
+          echo "should_publish=$SHOULD_PUBLISH" >> "$GITHUB_OUTPUT"
       - name: Ensure single draft release exists
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -39,23 +76,7 @@ jobs:
       contents: write
     strategy:
       fail-fast: false
-      matrix:
-        include:
-          - platform: windows-latest
-            engine: tauri
-            args: ''
-            name: Windows (x64)
-            rust_targets: x86_64-pc-windows-msvc
-          - platform: macos-latest
-            engine: tauri
-            args: '--target universal-apple-darwin'
-            name: macOS (Universal)
-            rust_targets: 'aarch64-apple-darwin x86_64-apple-darwin'
-          - platform: ubuntu-22.04
-            engine: electron-linux
-            args: ''
-            name: Linux (x64 · Electron)
-            rust_targets: x86_64-unknown-linux-gnu
+      matrix: ${{ fromJSON(needs.prepare.outputs.matrix) }}
     runs-on: ${{ matrix.platform }}
     name: Build · ${{ matrix.name }}
     steps:
@@ -85,7 +106,7 @@ jobs:
           node --check frontend/direct-messages.js
           node --check frontend/downloader.js
           cargo fmt --manifest-path src-tauri/Cargo.toml --all -- --check
-          cargo test --manifest-path src-tauri/Cargo.toml --locked --lib
+          cargo test --manifest-path src-tauri/Cargo.toml --locked --all-targets
       - name: Verify Electron-for-Linux
         if: matrix.engine == 'electron-linux'
         working-directory: electron-linux
@@ -108,7 +129,6 @@ jobs:
         with:
           tagName: ${{ inputs.tag || github.ref_name }}
           releaseName: 'IG-Now ${{ inputs.tag || github.ref_name }}'
-          releaseBody: 'Windows & macOS (Tauri v2) + Linux (Electron-for-Linux) release with H.264+AAC MP4 & lossless/alpha PNG/JPEG normalization, codec-aware DASH selection, macOS Dock reopen & Cmd parity, and unified release packaging. See RELEASE_NOTES.md for details.'
           releaseDraft: true
           prerelease: false
           args: ${{ matrix.args }}
@@ -130,7 +150,8 @@ jobs:
   publish:
     permissions:
       contents: write
-    needs: build
+    needs: [prepare, build]
+    if: needs.prepare.outputs.should_publish == 'true'
     runs-on: ubuntu-22.04
     steps:
       - uses: actions/checkout@v4

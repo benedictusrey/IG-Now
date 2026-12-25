@@ -1,13 +1,31 @@
 {
   "product": "IG-Now",
   "repository": "https://github.com/benedictusrey/IG-Now",
-  "latest": "2.5.6",
+  "latest": "2.5.7",
   "versions": [
+    {
+      "version": "2.5.7",
+      "tag": "v2.5.7",
+      "date": "2026-12-25",
+      "status": "current",
+      "releaseUrl": "https://github.com/benedictusrey/IG-Now/releases/tag/v2.5.7",
+      "highlights": [
+        "Sunset Darkroom Studio redesign across the 1040 x 720 borderless Downloader workbench, Settings modal, and About dialog, with borderless title bar enabled by default",
+        "Left-sidebar Refresh button above Downloader and unified route-aware smart refresh (window.__ignowRefresh) with unsent-draft protection across Sidebar, F5/Ctrl+R/Cmd+R, and Tray",
+        "Consolidated About, zoom, unread tracking, settings, probe parsing, and concurrent DASH/bundle downloads into the Tokio ig-now-backend Rust RPC engine (~491 KB removed from embedded bundle)",
+        "Cross-platform fixes for macOS 11+ WKWebView auth cookies, Option+Arrow editing, and borderless restart, Windows --minimized Core Audio and updater download guard, Electron-for-Linux live Settings and AppImage relaunch, modal z-index, DM unread observer, and Note Clip commit reliability"
+      ],
+      "documents": {
+        "releaseNotes": "RELEASE_NOTES.md",
+        "changelog": "CHANGELOG.md"
+      },
+      "localBinaries": "releases/versions/v2.5.7/binaries/"
+    },
     {
       "version": "2.5.6",
       "tag": "v2.5.6",
       "date": "2026-12-24",
-      "status": "current",
+      "status": "published",
       "releaseUrl": "https://github.com/benedictusrey/IG-Now/releases/tag/v2.5.6",
       "highlights": [
         "Unified Settings modal (Ctrl/Cmd+, and main tray menu Settings... / Check for Updates...) backed by shared atomic settings.json",
