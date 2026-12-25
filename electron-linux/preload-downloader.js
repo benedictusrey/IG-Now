@@ -3,15 +3,14 @@
 const { contextBridge, ipcRenderer } = require("electron");
 
 const ALLOWED_COMMANDS = new Set([
-  "open_downloader_window",
   "take_pending_downloader_context",
   "inspect_instagram_post",
   "download_post_selection",
   "save_caption_file",
   "open_downloads_folder",
   "open_external_url",
-  "prepare_download_folder",
   "adjust_zoom",
+  "window_control",
 ]);
 
 async function invoke(command, args = {}) {

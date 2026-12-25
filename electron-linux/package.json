@@ -1,6 +1,6 @@
 {
   "name": "ig-now-electron-linux",
-  "version": "2.5.6",
+  "version": "2.5.7",
   "description": "IG-Now Electron-for-Linux desktop client reusing ../frontend/",
   "private": true,
   "main": "main.js",
@@ -37,15 +37,14 @@
         "from": "../frontend",
         "to": "frontend",
         "filter": [
-          "**/*",
-          "!**/*.test.*"
+          "**/*"
         ]
       },
       {
         "from": "bin",
         "to": "bin",
         "filter": [
-          "ig-now-backend*"
+          "ig-now-backend"
         ]
       },
       {

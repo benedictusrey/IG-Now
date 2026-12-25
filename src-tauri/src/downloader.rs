@@ -7,8 +7,8 @@ use std::{
     path::{Path, PathBuf},
     process::{Command, Output, Stdio},
     sync::{
-        atomic::{AtomicU64, Ordering},
-        Mutex, OnceLock,
+        atomic::{AtomicBool, AtomicU64, Ordering},
+        Mutex,
     },
     time::{SystemTime, UNIX_EPOCH},
 };
@@ -60,6 +60,8 @@ pub struct MediaItemSpec {
     pub kind: String,
     pub thumbnail_url: Option<String>,
     pub formats: Vec<VideoFormat>,
+    #[serde(default)]
+    pub output_filename_preview: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -73,6 +75,8 @@ pub struct InspectedPost {
     pub caption: String,
     pub ffmpeg_available: bool,
     pub items: Vec<MediaItemSpec>,
+    #[serde(default)]
+    pub output_stem_preview: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -106,10 +110,56 @@ pub struct DashTrack {
     pub is_audio: bool,
 }
 
+pub struct PrefetchSlot {
+    pub key: String,
+    tx: Option<tokio::sync::watch::Sender<Option<Result<InspectedPost, String>>>>,
+    rx: tokio::sync::watch::Receiver<Option<Result<InspectedPost, String>>>,
+}
+
+impl PrefetchSlot {
+    pub fn publish(&self, result: Result<InspectedPost, String>) {
+        if let Some(tx) = &self.tx {
+            let _ = tx.send(Some(result));
+        }
+    }
+
+    pub async fn wait(
+        &mut self,
+        timeout: std::time::Duration,
+    ) -> Option<Result<InspectedPost, String>> {
+        if let Some(res) = self.rx.borrow().clone() {
+            return Some(res);
+        }
+        tokio::time::timeout(timeout, async {
+            loop {
+                if self.rx.changed().await.is_err() {
+                    return self.rx.borrow().clone();
+                }
+                if let Some(res) = self.rx.borrow().clone() {
+                    return Some(res);
+                }
+            }
+        })
+        .await
+        .ok()
+        .flatten()
+    }
+}
+
 #[derive(Default)]
 pub struct DownloaderProbeState {
     pub pending_open: Mutex<Option<PendingDownloadOpen>>,
     pub pending_probes: Mutex<HashMap<String, oneshot::Sender<String>>>,
+    pub prefetch: Mutex<Option<PrefetchSlot>>,
+}
+
+pub fn prefetch_key_for_input(input: &str) -> String {
+    let trimmed = input.trim();
+    if let Some(code) = shortcode_from_url(trimmed) {
+        format!("sc:{code}")
+    } else {
+        trimmed.to_string()
+    }
 }
 
 impl DownloaderProbeState {
@@ -121,6 +171,34 @@ impl DownloaderProbeState {
 
     pub fn take_pending_open(&self) -> Option<PendingDownloadOpen> {
         self.pending_open.lock().ok().and_then(|mut s| s.take())
+    }
+
+    pub fn start_prefetch(&self, key: String) -> PrefetchSlot {
+        let canonical = prefetch_key_for_input(&key);
+        let (tx, rx) = tokio::sync::watch::channel(None);
+        let consumer = PrefetchSlot {
+            key: canonical.clone(),
+            tx: None,
+            rx: rx.clone(),
+        };
+        if let Ok(mut slot) = self.prefetch.lock() {
+            *slot = Some(consumer);
+        }
+        PrefetchSlot {
+            key: canonical,
+            tx: Some(tx),
+            rx,
+        }
+    }
+
+    pub fn take_prefetch_for(&self, key: &str) -> Option<PrefetchSlot> {
+        let canonical = prefetch_key_for_input(key);
+        let mut slot = self.prefetch.lock().ok()?;
+        if slot.as_ref().is_some_and(|entry| entry.key == canonical) {
+            slot.take()
+        } else {
+            None
+        }
     }
 
     pub fn register_probe(&self, request_id: String, tx: oneshot::Sender<String>) {
@@ -149,16 +227,69 @@ impl DownloaderProbeState {
 }
 
 pub fn is_safe_http_url(url: &str) -> bool {
-    let trimmed = url.trim();
-    (trimmed.starts_with("https://") || trimmed.starts_with("http://"))
-        && !trimmed.contains(['\r', '\n', '\0'])
+    if url.is_empty()
+        || url.chars().any(char::is_control)
+        || url.chars().any(char::is_whitespace)
+        || url.contains('\\')
+    {
+        return false;
+    }
+    tauri::Url::parse(url).is_ok_and(|parsed| {
+        matches!(parsed.scheme(), "http" | "https")
+            && parsed.username().is_empty()
+            && parsed.password().is_none()
+            && parsed.host_str().is_some()
+    })
 }
 
 pub fn is_instagram_app_host(url: &str) -> bool {
-    tauri::Url::parse(url.trim())
-        .ok()
-        .and_then(|parsed| parsed.host_str().map(|h| h.to_ascii_lowercase()))
-        .is_some_and(|host| host == "instagram.com" || host.ends_with(".instagram.com"))
+    if url.chars().any(char::is_control) {
+        return false;
+    }
+    let trimmed = url.trim();
+    if trimmed.is_empty() || trimmed.chars().any(char::is_whitespace) || trimmed.contains('\\') {
+        return false;
+    }
+    tauri::Url::parse(trimmed).is_ok_and(|parsed| {
+        parsed.scheme() == "https"
+            && parsed.username().is_empty()
+            && parsed.password().is_none()
+            && parsed.port().is_none()
+            && parsed.host_str().is_some_and(|host| {
+                matches!(
+                    host.to_ascii_lowercase().as_str(),
+                    "instagram.com" | "www.instagram.com" | "i.instagram.com"
+                )
+            })
+    })
+}
+
+pub fn build_curl_transport_args(send_auth: bool) -> Vec<&'static str> {
+    if send_auth {
+        // Omit --location so Cookie/X-CSRFToken never follow redirects off Instagram hosts.
+        vec![
+            "--fail",
+            "--globoff",
+            "--proto",
+            "=https",
+            "--silent",
+            "--show-error",
+        ]
+    } else {
+        vec![
+            "--fail",
+            "--globoff",
+            "--location",
+            "--proto",
+            "=http,https",
+            "--proto-redir",
+            "=http,https",
+            "--max-redirs",
+            "5",
+            "--silent",
+            "--show-error",
+        ]
+    }
 }
 
 pub fn is_instagram_share_url(url: &str) -> bool {
@@ -171,23 +302,65 @@ pub fn is_instagram_share_url(url: &str) -> bool {
 }
 
 pub fn unescape_url(raw: &str) -> String {
-    raw.trim()
-        .replace("\\u0026", "&")
-        .replace("\\u003A", ":")
-        .replace("\\u003a", ":")
-        .replace("\\u002F", "/")
-        .replace("\\u002f", "/")
-        .replace("\\u003F", "?")
-        .replace("\\u003f", "?")
-        .replace("\\u003D", "=")
-        .replace("\\u003d", "=")
-        .replace("\\/", "/")
-        .replace("&amp;", "&")
-        .replace("&lt;", "<")
-        .replace("&gt;", ">")
-        .replace("&quot;", "\"")
-        .replace("&#39;", "'")
-        .replace("&#x27;", "'")
+    let input = raw.trim();
+    if !input.contains('\\') && !input.contains('&') {
+        return input.to_string();
+    }
+    let bytes = input.as_bytes();
+    let mut out = String::with_capacity(input.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'\\' && i + 1 < bytes.len() {
+            match bytes[i + 1] {
+                b'/' => {
+                    out.push('/');
+                    i += 2;
+                    continue;
+                }
+                b'"' => {
+                    out.push('"');
+                    i += 2;
+                    continue;
+                }
+                b'\\' => {
+                    out.push('\\');
+                    i += 2;
+                    continue;
+                }
+                b'u' if bytes.len() - i >= 6
+                    && bytes[i + 2..i + 6].iter().all(|b| b.is_ascii_hexdigit()) =>
+                {
+                    let hex = &input[i + 2..i + 6];
+                    if let Some(ch) = u32::from_str_radix(hex, 16).ok().and_then(char::from_u32) {
+                        out.push(ch);
+                        i += 6;
+                        continue;
+                    }
+                }
+                _ => {}
+            }
+        } else if bytes[i] == b'&' {
+            const ENTITIES: &[(&str, char)] = &[
+                ("&amp;", '&'),
+                ("&lt;", '<'),
+                ("&gt;", '>'),
+                ("&quot;", '"'),
+                ("&#39;", '\''),
+                ("&#x27;", '\''),
+                ("&#X27;", '\''),
+            ];
+            let rest = &input[i..];
+            if let Some((entity, ch)) = ENTITIES.iter().find(|(e, _)| rest.starts_with(e)) {
+                out.push(*ch);
+                i += entity.len();
+                continue;
+            }
+        }
+        let ch = input[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
 }
 
 pub fn strip_media_range_params(raw: &str) -> String {
@@ -233,6 +406,29 @@ fn sanitize_url_candidate(raw: &str) -> Option<String> {
     }
 }
 
+fn shortcode_from_segments(segments: &[&str]) -> Option<String> {
+    for (idx, seg) in segments.iter().enumerate() {
+        if idx > 1 {
+            break;
+        }
+        if matches!(
+            seg.to_ascii_lowercase().as_str(),
+            "p" | "reel" | "reels" | "tv"
+        ) {
+            if let Some(code) = segments.get(idx + 1).map(|s| s.trim()) {
+                if !code.is_empty()
+                    && code
+                        .chars()
+                        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_'))
+                {
+                    return Some(code.to_string());
+                }
+            }
+        }
+    }
+    None
+}
+
 pub fn shortcode_from_url(input: &str) -> Option<String> {
     let trimmed = input.trim();
     if trimmed.is_empty() {
@@ -245,25 +441,22 @@ pub fn shortcode_from_url(input: &str) -> Option<String> {
     {
         return Some(trimmed.to_string());
     }
-    if (trimmed.contains("://") || trimmed.to_ascii_lowercase().starts_with("http"))
-        && !is_instagram_share_url(trimmed)
-    {
+    if let Ok(parsed) = tauri::Url::parse(trimmed) {
+        if !matches!(parsed.scheme(), "http" | "https") || !is_instagram_share_url(trimmed) {
+            return None;
+        }
+        let segments: Vec<&str> = parsed
+            .path_segments()
+            .map(|iter| iter.filter(|s| !s.is_empty()).collect())
+            .unwrap_or_default();
+        return shortcode_from_segments(&segments);
+    }
+    if trimmed.contains("://") || trimmed.to_ascii_lowercase().starts_with("http") {
         return None;
     }
-    for prefix in ["/p/", "/reel/", "/reels/", "/tv/"] {
-        if let Some(pos) = trimmed.find(prefix) {
-            let rest = &trimmed[pos + prefix.len()..];
-            let code = rest.split(['/', '?', '#', '&']).next().unwrap_or("").trim();
-            if !code.is_empty()
-                && code
-                    .chars()
-                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_'))
-            {
-                return Some(code.to_string());
-            }
-        }
-    }
-    None
+    let path_only = trimmed.split(['?', '#']).next().unwrap_or(trimmed);
+    let segments: Vec<&str> = path_only.split('/').filter(|s| !s.is_empty()).collect();
+    shortcode_from_segments(&segments)
 }
 
 pub fn shortcode_to_media_id(shortcode: &str) -> Option<String> {
@@ -318,16 +511,15 @@ fn read_xml_attr(tag: &str, name: &str) -> Option<String> {
         }
         let value = &after[quote.len_utf8()..];
         if let Some(end) = value.find(quote) {
-            return Some(unescape_url(&value[..end]));
+            return Some(value[..end].to_string());
         }
     }
     None
 }
 
-fn tag_blocks<'a>(source: &'a str, tag: &str) -> Vec<&'a str> {
+fn tag_blocks_with_lower<'a>(source: &'a str, lower: &str, tag: &str) -> Vec<&'a str> {
     let open_prefix = format!("<{}", tag.to_ascii_lowercase());
     let close_tag = format!("</{}>", tag.to_ascii_lowercase());
-    let lower = source.to_ascii_lowercase();
     let mut blocks = Vec::new();
     let mut pos = 0;
     while let Some(start) = lower[pos..].find(&open_prefix) {
@@ -346,6 +538,11 @@ fn tag_blocks<'a>(source: &'a str, tag: &str) -> Vec<&'a str> {
         }
     }
     blocks
+}
+
+fn tag_blocks<'a>(source: &'a str, tag: &str) -> Vec<&'a str> {
+    let lower = source.to_ascii_lowercase();
+    tag_blocks_with_lower(source, &lower, tag)
 }
 
 fn extract_tag_inner(block: &str, tag: &str) -> Option<String> {
@@ -803,6 +1000,7 @@ fn build_post_from_node(
                     kind: "video".to_string(),
                     thumbnail_url: v_thumb,
                     formats: v_formats,
+                    output_filename_preview: String::new(),
                 });
             } else {
                 let (i_formats, i_thumb) = image_formats_from_node(child);
@@ -812,6 +1010,7 @@ fn build_post_from_node(
                         kind: "image".to_string(),
                         thumbnail_url: i_thumb,
                         formats: i_formats,
+                        output_filename_preview: String::new(),
                     });
                 }
             }
@@ -832,6 +1031,7 @@ fn build_post_from_node(
                     kind: "video".to_string(),
                     thumbnail_url: v_thumb,
                     formats: v_formats,
+                    output_filename_preview: String::new(),
                 });
             } else {
                 let (i_formats, i_thumb) = image_formats_from_node(child);
@@ -841,6 +1041,7 @@ fn build_post_from_node(
                         kind: "image".to_string(),
                         thumbnail_url: i_thumb,
                         formats: i_formats,
+                        output_filename_preview: String::new(),
                     });
                 }
             }
@@ -853,6 +1054,7 @@ fn build_post_from_node(
                 kind: "video".to_string(),
                 thumbnail_url: v_thumb,
                 formats: v_formats,
+                output_filename_preview: String::new(),
             });
         } else {
             let (i_formats, i_thumb) = image_formats_from_node(node);
@@ -862,6 +1064,7 @@ fn build_post_from_node(
                     kind: "image".to_string(),
                     thumbnail_url: i_thumb,
                     formats: i_formats,
+                    output_filename_preview: String::new(),
                 });
             }
         }
@@ -928,7 +1131,6 @@ fn build_post_from_node(
                 .and_then(|n| n.get("text"))
                 .and_then(|t| t.as_str())
         })
-        .or_else(|| node.get("accessibility_caption").and_then(|v| v.as_str()))
         .unwrap_or("")
         .trim()
         .to_string();
@@ -950,7 +1152,7 @@ fn build_post_from_node(
         "https://www.instagram.com/".to_string()
     };
 
-    Some(InspectedPost {
+    let mut post = InspectedPost {
         shortcode,
         pk,
         username,
@@ -959,7 +1161,10 @@ fn build_post_from_node(
         caption,
         ffmpeg_available: has_ffmpeg,
         items,
-    })
+        output_stem_preview: String::new(),
+    };
+    refresh_output_previews(&mut post);
+    Some(post)
 }
 
 fn format_unix_iso_utc(secs: u64) -> String {
@@ -982,6 +1187,55 @@ fn format_unix_iso_utc(secs: u64) -> String {
     format!("{year:04}-{m:02}-{d:02}T{hour:02}:{minute:02}:{second:02}Z")
 }
 
+fn post_richness_score(post: &InspectedPost, shortcode_hint: Option<&str>) -> u64 {
+    let mut score: u64 = 0;
+    if shortcode_hint
+        .map(|h| !h.is_empty() && post.shortcode == h)
+        .unwrap_or(false)
+    {
+        score += 100_000;
+    }
+    let video_count = post.items.iter().filter(|i| i.kind == "video").count() as u64;
+    let total_formats = post
+        .items
+        .iter()
+        .map(|i| i.formats.len() as u64)
+        .sum::<u64>();
+    let has_mux = post
+        .items
+        .iter()
+        .any(|i| i.formats.iter().any(|f| f.requires_mux)) as u64;
+    score += video_count * 1_000;
+    score += (post.items.len() as u64) * 500;
+    score += total_formats.min(50) * 10;
+    score += has_mux * 25;
+    if !post.username.trim().is_empty() {
+        score += 80;
+    }
+    if !post.caption.trim().is_empty() {
+        score += 40;
+    }
+    if !post.taken_at.trim().is_empty() {
+        score += 20;
+    }
+    if !post.pk.trim().is_empty() {
+        score += 5;
+    }
+    score
+}
+
+fn post_is_rich_match(post: &InspectedPost, shortcode_hint: Option<&str>) -> bool {
+    let matches_hint = shortcode_hint
+        .map(|h| !h.is_empty() && post.shortcode == h)
+        .unwrap_or(true);
+    let has_video_or_multi = post.items.iter().any(|i| i.kind == "video") || post.items.len() > 1;
+    matches_hint
+        && !post.username.trim().is_empty()
+        && !post.caption.trim().is_empty()
+        && !post.taken_at.trim().is_empty()
+        && has_video_or_multi
+}
+
 fn scan_value_for_post(
     root: &Value,
     shortcode_hint: Option<&str>,
@@ -989,6 +1243,7 @@ fn scan_value_for_post(
 ) -> Option<InspectedPost> {
     let mut stack = vec![(root, 0usize)];
     let mut visited = 0usize;
+    let mut best_match: Option<InspectedPost> = None;
     let mut fallback: Option<InspectedPost> = None;
 
     while let Some((val, depth)) = stack.pop() {
@@ -998,14 +1253,31 @@ fn scan_value_for_post(
         visited += 1;
         if node_is_instagram_media(val) {
             if let Some(post) = build_post_from_node(val, shortcode_hint, has_ffmpeg) {
-                if shortcode_hint
+                let exact_match = shortcode_hint
                     .map(|hint| !hint.is_empty() && post.shortcode == hint)
-                    .unwrap_or(false)
-                {
-                    return Some(post);
-                }
-                if fallback.is_none() {
-                    fallback = Some(post);
+                    .unwrap_or(false);
+                if exact_match {
+                    let next = match best_match {
+                        Some(prev) => pick_richer_inspected_post(post, prev),
+                        None => post,
+                    };
+                    if post_is_rich_match(&next, shortcode_hint) {
+                        return Some(next);
+                    }
+                    best_match = Some(next);
+                } else {
+                    fallback = Some(match fallback {
+                        Some(prev) => {
+                            if post_richness_score(&post, shortcode_hint)
+                                > post_richness_score(&prev, shortcode_hint)
+                            {
+                                pick_richer_inspected_post(post, prev)
+                            } else {
+                                pick_richer_inspected_post(prev, post)
+                            }
+                        }
+                        None => post,
+                    });
                 }
             }
         }
@@ -1027,7 +1299,7 @@ fn scan_value_for_post(
             _ => {}
         }
     }
-    fallback
+    best_match.or(fallback)
 }
 
 pub fn extract_post_from_json_text(
@@ -1058,8 +1330,13 @@ pub fn extract_post_from_json_text(
     None
 }
 
-fn find_meta_content(html: &str, attr_name: &str, attr_value: &str) -> Option<String> {
-    let lower = html.to_ascii_lowercase();
+fn find_meta_content_with_lower(
+    html: &str,
+    lower: &str,
+    attr_name: &str,
+    attr_value: &str,
+    unescape: bool,
+) -> Option<String> {
     let target = attr_value.to_ascii_lowercase();
     let mut pos = 0;
     while let Some(idx) = lower[pos..].find("<meta") {
@@ -1074,11 +1351,75 @@ fn find_meta_content(html: &str, attr_name: &str, attr_value: &str) -> Option<St
             .unwrap_or(false);
         if matches {
             if let Some(content) = read_xml_attr(tag, "content") {
-                return Some(unescape_url(&content));
+                return Some(if unescape {
+                    unescape_url(&content)
+                } else {
+                    content
+                });
             }
         }
     }
     None
+}
+
+pub fn parse_ig_og_description(raw: &str) -> (String, String) {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return (String::new(), String::new());
+    }
+    let mut username = String::new();
+    if let Some((_, rest)) = trimmed.split_once(" - ") {
+        if let Some((user_part, _)) = rest.split_once(" on ") {
+            let candidate = user_part.trim().trim_start_matches('@');
+            if !candidate.is_empty()
+                && candidate.len() <= 40
+                && candidate
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '.'))
+            {
+                username = candidate.to_string();
+            }
+        }
+    } else if let Some((user_part, _)) = trimmed.split_once(" on Instagram:") {
+        let candidate = user_part.trim().trim_start_matches('@');
+        if !candidate.is_empty()
+            && candidate.len() <= 40
+            && candidate
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '.'))
+        {
+            username = candidate.to_string();
+        }
+    }
+    if let Some((_, after_colon)) = trimmed.split_once(": \"") {
+        let cleaned = after_colon
+            .trim_end_matches('.')
+            .trim_end()
+            .strip_suffix('"')
+            .unwrap_or(after_colon.trim_end_matches('.'))
+            .trim();
+        return (username, cleaned.to_string());
+    }
+    if let Some((_, after_on)) = trimmed.split_once(" on Instagram: ") {
+        let cleaned = after_on
+            .trim()
+            .trim_matches('"')
+            .trim_matches('\u{201c}')
+            .trim_matches('\u{201d}')
+            .trim();
+        return (username, cleaned.to_string());
+    }
+    (username, trimmed.to_string())
+}
+
+fn extract_wrapped_json_slice(script_body: &str) -> Option<&str> {
+    let trimmed = script_body.trim();
+    if trimmed.starts_with('{') || trimmed.starts_with('[') {
+        return Some(trimmed);
+    }
+    let start = trimmed.find('{')?;
+    let end = trimmed.rfind('}')?;
+    (end > start).then_some(&trimmed[start..=end])
 }
 
 pub fn extract_post_from_html(
@@ -1086,7 +1427,9 @@ pub fn extract_post_from_html(
     shortcode_hint: Option<&str>,
     has_ffmpeg: bool,
 ) -> Option<InspectedPost> {
-    for block in tag_blocks(html, "script") {
+    let html_lower = html.to_ascii_lowercase();
+    let mut best_script_post: Option<InspectedPost> = None;
+    for block in tag_blocks_with_lower(html, &html_lower, "script") {
         let Some(body_start) = block.find('>') else {
             continue;
         };
@@ -1100,27 +1443,48 @@ pub fn extract_post_from_html(
             || inner.contains("carousel_media")
             || inner.contains("edge_sidecar_to_children")
         {
-            if let Some(post) = extract_post_from_json_text(inner, shortcode_hint, has_ffmpeg) {
-                return Some(post);
+            let candidate =
+                extract_post_from_json_text(inner, shortcode_hint, has_ffmpeg).or_else(|| {
+                    extract_wrapped_json_slice(inner)
+                        .and_then(|s| extract_post_from_json_text(s, shortcode_hint, has_ffmpeg))
+                });
+            if let Some(post) = candidate {
+                best_script_post = Some(match best_script_post {
+                    Some(prev) => pick_richer_inspected_post(post, prev),
+                    None => post,
+                });
+                if best_script_post
+                    .as_ref()
+                    .is_some_and(|p| post_is_rich_match(p, shortcode_hint))
+                {
+                    break;
+                }
             }
         }
     }
 
-    let video_url = find_meta_content(html, "property", "og:video:secure_url")
-        .or_else(|| find_meta_content(html, "property", "og:video:url"))
-        .or_else(|| find_meta_content(html, "property", "og:video"))
+    let video_url =
+        find_meta_content_with_lower(html, &html_lower, "property", "og:video:secure_url", false)
+            .or_else(|| {
+                find_meta_content_with_lower(html, &html_lower, "property", "og:video:url", false)
+            })
+            .or_else(|| {
+                find_meta_content_with_lower(html, &html_lower, "property", "og:video", false)
+            })
+            .and_then(|u| sanitize_url_candidate(&u));
+    let image_url = find_meta_content_with_lower(html, &html_lower, "property", "og:image", false)
         .and_then(|u| sanitize_url_candidate(&u));
-    let image_url =
-        find_meta_content(html, "property", "og:image").and_then(|u| sanitize_url_candidate(&u));
-    let caption = find_meta_content(html, "property", "og:description")
-        .or_else(|| find_meta_content(html, "name", "description"))
-        .unwrap_or_default()
-        .trim()
-        .to_string();
+    let raw_desc =
+        find_meta_content_with_lower(html, &html_lower, "property", "og:description", true)
+            .or_else(|| {
+                find_meta_content_with_lower(html, &html_lower, "name", "description", true)
+            })
+            .unwrap_or_default();
+    let (og_user, og_caption) = parse_ig_og_description(&raw_desc);
 
-    let mut items = Vec::new();
+    let mut og_items = Vec::new();
     if let Some(url) = video_url {
-        items.push(MediaItemSpec {
+        og_items.push(MediaItemSpec {
             index: 0,
             kind: "video".to_string(),
             thumbnail_url: image_url,
@@ -1136,9 +1500,10 @@ pub fn extract_post_from_html(
                 video_url: url,
                 audio_url: None,
             }],
+            output_filename_preview: String::new(),
         });
     } else if let Some(url) = image_url {
-        items.push(MediaItemSpec {
+        og_items.push(MediaItemSpec {
             index: 0,
             kind: "image".to_string(),
             thumbnail_url: Some(url.clone()),
@@ -1154,31 +1519,41 @@ pub fn extract_post_from_html(
                 video_url: url,
                 audio_url: None,
             }],
+            output_filename_preview: String::new(),
         });
     }
 
-    if items.is_empty() {
-        return None;
+    let og_post = (!og_items.is_empty()).then(|| {
+        let shortcode = shortcode_hint.unwrap_or("").to_string();
+        let pk = shortcode_to_media_id(&shortcode).unwrap_or_default();
+        let post_url = if !shortcode.is_empty() {
+            format!("https://www.instagram.com/p/{shortcode}/")
+        } else {
+            "https://www.instagram.com/".to_string()
+        };
+        let mut post = InspectedPost {
+            shortcode,
+            pk,
+            username: og_user,
+            post_url,
+            taken_at: String::new(),
+            caption: og_caption,
+            ffmpeg_available: has_ffmpeg,
+            items: og_items,
+            output_stem_preview: String::new(),
+        };
+        refresh_output_previews(&mut post);
+        post
+    });
+
+    match (best_script_post, og_post) {
+        (Some(script_post), Some(fallback_og)) => {
+            Some(pick_richer_inspected_post(script_post, fallback_og))
+        }
+        (Some(script_post), None) => Some(script_post),
+        (None, Some(fallback_og)) => Some(fallback_og),
+        (None, None) => None,
     }
-
-    let shortcode = shortcode_hint.unwrap_or("").to_string();
-    let pk = shortcode_to_media_id(&shortcode).unwrap_or_default();
-    let post_url = if !shortcode.is_empty() {
-        format!("https://www.instagram.com/p/{shortcode}/")
-    } else {
-        "https://www.instagram.com/".to_string()
-    };
-
-    Some(InspectedPost {
-        shortcode,
-        pk,
-        username: String::new(),
-        post_url,
-        taken_at: String::new(),
-        caption,
-        ffmpeg_available: has_ffmpeg,
-        items,
-    })
 }
 
 fn find_ffmpeg_in_paths_and_candidates(
@@ -1203,32 +1578,39 @@ fn find_ffmpeg_in_paths_and_candidates(
     candidates.iter().find(|c| c.is_file()).cloned()
 }
 
-static FFMPEG_BIN_CACHE: OnceLock<Option<PathBuf>> = OnceLock::new();
+static FFMPEG_BIN_CACHE: Mutex<Option<PathBuf>> = Mutex::new(None);
 
 pub fn find_ffmpeg_binary() -> Option<PathBuf> {
-    FFMPEG_BIN_CACHE
-        .get_or_init(|| {
-            #[cfg(windows)]
-            let extra = {
-                let mut list = vec![PathBuf::from(
-                    r"C:\ProgramData\HP\LCDDisplayHelper\bin\ffmpeg.exe",
-                )];
-                if let Ok(local_app) = env::var("LOCALAPPDATA") {
-                    list.push(PathBuf::from(local_app).join(r"Microsoft\WinGet\Links\ffmpeg.exe"));
-                }
-                list
-            };
-            // Finder/GUI launches on macOS/Linux often omit Homebrew/local bin paths from PATH.
-            #[cfg(not(windows))]
-            let extra = vec![
-                PathBuf::from("/opt/homebrew/bin/ffmpeg"),
-                PathBuf::from("/usr/local/bin/ffmpeg"),
-                PathBuf::from("/opt/local/bin/ffmpeg"),
-                PathBuf::from("/usr/bin/ffmpeg"),
-            ];
-            find_ffmpeg_in_paths_and_candidates(env::var_os("PATH").as_deref(), &extra)
-        })
-        .clone()
+    if let Ok(guard) = FFMPEG_BIN_CACHE.lock() {
+        if let Some(ref cached) = *guard {
+            if cached.is_file() {
+                return Some(cached.clone());
+            }
+        }
+    }
+    #[cfg(windows)]
+    let extra = {
+        let mut list = Vec::new();
+        if let Ok(local_app) = env::var("LOCALAPPDATA") {
+            list.push(PathBuf::from(local_app).join(r"Microsoft\WinGet\Links\ffmpeg.exe"));
+        }
+        list
+    };
+    // Finder/GUI launches on macOS/Linux often omit Homebrew/local bin paths from PATH.
+    #[cfg(not(windows))]
+    let extra = vec![
+        PathBuf::from("/opt/homebrew/bin/ffmpeg"),
+        PathBuf::from("/usr/local/bin/ffmpeg"),
+        PathBuf::from("/opt/local/bin/ffmpeg"),
+        PathBuf::from("/usr/bin/ffmpeg"),
+    ];
+    let found = find_ffmpeg_in_paths_and_candidates(env::var_os("PATH").as_deref(), &extra);
+    if let Some(ref path) = found {
+        if let Ok(mut guard) = FFMPEG_BIN_CACHE.lock() {
+            *guard = Some(path.clone());
+        }
+    }
+    found
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1389,22 +1771,7 @@ pub fn inspect_mp4_layout(path: &Path) -> Mp4Layout {
     result
 }
 
-pub fn probe_media_streams(ffmpeg: &Path, path: &Path) -> MediaStreamsInfo {
-    let mut layout = inspect_mp4_layout(path);
-    let mut info = MediaStreamsInfo {
-        container: String::new(),
-        video_codec: String::new(),
-        pix_fmt: String::new(),
-        audio_codec: String::new(),
-        audio_state: Mp4AudioState::Missing,
-        layout: layout.clone(),
-    };
-    let mut cmd = Command::new(ffmpeg);
-    apply_no_window(&mut cmd);
-    let Ok(out) = cmd.arg("-i").arg(path).output() else {
-        return info;
-    };
-    let stderr = String::from_utf8_lossy(&out.stderr);
+fn parse_media_streams_stderr(stderr: &str, info: &mut MediaStreamsInfo) {
     for line in stderr.lines() {
         let trimmed = line.trim_start();
         if info.container.is_empty() {
@@ -1414,9 +1781,12 @@ pub fn probe_media_streams(ffmpeg: &Path, path: &Path) -> MediaStreamsInfo {
                 }
             }
         }
+        if !trimmed.starts_with("Stream #") {
+            continue;
+        }
         if info.video_codec.is_empty() {
-            if let Some(v_pos) = line.find("Video:") {
-                let parts = split_top_level_comma(line[v_pos + 6..].trim());
+            if let Some(v_pos) = trimmed.find("Video:") {
+                let parts = split_top_level_comma(trimmed[v_pos + 6..].trim());
                 if let Some(first) = parts.first() {
                     let codec: String = first
                         .to_ascii_lowercase()
@@ -1440,8 +1810,8 @@ pub fn probe_media_streams(ffmpeg: &Path, path: &Path) -> MediaStreamsInfo {
             }
         }
         if info.audio_codec.is_empty() {
-            if let Some(a_pos) = line.find("Audio:") {
-                let tail = line[a_pos + 6..].trim().to_ascii_lowercase();
+            if let Some(a_pos) = trimmed.find("Audio:") {
+                let tail = trimmed[a_pos + 6..].trim().to_ascii_lowercase();
                 let codec: String = tail
                     .chars()
                     .take_while(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '+' | '-'))
@@ -1457,6 +1827,29 @@ pub fn probe_media_streams(ffmpeg: &Path, path: &Path) -> MediaStreamsInfo {
             }
         }
     }
+}
+
+fn is_copy_compatible_video(streams: &MediaStreamsInfo) -> bool {
+    streams.video_codec == "h264" && matches!(streams.pix_fmt.as_str(), "yuv420p" | "yuvj420p")
+}
+
+pub fn probe_media_streams(ffmpeg: &Path, path: &Path) -> MediaStreamsInfo {
+    let mut layout = inspect_mp4_layout(path);
+    let mut info = MediaStreamsInfo {
+        container: String::new(),
+        video_codec: String::new(),
+        pix_fmt: String::new(),
+        audio_codec: String::new(),
+        audio_state: Mp4AudioState::Missing,
+        layout: layout.clone(),
+    };
+    let mut cmd = Command::new(ffmpeg);
+    apply_no_window(&mut cmd);
+    let Ok(out) = cmd.arg("-i").arg(path).output() else {
+        return info;
+    };
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    parse_media_streams_stderr(&stderr, &mut info);
     if !layout.is_mp4 && (info.container.contains("mp4") || info.container.contains("mov")) {
         layout.is_mp4 = true;
     }
@@ -1533,8 +1926,11 @@ pub fn mux_video_audio_ffmpeg_with_streams(
             &owned_v
         }
     };
+    if v_streams.video_codec.is_empty() {
+        return Err("The downloaded video contained no decodable video stream.".to_string());
+    }
     let a_streams = probe_media_streams(ffmpeg, audio_path);
-    let video_ok = v_streams.video_codec == "h264" && v_streams.pix_fmt == "yuv420p";
+    let video_ok = is_copy_compatible_video(v_streams);
     let audio_ok = a_streams.audio_state == Mp4AudioState::Aac;
 
     let mut args: Vec<std::ffi::OsString> = vec![
@@ -1591,17 +1987,38 @@ pub fn mux_video_audio_ffmpeg(
     mux_video_audio_ffmpeg_with_streams(ffmpeg, video_path, audio_path, out_path, None)
 }
 
-#[allow(dead_code)]
-pub fn probe_mp4_audio_state(ffmpeg: &Path, path: &Path) -> Mp4AudioState {
-    probe_media_streams(ffmpeg, path).audio_state
+fn move_or_copy_atomically(
+    input_path: &Path,
+    out_path: &Path,
+    tag: &str,
+    ext: &str,
+    move_input: bool,
+) -> Result<(), String> {
+    if paths_refer_to_same_file(input_path, out_path) {
+        return Ok(());
+    }
+    if move_input {
+        return replace_file_atomically(input_path, out_path);
+    }
+    let temp_copy = unique_temp_media_path_near(out_path, tag, ext);
+    if let Err(err) = fs::copy(input_path, &temp_copy) {
+        let _ = fs::remove_file(&temp_copy);
+        return Err(err.to_string());
+    }
+    if let Err(err) = replace_file_atomically(&temp_copy, out_path) {
+        let _ = fs::remove_file(&temp_copy);
+        return Err(err);
+    }
+    Ok(())
 }
 
-pub fn normalize_video_mp4_with_streams(
+fn normalize_video_mp4_impl(
     ffmpeg: &Path,
     input_path: &Path,
     fallback_audio_path: Option<&Path>,
     out_path: &Path,
     preprobed: Option<&MediaStreamsInfo>,
+    move_input: bool,
 ) -> Result<Option<String>, String> {
     let owned;
     let streams = match preprobed {
@@ -1621,7 +2038,7 @@ pub fn normalize_video_mp4_with_streams(
         }
     }
 
-    let video_ok = streams.video_codec == "h264" && streams.pix_fmt == "yuv420p";
+    let video_ok = is_copy_compatible_video(streams);
     let has_audio = streams.audio_state != Mp4AudioState::Missing;
     let audio_ok = streams.audio_state == Mp4AudioState::Aac;
     let container_ok =
@@ -1633,17 +2050,7 @@ pub fn normalize_video_mp4_with_streams(
     };
 
     if video_ok && (audio_ok || !has_audio) && container_ok {
-        if !paths_refer_to_same_file(input_path, out_path) {
-            let temp_copy = unique_temp_media_path_near(out_path, "vcopy", "mp4");
-            if let Err(err) = fs::copy(input_path, &temp_copy) {
-                let _ = fs::remove_file(&temp_copy);
-                return Err(err.to_string());
-            }
-            if let Err(err) = replace_file_atomically(&temp_copy, out_path) {
-                let _ = fs::remove_file(&temp_copy);
-                return Err(err);
-            }
-        }
+        move_or_copy_atomically(input_path, out_path, "vcopy", "mp4", move_input)?;
         return Ok(warning);
     }
 
@@ -1694,6 +2101,40 @@ pub fn normalize_video_mp4_with_streams(
     Ok(warning)
 }
 
+pub fn normalize_video_mp4_with_streams(
+    ffmpeg: &Path,
+    input_path: &Path,
+    fallback_audio_path: Option<&Path>,
+    out_path: &Path,
+    preprobed: Option<&MediaStreamsInfo>,
+) -> Result<Option<String>, String> {
+    normalize_video_mp4_impl(
+        ffmpeg,
+        input_path,
+        fallback_audio_path,
+        out_path,
+        preprobed,
+        false,
+    )
+}
+
+pub fn normalize_video_mp4_with_streams_owned(
+    ffmpeg: &Path,
+    input_path: &Path,
+    fallback_audio_path: Option<&Path>,
+    out_path: &Path,
+    preprobed: Option<&MediaStreamsInfo>,
+) -> Result<Option<String>, String> {
+    normalize_video_mp4_impl(
+        ffmpeg,
+        input_path,
+        fallback_audio_path,
+        out_path,
+        preprobed,
+        true,
+    )
+}
+
 pub fn normalize_video_mp4(
     ffmpeg: &Path,
     input_path: &Path,
@@ -1701,11 +2142,6 @@ pub fn normalize_video_mp4(
     out_path: &Path,
 ) -> Result<Option<String>, String> {
     normalize_video_mp4_with_streams(ffmpeg, input_path, fallback_audio_path, out_path, None)
-}
-
-#[allow(dead_code)]
-pub fn transcode_mp4_audio_to_aac(ffmpeg: &Path, mp4_path: &Path) -> Result<(), String> {
-    normalize_video_mp4(ffmpeg, mp4_path, None, mp4_path).map(|_| ())
 }
 
 /// Extracts or encodes an audio-only `.m4a` (AAC stereo 192 kbps) track from any video or audio file.
@@ -1759,16 +2195,6 @@ pub fn extract_audio_aac_m4a_ffmpeg(
     extract_audio_aac_m4a_ffmpeg_with_streams(ffmpeg, input_path, out_path, None)
 }
 
-/// Ensures `mp4_path` is an unfragmented `+faststart` H.264 `yuv420p` + AAC `.mp4`.
-#[allow(dead_code)]
-pub fn ensure_mp4_aac_audio(
-    ffmpeg: &Path,
-    mp4_path: &Path,
-    fallback_audio_path: Option<&Path>,
-) -> Result<Option<String>, String> {
-    normalize_video_mp4(ffmpeg, mp4_path, fallback_audio_path, mp4_path)
-}
-
 fn is_alpha_or_lossless_pix_fmt(pix_fmt: &str) -> bool {
     let lower = pix_fmt.to_ascii_lowercase();
     [
@@ -1778,10 +2204,11 @@ fn is_alpha_or_lossless_pix_fmt(pix_fmt: &str) -> bool {
     .any(|pat| lower.contains(pat))
 }
 
-pub fn normalize_image_file(
+fn normalize_image_file_impl(
     ffmpeg: Option<&Path>,
     input_path: &Path,
     target_path: &Path,
+    move_input: bool,
 ) -> Result<PathBuf, String> {
     let head = read_file_head(input_path, 64)?;
     let detected = detect_image_format(&head).ok_or_else(|| {
@@ -1795,17 +2222,7 @@ pub fn normalize_image_file(
 
     if passthrough {
         let final_path = replace_path_extension(target_path, detected.ext);
-        if !paths_refer_to_same_file(input_path, &final_path) {
-            let temp_copy = unique_temp_media_path_near(&final_path, "imgcopy", detected.ext);
-            if let Err(err) = fs::copy(input_path, &temp_copy) {
-                let _ = fs::remove_file(&temp_copy);
-                return Err(err.to_string());
-            }
-            if let Err(err) = replace_file_atomically(&temp_copy, &final_path) {
-                let _ = fs::remove_file(&temp_copy);
-                return Err(err);
-            }
-        }
+        move_or_copy_atomically(input_path, &final_path, "imgcopy", detected.ext, move_input)?;
         return Ok(final_path);
     }
 
@@ -1835,18 +2252,46 @@ pub fn normalize_image_file(
             "1".into(),
         ]);
     }
-    run_ffmpeg_to_atomic_output(
+    if run_ffmpeg_to_atomic_output(
         ff,
         args,
         &final_path,
         "imgconv",
         out_ext,
         "image conversion",
-    )?;
+    )
+    .is_err()
+    {
+        let fallback_path = replace_path_extension(target_path, detected.ext);
+        move_or_copy_atomically(
+            input_path,
+            &fallback_path,
+            "imgcopy",
+            detected.ext,
+            move_input,
+        )?;
+        return Ok(fallback_path);
+    }
     Ok(final_path)
 }
 
-pub fn build_source_filename_stem(username: &str, taken_at: &str, shortcode: &str) -> String {
+pub fn normalize_image_file(
+    ffmpeg: Option<&Path>,
+    input_path: &Path,
+    target_path: &Path,
+) -> Result<PathBuf, String> {
+    normalize_image_file_impl(ffmpeg, input_path, target_path, false)
+}
+
+pub fn normalize_image_file_owned(
+    ffmpeg: Option<&Path>,
+    input_path: &Path,
+    target_path: &Path,
+) -> Result<PathBuf, String> {
+    normalize_image_file_impl(ffmpeg, input_path, target_path, true)
+}
+
+fn sanitize_filename_user_and_date(username: &str, taken_at: &str) -> (String, String) {
     let cleaned_user: String = username
         .trim()
         .chars()
@@ -1884,6 +2329,47 @@ pub fn build_source_filename_stem(username: &str, taken_at: &str, shortcode: &st
             .filter(|c| c.is_ascii_digit())
             .collect()
     };
+    (user_capped, date_part)
+}
+
+pub fn build_output_stem_preview(username: &str, taken_at: &str) -> String {
+    let (user_capped, date_part) = sanitize_filename_user_and_date(username, taken_at);
+    format!("{user_capped}-{date_part}-<hash>")
+}
+
+pub fn build_output_filename_preview(
+    stem_preview: &str,
+    kind: &str,
+    item_position: usize,
+    item_count: usize,
+) -> String {
+    let ext = if kind.eq_ignore_ascii_case("video") {
+        "mp4"
+    } else {
+        "jpg"
+    };
+    let stem = if item_count >= 10 {
+        format!("{stem_preview}-slide-{:02}", item_position + 1)
+    } else if item_count > 1 {
+        format!("{stem_preview}-slide-{}", item_position + 1)
+    } else {
+        stem_preview.to_string()
+    };
+    format!("{stem}.{ext}")
+}
+
+fn refresh_output_previews(post: &mut InspectedPost) {
+    let stem_preview = build_output_stem_preview(&post.username, &post.taken_at);
+    let item_count = post.items.len();
+    for (pos, item) in post.items.iter_mut().enumerate() {
+        item.output_filename_preview =
+            build_output_filename_preview(&stem_preview, &item.kind, pos, item_count);
+    }
+    post.output_stem_preview = stem_preview;
+}
+
+pub fn build_source_filename_stem(username: &str, taken_at: &str, shortcode: &str) -> String {
+    let (user_capped, date_part) = sanitize_filename_user_and_date(username, taken_at);
 
     let nanos = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -2031,25 +2517,18 @@ pub fn run_curl_text(
     if !is_safe_http_url(url) {
         return Err("Invalid Instagram URL.".to_string());
     }
+    let send_auth = is_instagram_app_host(url)
+        && !build_curl_stdin_headers(cookie_header, csrf_token).is_empty();
     let curl = if cfg!(windows) { "curl.exe" } else { "curl" };
     let mut cmd = Command::new(curl);
     apply_no_window(&mut cmd);
+    cmd.args(build_curl_transport_args(send_auth));
     cmd.args([
-        "--fail",
-        "--location",
-        "--proto",
-        "=http,https",
-        "--proto-redir",
-        "=http,https",
-        "--max-redirs",
-        "5",
-        "--silent",
-        "--show-error",
         "--compressed",
         "--connect-timeout",
-        "8",
+        "4",
         "--max-time",
-        "12",
+        "7",
         "--user-agent",
         DEFAULT_UA,
         "--referer",
@@ -2132,12 +2611,181 @@ pub fn is_complete_seed_post_for_url(
     })
 }
 
-pub fn is_complete_seed_post(
-    seed_json: &str,
+fn is_stub_carousel_json(raw_json: &str, post: &InspectedPost) -> bool {
+    if post.items.len() > 1
+        || !(raw_json.contains("carousel_media_count")
+            || raw_json.contains("\"media_type\":8")
+            || raw_json.contains("\"media_type\": 8"))
+    {
+        return false;
+    }
+    serde_json::from_str::<Value>(raw_json)
+        .ok()
+        .is_some_and(|val| json_indicates_multi_item_carousel(&val))
+}
+
+fn is_http_result_complete(
     post: &InspectedPost,
-    requested_shortcode: Option<&str>,
+    url_or_shortcode: &str,
+    requested_shortcode: &str,
+    raw_json: Option<&str>,
+    authoritative_api: bool,
 ) -> bool {
-    is_complete_seed_post_for_url(seed_json, post, requested_shortcode, None)
+    if post.username.trim().is_empty() || post.shortcode.trim().is_empty() || post.items.is_empty()
+    {
+        return false;
+    }
+    if !post.shortcode.eq_ignore_ascii_case(requested_shortcode) {
+        return false;
+    }
+    let all_items_playable = post.items.iter().all(|item| {
+        !item.formats.is_empty()
+            && item
+                .formats
+                .iter()
+                .all(|fmt| !fmt.video_url.trim().is_empty())
+    });
+    if !all_items_playable {
+        return false;
+    }
+    if crate::media_detect::is_video_route_url(Some(url_or_shortcode))
+        && !post.items.iter().any(|i| i.kind == "video")
+    {
+        return false;
+    }
+    if authoritative_api {
+        return !raw_json.is_some_and(|raw| is_stub_carousel_json(raw, post));
+    }
+    !post.caption.trim().is_empty()
+}
+
+fn inspect_via_http_cascade_with_fetcher<F>(
+    url_or_shortcode: &str,
+    has_ffmpeg: bool,
+    cancel: &AtomicBool,
+    mut fetch: F,
+) -> Result<InspectedPost, String>
+where
+    F: FnMut(&str, Option<&[(&str, String)]>) -> Result<String, String>,
+{
+    let shortcode = shortcode_from_url(url_or_shortcode)
+        .ok_or_else(|| "Enter a valid Instagram Post or Reel URL or shortcode.".to_string())?;
+    let mut best: Option<InspectedPost> = None;
+
+    let mut consider = |candidate: InspectedPost,
+                        raw_json: Option<&str>,
+                        authoritative_api: bool|
+     -> Option<InspectedPost> {
+        let merged = match best.take() {
+            Some(prev) => pick_richer_inspected_post(candidate, prev),
+            None => candidate,
+        };
+        if is_http_result_complete(
+            &merged,
+            url_or_shortcode,
+            &shortcode,
+            raw_json,
+            authoritative_api,
+        ) {
+            Some(merged)
+        } else {
+            best = Some(merged);
+            None
+        }
+    };
+
+    let cancelled_result = |best: Option<InspectedPost>| {
+        best.ok_or_else(|| "Instagram inspection cancelled.".to_string())
+    };
+
+    if cancel.load(Ordering::Acquire) {
+        return cancelled_result(best);
+    }
+    if let Some(media_id) = shortcode_to_media_id(&shortcode) {
+        let info_url = format!("https://www.instagram.com/api/v1/media/{media_id}/info/");
+        if let Ok(body) = fetch(&info_url, None) {
+            if let Some(post) = extract_post_from_json_text(&body, Some(&shortcode), has_ffmpeg) {
+                if let Some(done) = consider(post, Some(&body), true) {
+                    return Ok(done);
+                }
+            }
+        }
+    }
+
+    if cancel.load(Ordering::Acquire) {
+        return cancelled_result(best);
+    }
+    let a1_url = format!("https://www.instagram.com/p/{shortcode}/?__a=1&__d=dis");
+    if let Ok(body) = fetch(&a1_url, None) {
+        if let Some(post) = extract_post_from_json_text(&body, Some(&shortcode), has_ffmpeg) {
+            if let Some(done) = consider(post, Some(&body), true) {
+                return Ok(done);
+            }
+        }
+    }
+
+    if cancel.load(Ordering::Acquire) {
+        return cancelled_result(best);
+    }
+    let gql_vars = serde_json::json!({ "shortcode": shortcode }).to_string();
+    if let Ok(body) = fetch(
+        "https://www.instagram.com/api/graphql",
+        Some(&[
+            ("variables", gql_vars),
+            ("doc_id", "8845758582119845".to_string()),
+        ]),
+    ) {
+        if let Some(post) = extract_post_from_json_text(&body, Some(&shortcode), has_ffmpeg) {
+            if let Some(done) = consider(post, Some(&body), true) {
+                return Ok(done);
+            }
+        }
+    }
+
+    if cancel.load(Ordering::Acquire) {
+        return cancelled_result(best);
+    }
+    let embed_url = format!("https://www.instagram.com/p/{shortcode}/embed/captioned/");
+    if let Ok(html) = fetch(&embed_url, None) {
+        if let Some(post) = extract_post_from_html(&html, Some(&shortcode), has_ffmpeg) {
+            if let Some(done) = consider(post, None, false) {
+                return Ok(done);
+            }
+        }
+    }
+
+    if cancel.load(Ordering::Acquire) {
+        return cancelled_result(best);
+    }
+    let page_url = if is_safe_http_url(url_or_shortcode) && is_instagram_app_host(url_or_shortcode)
+    {
+        url_or_shortcode.to_string()
+    } else {
+        format!("https://www.instagram.com/p/{shortcode}/")
+    };
+    if let Ok(html) = fetch(&page_url, None) {
+        if let Some(post) = extract_post_from_html(&html, Some(&shortcode), has_ffmpeg) {
+            if let Some(done) = consider(post, None, false) {
+                return Ok(done);
+            }
+        }
+    }
+
+    best.ok_or_else(|| "Instagram did not return playable media from direct endpoints.".to_string())
+}
+
+pub fn inspect_via_http_cascade_cancellable(
+    url_or_shortcode: &str,
+    cookie_header: Option<&str>,
+    csrf_token: Option<&str>,
+    cancel: &AtomicBool,
+) -> Result<InspectedPost, String> {
+    inspect_via_http_cascade_with_fetcher(
+        url_or_shortcode,
+        find_ffmpeg_binary().is_some(),
+        cancel,
+        |url, post_form| run_curl_text(url, cookie_header, csrf_token, post_form),
+    )
 }
 
 pub fn inspect_via_http_cascade(
@@ -2145,111 +2793,63 @@ pub fn inspect_via_http_cascade(
     cookie_header: Option<&str>,
     csrf_token: Option<&str>,
 ) -> Result<InspectedPost, String> {
-    let shortcode = shortcode_from_url(url_or_shortcode)
-        .ok_or_else(|| "Enter a valid Instagram Post or Reel URL or shortcode.".to_string())?;
-    let has_ffmpeg = find_ffmpeg_binary().is_some();
+    let cancel = AtomicBool::new(false);
+    inspect_via_http_cascade_cancellable(url_or_shortcode, cookie_header, csrf_token, &cancel)
+}
 
-    if let Some(media_id) = shortcode_to_media_id(&shortcode) {
-        let info_url = format!("https://www.instagram.com/api/v1/media/{media_id}/info/");
-        if let Ok(body) = run_curl_text(&info_url, cookie_header, csrf_token, None) {
-            if let Some(post) = extract_post_from_json_text(&body, Some(&shortcode), has_ffmpeg) {
-                return Ok(post);
+fn merge_post_metadata(mut winner: InspectedPost, donor: InspectedPost) -> InspectedPost {
+    if winner.username.trim().is_empty() && !donor.username.trim().is_empty() {
+        winner.username = donor.username;
+    }
+    if winner.caption.trim().is_empty() && !donor.caption.trim().is_empty() {
+        winner.caption = donor.caption;
+    }
+    if winner.taken_at.trim().is_empty() && !donor.taken_at.trim().is_empty() {
+        winner.taken_at = donor.taken_at;
+    }
+    if winner.pk.trim().is_empty() && !donor.pk.trim().is_empty() {
+        winner.pk = donor.pk;
+    }
+    if winner.shortcode.trim().is_empty() && !donor.shortcode.trim().is_empty() {
+        winner.shortcode = donor.shortcode;
+    }
+    for (idx, item) in winner.items.iter_mut().enumerate() {
+        if item.thumbnail_url.is_none() {
+            if let Some(donor_thumb) = donor.items.get(idx).and_then(|d| d.thumbnail_url.clone()) {
+                item.thumbnail_url = Some(donor_thumb);
             }
         }
     }
-
-    let a1_url = format!("https://www.instagram.com/p/{shortcode}/?__a=1&__d=dis");
-    if let Ok(body) = run_curl_text(&a1_url, cookie_header, csrf_token, None) {
-        if let Some(post) = extract_post_from_json_text(&body, Some(&shortcode), has_ffmpeg) {
-            return Ok(post);
-        }
-    }
-
-    let gql_vars = serde_json::json!({ "shortcode": shortcode }).to_string();
-    if let Ok(body) = run_curl_text(
-        "https://www.instagram.com/api/graphql",
-        cookie_header,
-        csrf_token,
-        Some(&[
-            ("variables", gql_vars),
-            ("doc_id", "8845758582119845".to_string()),
-        ]),
-    ) {
-        if let Some(post) = extract_post_from_json_text(&body, Some(&shortcode), has_ffmpeg) {
-            return Ok(post);
-        }
-    }
-
-    let embed_url = format!("https://www.instagram.com/p/{shortcode}/embed/captioned/");
-    if let Ok(html) = run_curl_text(&embed_url, cookie_header, csrf_token, None) {
-        if let Some(post) = extract_post_from_html(&html, Some(&shortcode), has_ffmpeg) {
-            return Ok(post);
-        }
-    }
-
-    let page_url = if is_safe_http_url(url_or_shortcode) && is_instagram_app_host(url_or_shortcode)
-    {
-        url_or_shortcode.to_string()
-    } else {
-        format!("https://www.instagram.com/p/{shortcode}/")
-    };
-    if let Ok(html) = run_curl_text(&page_url, cookie_header, csrf_token, None) {
-        if let Some(post) = extract_post_from_html(&html, Some(&shortcode), has_ffmpeg) {
-            return Ok(post);
-        }
-    }
-
-    Err("Instagram did not return playable media from direct endpoints.".to_string())
+    refresh_output_previews(&mut winner);
+    winner
 }
 
 pub fn pick_richer_inspected_post(
     http_post: InspectedPost,
-    mut seed_post: InspectedPost,
+    seed_post: InspectedPost,
 ) -> InspectedPost {
     let same_shortcode = http_post.shortcode.is_empty()
         || seed_post.shortcode.is_empty()
         || http_post.shortcode == seed_post.shortcode;
+    if !same_shortcode {
+        return http_post;
+    }
+    let http_has_formats = http_post.items.iter().any(|item| !item.formats.is_empty());
     let seed_has_formats = seed_post.items.iter().any(|item| !item.formats.is_empty());
-    let http_has_video = http_post.items.iter().any(|i| i.kind == "video");
-    let seed_has_video = seed_post.items.iter().any(|i| i.kind == "video");
-    if same_shortcode && seed_has_formats && seed_has_video && !http_has_video {
-        if seed_post.username.is_empty() && !http_post.username.is_empty() {
-            seed_post.username = http_post.username;
-        }
-        if seed_post.caption.is_empty() && !http_post.caption.is_empty() {
-            seed_post.caption = http_post.caption;
-        }
-        if seed_post.taken_at.is_empty() && !http_post.taken_at.is_empty() {
-            seed_post.taken_at = http_post.taken_at;
-        }
-        return seed_post;
+    if !http_has_formats && seed_has_formats {
+        return merge_post_metadata(seed_post, http_post);
     }
-    if same_shortcode && seed_has_formats && seed_post.items.len() > http_post.items.len() {
-        if seed_post.username.is_empty() && !http_post.username.is_empty() {
-            seed_post.username = http_post.username;
-        }
-        if seed_post.caption.is_empty() && !http_post.caption.is_empty() {
-            seed_post.caption = http_post.caption;
-        }
-        if seed_post.taken_at.is_empty() && !http_post.taken_at.is_empty() {
-            seed_post.taken_at = http_post.taken_at;
-        }
-        return seed_post;
+    if http_has_formats && !seed_has_formats {
+        return merge_post_metadata(http_post, seed_post);
     }
-    let http_is_sparse_fallback = http_post.username.is_empty() && http_post.items.len() <= 1;
-    let seed_has_more_info = !seed_post.items.is_empty()
-        && (!seed_post.username.is_empty()
-            || seed_post.items.len() > http_post.items.len()
-            || seed_post.items[0].formats.len()
-                > http_post
-                    .items
-                    .first()
-                    .map(|i| i.formats.len())
-                    .unwrap_or(0));
-    if same_shortcode && http_is_sparse_fallback && seed_has_more_info {
-        seed_post
+    let http_is_sparse_fallback =
+        http_post.username.trim().is_empty() && http_post.items.len() <= 1;
+    let http_score = post_richness_score(&http_post, None);
+    let seed_score = post_richness_score(&seed_post, None);
+    if (seed_has_formats || http_is_sparse_fallback) && seed_score > http_score {
+        merge_post_metadata(seed_post, http_post)
     } else {
-        http_post
+        merge_post_metadata(http_post, seed_post)
     }
 }
 
@@ -2276,19 +2876,42 @@ pub fn unique_temp_media_path_near(target: &Path, tag: &str, ext: &str) -> PathB
     dir.join(format!(".ignow-{tag}-{ts}-{seq}.{ext}"))
 }
 
-pub fn replace_file_atomically(temp_path: &Path, target_path: &Path) -> Result<(), String> {
-    if fs::rename(temp_path, target_path).is_ok() {
+fn replace_file_with_ops<R, C>(
+    temp_path: &Path,
+    target_path: &Path,
+    mut rename_fn: R,
+    mut copy_fn: C,
+) -> Result<(), String>
+where
+    R: FnMut(&Path, &Path) -> std::io::Result<()>,
+    C: FnMut(&Path, &Path) -> std::io::Result<u64>,
+{
+    if !temp_path.exists() {
+        return Err(format!(
+            "Source temp file does not exist: {}",
+            temp_path.display()
+        ));
+    }
+    if rename_fn(temp_path, target_path).is_ok() {
         return Ok(());
     }
+    let target_existed = target_path.exists();
     let backup = unique_temp_media_path_near(target_path, "bak", "tmp");
-    let had_backup = target_path.exists() && fs::rename(target_path, &backup).is_ok();
-    let res = match fs::rename(temp_path, target_path) {
+    let had_backup = target_existed && rename_fn(target_path, &backup).is_ok();
+    let res = match rename_fn(temp_path, target_path) {
         Ok(()) => Ok(()),
-        Err(rename_err) => match fs::copy(temp_path, target_path) {
+        Err(rename_err) => match copy_fn(temp_path, target_path) {
             Ok(_) => Ok(()),
-            Err(copy_err) => Err(format!(
-                "Failed to replace destination file ({rename_err}; {copy_err})"
-            )),
+            Err(copy_err) => {
+                // Remove any partially written destination (required before Windows backup restore too),
+                // but never delete an unbacked-up pre-existing target file.
+                if !target_existed || had_backup {
+                    let _ = fs::remove_file(target_path);
+                }
+                Err(format!(
+                    "Failed to replace destination file ({rename_err}; {copy_err})"
+                ))
+            }
         },
     };
     let _ = fs::remove_file(temp_path);
@@ -2297,14 +2920,88 @@ pub fn replace_file_atomically(temp_path: &Path, target_path: &Path) -> Result<(
             let _ = fs::remove_file(&backup);
         }
     } else if had_backup {
-        let _ = fs::rename(&backup, target_path);
+        let _ = rename_fn(&backup, target_path);
     }
     res
+}
+
+pub fn replace_file_atomically(temp_path: &Path, target_path: &Path) -> Result<(), String> {
+    replace_file_with_ops(
+        temp_path,
+        target_path,
+        |src, dst| fs::rename(src, dst),
+        |src, dst| fs::copy(src, dst),
+    )
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn prefetch_slot_matches_key_and_consumes_once() {
+        let state = DownloaderProbeState::default();
+        let _ = state.start_prefetch("https://www.instagram.com/reel/ABC/".to_string());
+        assert!(state
+            .take_prefetch_for("https://www.instagram.com/reel/OTHER/")
+            .is_none());
+        let _ = state.start_prefetch("https://www.instagram.com/reel/ABC/".to_string());
+        assert!(state
+            .take_prefetch_for("https://www.instagram.com/reel/ABC/")
+            .is_some());
+        assert!(state
+            .take_prefetch_for("https://www.instagram.com/reel/ABC/")
+            .is_none());
+    }
+
+    #[tokio::test]
+    async fn prefetch_slot_does_not_discard_other_post_and_never_loses_wakeup() {
+        let state = DownloaderProbeState::default();
+        let producer = state.start_prefetch("https://www.instagram.com/reel/TARGET/".to_string());
+        assert!(state
+            .take_prefetch_for("https://www.instagram.com/reel/OTHER/")
+            .is_none());
+        let mut consumer = state
+            .take_prefetch_for("https://www.instagram.com/p/TARGET/")
+            .expect("mismatching take must leave TARGET prefetch intact");
+
+        let sample = InspectedPost {
+            shortcode: "TARGET".to_string(),
+            pk: "1".to_string(),
+            username: "tester".to_string(),
+            post_url: "https://www.instagram.com/reel/TARGET/".to_string(),
+            taken_at: String::new(),
+            caption: String::new(),
+            ffmpeg_available: false,
+            items: Vec::new(),
+            output_stem_preview: String::new(),
+        };
+        // Publish BEFORE wait() is called — must resolve immediately with zero lost wakeup.
+        producer.publish(Ok(sample.clone()));
+        let resolved = consumer
+            .wait(std::time::Duration::from_millis(500))
+            .await
+            .expect("pre-published result must resolve immediately")
+            .expect("expected Ok(post)");
+        assert_eq!(resolved.shortcode, "TARGET");
+
+        // Concurrent publish while waiting must also resolve cleanly.
+        let producer2 = state.start_prefetch("https://www.instagram.com/reel/CONC/".to_string());
+        let mut consumer2 = state
+            .take_prefetch_for("https://www.instagram.com/reel/CONC/")
+            .expect("CONC slot present");
+        let task = tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            producer2.publish(Ok(sample));
+        });
+        let resolved2 = consumer2
+            .wait(std::time::Duration::from_millis(500))
+            .await
+            .expect("concurrent publish must wake waiter")
+            .expect("expected Ok(post)");
+        task.await.unwrap();
+        assert_eq!(resolved2.shortcode, "TARGET");
+    }
 
     #[test]
     fn shortcode_and_media_id_roundtrip() {
@@ -2424,6 +3121,7 @@ mod tests {
             caption: "Blue winter lights".to_string(),
             ffmpeg_available: false,
             items: vec![],
+            output_stem_preview: String::new(),
         };
         let doc = format_caption_document(&post);
         assert!(doc.contains("Author: @derinjapan1"));
@@ -2621,11 +3319,13 @@ mod tests {
             taken_at: String::new(),
             caption: "OG fallback".to_string(),
             ffmpeg_available: true,
+            output_stem_preview: String::new(),
             items: vec![MediaItemSpec {
                 index: 0,
                 kind: "image".to_string(),
                 thumbnail_url: None,
                 formats: vec![],
+                output_filename_preview: String::new(),
             }],
         };
         let rich_seed = InspectedPost {
@@ -2636,18 +3336,21 @@ mod tests {
             taken_at: "2026-11-16T00:00:00Z".to_string(),
             caption: "Full carousel caption".to_string(),
             ffmpeg_available: true,
+            output_stem_preview: String::new(),
             items: vec![
                 MediaItemSpec {
                     index: 0,
                     kind: "video".to_string(),
                     thumbnail_url: None,
                     formats: vec![],
+                    output_filename_preview: String::new(),
                 },
                 MediaItemSpec {
                     index: 1,
                     kind: "image".to_string(),
                     thumbnail_url: None,
                     formats: vec![],
+                    output_filename_preview: String::new(),
                 },
             ],
         };
@@ -2779,6 +3482,7 @@ mod tests {
             taken_at: String::new(),
             caption: String::new(),
             ffmpeg_available: true,
+            output_stem_preview: String::new(),
             items: vec![post.items[0].clone()],
         };
         let picked = pick_richer_inspected_post(embed_http, post);
@@ -2823,23 +3527,26 @@ mod tests {
         .to_string();
         let full_post =
             extract_post_from_json_text(&full_seed, Some("DFullSeed1"), true).expect("full seed");
-        assert!(is_complete_seed_post(
+        assert!(is_complete_seed_post_for_url(
             &full_seed,
             &full_post,
-            Some("DFullSeed1")
+            Some("DFullSeed1"),
+            None
         ));
-        assert!(!is_complete_seed_post(
+        assert!(!is_complete_seed_post_for_url(
             &full_seed,
             &full_post,
-            Some("DOther99")
+            Some("DOther99"),
+            None
         ));
 
         let mut no_user = full_post.clone();
         no_user.username.clear();
-        assert!(!is_complete_seed_post(
+        assert!(!is_complete_seed_post_for_url(
             &full_seed,
             &no_user,
-            Some("DFullSeed1")
+            Some("DFullSeed1"),
+            None
         ));
 
         let stub_carousel_seed = serde_json::json!({
@@ -2856,10 +3563,11 @@ mod tests {
         .to_string();
         let stub_post = extract_post_from_json_text(&stub_carousel_seed, Some("DStubCaro1"), true)
             .expect("stub carousel seed");
-        assert!(!is_complete_seed_post(
+        assert!(!is_complete_seed_post_for_url(
             &stub_carousel_seed,
             &stub_post,
-            Some("DStubCaro1")
+            Some("DStubCaro1"),
+            None
         ));
     }
 
@@ -3231,5 +3939,482 @@ mod tests {
         assert_eq!(fs::read(&vid).unwrap(), fs::read(&out).unwrap());
         let _ = fs::remove_file(vid);
         let _ = fs::remove_file(out);
+    }
+
+    #[test]
+    fn prefetch_key_normalizes_reel_and_post_urls_to_shortcode() {
+        let state = DownloaderProbeState::default();
+        let _ = state.start_prefetch("https://www.instagram.com/reel/C9xABC123/?igsh=xyz".into());
+        assert!(state
+            .take_prefetch_for("https://www.instagram.com/p/C9xABC123/")
+            .is_some());
+        assert!(state
+            .take_prefetch_for("https://www.instagram.com/p/C9xABC123/")
+            .is_none());
+    }
+
+    #[test]
+    fn parse_og_description_extracts_username_and_strips_counts_prefix() {
+        let (user, cap) = parse_ig_og_description(
+            "12K likes, 45 comments - nightshots.tokyo on December 24, 2026: \"Shibuya rain at midnight.\".",
+        );
+        assert_eq!(user, "nightshots.tokyo");
+        assert_eq!(cap, "Shibuya rain at midnight.");
+        let (user2, cap2) = parse_ig_og_description("Sample IG caption from embed");
+        assert_eq!(user2, "");
+        assert_eq!(cap2, "Sample IG caption from embed");
+    }
+
+    #[test]
+    fn scan_skips_sparse_stub_and_ignores_accessibility_caption() {
+        let payload = serde_json::json!({
+            "stub": {
+                "code": "C9Rich01",
+                "media_type": 2,
+                "accessibility_caption": "Photo by creator on Dec 24, 2026. May be an image of a tree.",
+                "image_versions2": { "candidates": [{ "url": "https://cdn.instagram.com/cover.jpg", "width": 720, "height": 1280 }] }
+            },
+            "full": {
+                "code": "C9Rich01",
+                "media_type": 2,
+                "taken_at": 1735000000,
+                "user": { "username": "tokyo_creator" },
+                "caption": { "text": "Actual post caption" },
+                "video_versions": [{ "url": "https://cdn.instagram.com/v/full.mp4", "width": 1080, "height": 1920 }]
+            }
+        });
+        let post =
+            extract_post_from_json_text(&payload.to_string(), Some("C9Rich01"), true).unwrap();
+        assert_eq!(post.username, "tokyo_creator");
+        assert_eq!(post.caption, "Actual post caption");
+        assert_eq!(post.items[0].kind, "video");
+
+        let only_alt = serde_json::json!({
+            "code": "C9AltOnly",
+            "user": { "username": "altuser" },
+            "accessibility_caption": "Photo by altuser on Dec 24, 2026.",
+            "image_versions2": { "candidates": [{ "url": "https://cdn.instagram.com/photo.jpg", "width": 1080, "height": 1350 }] }
+        });
+        let alt_post =
+            extract_post_from_json_text(&only_alt.to_string(), Some("C9AltOnly"), true).unwrap();
+        assert_eq!(alt_post.caption, "");
+    }
+
+    #[test]
+    fn pick_richer_merges_missing_caption_and_username_both_ways() {
+        let http_no_caption = InspectedPost {
+            shortcode: "C9Merge1".into(),
+            pk: "123".into(),
+            username: "creator".into(),
+            post_url: "https://www.instagram.com/p/C9Merge1/".into(),
+            taken_at: String::new(),
+            caption: String::new(),
+            ffmpeg_available: true,
+            output_stem_preview: String::new(),
+            items: vec![MediaItemSpec {
+                index: 0,
+                kind: "video".into(),
+                thumbnail_url: None,
+                output_filename_preview: String::new(),
+                formats: vec![VideoFormat {
+                    id: "dash-0".into(),
+                    label: "1080p MP4".into(),
+                    width: 1080,
+                    height: 1920,
+                    bandwidth: 2000,
+                    codecs: "avc1".into(),
+                    ext: "mp4".into(),
+                    requires_mux: true,
+                    video_url: "https://cdn.instagram.com/v/1080.mp4".into(),
+                    audio_url: Some("https://cdn.instagram.com/a/1080.m4a".into()),
+                }],
+            }],
+        };
+        let seed_with_caption = InspectedPost {
+            shortcode: "C9Merge1".into(),
+            pk: "123".into(),
+            username: String::new(),
+            post_url: "https://www.instagram.com/p/C9Merge1/".into(),
+            taken_at: "2026-12-24T00:00:00Z".into(),
+            caption: "Merged caption!".into(),
+            ffmpeg_available: true,
+            output_stem_preview: String::new(),
+            items: vec![MediaItemSpec {
+                index: 0,
+                kind: "video".into(),
+                thumbnail_url: Some("https://cdn.instagram.com/thumb.jpg".into()),
+                output_filename_preview: String::new(),
+                formats: vec![VideoFormat {
+                    id: "prog-0".into(),
+                    label: "720p MP4".into(),
+                    width: 720,
+                    height: 1280,
+                    bandwidth: 900,
+                    codecs: "avc1".into(),
+                    ext: "mp4".into(),
+                    requires_mux: false,
+                    video_url: "https://cdn.instagram.com/v/720.mp4".into(),
+                    audio_url: None,
+                }],
+            }],
+        };
+        let merged = pick_richer_inspected_post(http_no_caption, seed_with_caption);
+        assert_eq!(merged.username, "creator");
+        assert_eq!(merged.caption, "Merged caption!");
+        assert_eq!(merged.taken_at, "2026-12-24T00:00:00Z");
+        assert_eq!(merged.output_stem_preview, "creator-20261224-<hash>");
+        assert_eq!(
+            merged.items[0].output_filename_preview,
+            "creator-20261224-<hash>.mp4"
+        );
+        assert_eq!(merged.items[0].formats[0].id, "dash-0");
+        assert_eq!(
+            merged.items[0].thumbnail_url.as_deref(),
+            Some("https://cdn.instagram.com/thumb.jpg")
+        );
+    }
+
+    #[test]
+    fn extract_post_from_html_picks_richest_wrapped_script_and_og_username() {
+        let html = r#"
+        <html><head>
+          <meta property="og:description" content="900 likes, 12 comments - film.tokyo on Dec 24, 2026: &quot;Real caption&quot;.">
+          <meta property="og:image" content="https://cdn.instagram.com/cover.jpg">
+        </head><body>
+          <script>window.__additionalDataLoaded('/p/C9Wrap1/', {"code":"C9Wrap1","media_type":2,"image_versions2":{"candidates":[{"url":"https://cdn.instagram.com/stub.jpg","width":720,"height":1280}]}});</script>
+          <script type="application/json">{"data":{"code":"C9Wrap1","media_type":2,"video_versions":[{"url":"https://cdn.instagram.com/v/real.mp4","width":1080,"height":1920}]}}</script>
+        </body></html>"#;
+        let post = extract_post_from_html(html, Some("C9Wrap1"), true).unwrap();
+        assert_eq!(post.username, "film.tokyo");
+        assert_eq!(post.caption, "Real caption");
+        assert_eq!(post.items[0].kind, "video");
+        assert_eq!(
+            post.items[0].formats[0].video_url,
+            "https://cdn.instagram.com/v/real.mp4"
+        );
+    }
+
+    #[test]
+    fn instagram_app_host_requires_https_and_blocks_link_shim() {
+        assert!(!is_instagram_app_host("http://www.instagram.com/p/ABC/"));
+        assert!(!is_instagram_app_host(
+            "https://l.instagram.com/?u=https://evil.com"
+        ));
+        assert!(!is_instagram_app_host(
+            "https://user@www.instagram.com/p/ABC/"
+        ));
+        assert!(!is_instagram_app_host(
+            r"https://www.instagram.com\@evil.com/"
+        ));
+        assert!(!is_instagram_app_host("https://www.instagram.com:8443/"));
+        assert!(!is_instagram_app_host(
+            "https://www.instagram.com/p/ABC/ extra"
+        ));
+        assert!(is_instagram_app_host("https://www.instagram.com/p/ABC/"));
+        assert!(is_instagram_app_host("https://instagram.com/p/ABC/"));
+        assert!(is_instagram_app_host(
+            "https://i.instagram.com/api/v1/media/1/info/"
+        ));
+        assert!(!is_safe_http_url(
+            "https://user:pass@www.instagram.com/p/ABC/"
+        ));
+        assert!(!is_safe_http_url(r"https://www.instagram.com\@evil.com/"));
+        assert!(!is_safe_http_url("https://www.instagram.com/p/ABC/ extra"));
+        assert!(!is_safe_http_url(" https://www.instagram.com/p/ABC/"));
+        assert!(!is_safe_http_url("https://www.instagram.com/p/ABC/ "));
+        assert!(!is_safe_http_url("\thttps://www.instagram.com/p/ABC/"));
+        assert!(!is_safe_http_url("https://www.instagram.com/p/ABC/\x07"));
+        assert!(is_safe_http_url("http://www.instagram.com/p/ABC/"));
+        assert!(is_safe_http_url("https://www.instagram.com/p/ABC/"));
+    }
+
+    #[test]
+    fn curl_args_disable_redirects_when_sending_auth_and_enable_globoff() {
+        let auth_args = build_curl_transport_args(true);
+        assert!(auth_args.contains(&"--globoff"));
+        let proto_idx = auth_args.iter().position(|a| *a == "--proto").unwrap();
+        assert_eq!(auth_args.get(proto_idx + 1).copied(), Some("=https"));
+        assert!(!auth_args.contains(&"--location"));
+
+        let media_args = build_curl_transport_args(false);
+        assert!(media_args.contains(&"--globoff"));
+        assert!(media_args.contains(&"--location"));
+    }
+
+    #[test]
+    fn shortcode_from_url_ignores_query_string_and_handles_uppercase_reel() {
+        assert_eq!(
+            shortcode_from_url("https://www.instagram.com/REEL/RealCode/?ref=/p/WrongCode"),
+            Some("RealCode".to_string())
+        );
+        assert_eq!(
+            shortcode_from_url("https://www.instagram.com/?ref=/p/WrongCode"),
+            None
+        );
+    }
+
+    #[test]
+    fn probe_media_streams_ignores_non_stream_metadata_lines() {
+        let stderr = "\
+Input #0, mov,mp4,m4a,3gp,3g2,mj2, from 'sample.mp4':\n\
+  Metadata:\n\
+    comment         : Video: custom\n\
+    description     : Audio: fake_codec\n\
+  Stream #0:0[0x1](und): Video: h264 (High) (avc1 / 0x31637661), yuvj420p(pc, bt709), 1080x1920\n\
+  Stream #0:1[0x2](und): Audio: aac (LC), 44100 Hz, stereo\n";
+        let mut info = MediaStreamsInfo {
+            container: String::new(),
+            video_codec: String::new(),
+            pix_fmt: String::new(),
+            audio_codec: String::new(),
+            audio_state: Mp4AudioState::Missing,
+            layout: Mp4Layout::default(),
+        };
+        parse_media_streams_stderr(stderr, &mut info);
+        assert_eq!(info.video_codec, "h264");
+        assert_eq!(info.pix_fmt, "yuvj420p");
+        assert_eq!(info.audio_codec, "aac");
+        assert_eq!(info.audio_state, Mp4AudioState::Aac);
+        assert!(is_copy_compatible_video(&info));
+    }
+
+    #[test]
+    fn unescape_url_single_pass_does_not_double_decode() {
+        assert_eq!(unescape_url("&amp;quot;"), "&quot;");
+        assert_eq!(
+            unescape_url(r"https:\/\/cdn.instagram.com\/a.mp4?x=1\u0026y=2"),
+            "https://cdn.instagram.com/a.mp4?x=1&y=2"
+        );
+        assert_eq!(unescape_url(r"\u0026quot;"), "&quot;");
+        assert_eq!(unescape_url(r"\\u0026"), r"\u0026");
+        assert_eq!(unescape_url("\\u000\u{00e9}"), "\\u000\u{00e9}");
+        assert_eq!(unescape_url("\\u12\u{2014}"), "\\u12\u{2014}");
+    }
+
+    #[test]
+    fn http_cascade_short_circuits_on_authoritative_captionless_api_and_honors_cancel() {
+        use std::sync::atomic::AtomicBool;
+        let cancel = AtomicBool::new(false);
+        let mut calls = Vec::new();
+        let captionless_api = serde_json::json!({
+            "items": [{
+                "code": "C9Capless1",
+                "pk": "123456",
+                "user": { "username": "creator" },
+                "caption": { "text": "" },
+                "video_versions": [{ "url": "https://cdn.instagram.com/v/capless.mp4", "width": 720, "height": 1280 }]
+            }]
+        })
+        .to_string();
+        let post = inspect_via_http_cascade_with_fetcher(
+            "https://www.instagram.com/reel/C9Capless1/",
+            true,
+            &cancel,
+            |url, _| {
+                calls.push(url.to_string());
+                if url.contains("/api/v1/media/") {
+                    Ok(captionless_api.clone())
+                } else {
+                    Err("should not fall through".to_string())
+                }
+            },
+        )
+        .expect("authoritative captionless api must succeed");
+        assert_eq!(post.shortcode, "C9Capless1");
+        assert_eq!(
+            calls.len(),
+            1,
+            "must short-circuit after stage 1, got {calls:?}"
+        );
+
+        let cancel_mid = AtomicBool::new(false);
+        let mut mid_calls = Vec::new();
+        let _ = inspect_via_http_cascade_with_fetcher(
+            "https://www.instagram.com/reel/C9Capless1/",
+            true,
+            &cancel_mid,
+            |url, _| {
+                mid_calls.push(url.to_string());
+                cancel_mid.store(true, Ordering::Release);
+                Err("transient".to_string())
+            },
+        );
+        assert_eq!(
+            mid_calls.len(),
+            1,
+            "cancel must halt cascade before stage 2, got {mid_calls:?}"
+        );
+
+        let cancel_mismatch = AtomicBool::new(false);
+        let mut mismatch_calls = Vec::new();
+        let mismatched_api = serde_json::json!({
+            "items": [{
+                "code": "WrongPost99",
+                "pk": "999999",
+                "user": { "username": "other_creator" },
+                "caption": { "text": "" },
+                "video_versions": [{ "url": "https://cdn.instagram.com/v/wrong.mp4", "width": 720, "height": 1280 }]
+            }]
+        })
+        .to_string();
+        let matched = inspect_via_http_cascade_with_fetcher(
+            "https://www.instagram.com/reel/C9Capless1/",
+            true,
+            &cancel_mismatch,
+            |url, _| {
+                mismatch_calls.push(url.to_string());
+                if url.contains("/api/v1/media/") {
+                    Ok(mismatched_api.clone())
+                } else if url.contains("?__a=1") {
+                    Ok(captionless_api.clone())
+                } else {
+                    Err("should not fall through past stage 2".to_string())
+                }
+            },
+        )
+        .expect("stage 2 matching shortcode must win");
+        assert_eq!(matched.shortcode, "C9Capless1");
+        assert_eq!(
+            mismatch_calls.len(),
+            2,
+            "mismatched captionless API response must not short-circuit, got {mismatch_calls:?}"
+        );
+
+        let cancel_stub = AtomicBool::new(false);
+        let mut stub_calls = Vec::new();
+        let stub_carousel_api = serde_json::json!({
+            "items": [{
+                "code": "C9CaroStub",
+                "pk": "777777",
+                "user": { "username": "creator" },
+                "caption": { "text": "" },
+                "carousel_media_count": 3,
+                "image_versions2": {
+                    "candidates": [{ "url": "https://cdn.instagram.com/v/cover.jpg", "width": 1080, "height": 1350 }]
+                }
+            }]
+        })
+        .to_string();
+        let full_carousel_api = serde_json::json!({
+            "items": [{
+                "code": "C9CaroStub",
+                "pk": "777777",
+                "user": { "username": "creator" },
+                "caption": { "text": "" },
+                "carousel_media_count": 2,
+                "carousel_media": [
+                    { "image_versions2": { "candidates": [{ "url": "https://cdn.instagram.com/v/1.jpg", "width": 1080, "height": 1350 }] } },
+                    { "image_versions2": { "candidates": [{ "url": "https://cdn.instagram.com/v/2.jpg", "width": 1080, "height": 1350 }] } }
+                ]
+            }]
+        })
+        .to_string();
+        let caro = inspect_via_http_cascade_with_fetcher(
+            "https://www.instagram.com/p/C9CaroStub/",
+            true,
+            &cancel_stub,
+            |url, _| {
+                stub_calls.push(url.to_string());
+                if url.contains("/api/v1/media/") {
+                    Ok(stub_carousel_api.clone())
+                } else if url.contains("?__a=1") {
+                    Ok(full_carousel_api.clone())
+                } else {
+                    Err("should not fall through past stage 2".to_string())
+                }
+            },
+        )
+        .expect("stage 2 full carousel must win");
+        assert_eq!(caro.items.len(), 2);
+        assert_eq!(
+            stub_calls.len(),
+            2,
+            "stub captionless carousel API response must not short-circuit, got {stub_calls:?}"
+        );
+    }
+
+    #[test]
+    fn replace_file_atomically_cleans_partial_target_on_copy_error() {
+        let target = unique_temp_media_path("atom-partial-target", "mp4");
+        let temp = unique_temp_media_path_near(&target, "atom-partial-src", "mp4");
+        fs::write(&temp, b"new-bytes").unwrap();
+        let _ = fs::remove_file(&target);
+
+        let res = replace_file_with_ops(
+            &temp,
+            &target,
+            |_, _| Err(std::io::Error::other("simulated rename failure")),
+            |_, dst| {
+                fs::write(dst, b"partial-bytes")?;
+                Err(std::io::Error::other("simulated disk full"))
+            },
+        );
+        assert!(res.is_err());
+        assert!(
+            !target.exists(),
+            "partial target file must be removed when fallback copy fails with !had_backup"
+        );
+        assert!(!temp.exists(), "temp file must be removed on failure");
+
+        // Verify had_backup == true removes partial target before restoring backup.
+        let target2 = unique_temp_media_path("atom-restore-target", "mp4");
+        let temp2 = unique_temp_media_path_near(&target2, "atom-restore-src", "mp4");
+        fs::write(&target2, b"original").unwrap();
+        fs::write(&temp2, b"replacement").unwrap();
+        let res2 = replace_file_with_ops(
+            &temp2,
+            &target2,
+            |src, dst| {
+                if src == temp2 {
+                    Err(std::io::Error::other("cross-device"))
+                } else {
+                    fs::rename(src, dst)
+                }
+            },
+            |_, dst| {
+                fs::write(dst, b"partial-corrupt")?;
+                Err(std::io::Error::other("disk full"))
+            },
+        );
+        assert!(res2.is_err());
+        assert_eq!(fs::read(&target2).unwrap(), b"original");
+        let _ = fs::remove_file(&target2);
+
+        // Verify pre-existing target is preserved when backup rename fails and copy fails.
+        let target3 = unique_temp_media_path("atom-preserve-target", "mp4");
+        let temp3 = unique_temp_media_path_near(&target3, "atom-preserve-src", "mp4");
+        fs::write(&target3, b"untouched-original").unwrap();
+        fs::write(&temp3, b"replacement").unwrap();
+        let res3 = replace_file_with_ops(
+            &temp3,
+            &target3,
+            |_, _| Err(std::io::Error::other("rename locked")),
+            |_, _| Err(std::io::Error::other("copy denied")),
+        );
+        assert!(res3.is_err());
+        assert_eq!(
+            fs::read(&target3).unwrap(),
+            b"untouched-original",
+            "unbacked-up pre-existing target must not be deleted on copy failure"
+        );
+        assert!(!temp3.exists(), "temp file must be removed on failure");
+        let _ = fs::remove_file(&target3);
+    }
+
+    #[test]
+    fn normalize_image_file_falls_back_to_passthrough_when_ffmpeg_fails() {
+        let src_webp = unique_temp_media_path("norm-fallback-src", "webp");
+        let target_jpg = unique_temp_media_path("norm-fallback-dst", "jpg");
+        let webp_bytes = b"RIFF\x1a\x00\x00\x00WEBPVP8 \x0e\x00\x00\x00\x30\x01\x00\x9d\x01\x2a\x01\x00\x01\x00\x00\x00\x00\x00";
+        fs::write(&src_webp, webp_bytes).unwrap();
+        let _ = fs::remove_file(&target_jpg);
+
+        let missing_ffmpeg = PathBuf::from("ig-now-definitely-nonexistent-ffmpeg-binary-12345");
+        let out = normalize_image_file(Some(&missing_ffmpeg), &src_webp, &target_jpg)
+            .expect("ffmpeg failure should fall back to passthrough");
+        assert_eq!(out.extension().and_then(|e| e.to_str()), Some("webp"));
+        assert_eq!(fs::read(&out).unwrap(), webp_bytes);
+        let _ = fs::remove_file(&src_webp);
+        let _ = fs::remove_file(&out);
     }
 }

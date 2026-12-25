@@ -423,12 +423,6 @@
           "markdownDescription": "Enables the get_audio_status command without any pre-configured scope."
         },
         {
-          "description": "Enables the get_settings command without any pre-configured scope.",
-          "type": "string",
-          "const": "allow-get-settings",
-          "markdownDescription": "Enables the get_settings command without any pre-configured scope."
-        },
-        {
           "description": "Enables the inspect_instagram_post command without any pre-configured scope.",
           "type": "string",
           "const": "allow-inspect-instagram-post",
@@ -451,12 +445,6 @@
           "type": "string",
           "const": "allow-open-external-url",
           "markdownDescription": "Enables the open_external_url command without any pre-configured scope."
-        },
-        {
-          "description": "Enables the prepare_download_folder command without any pre-configured scope.",
-          "type": "string",
-          "const": "allow-prepare-download-folder",
-          "markdownDescription": "Enables the prepare_download_folder command without any pre-configured scope."
         },
         {
           "description": "Enables the report_dm_unread command without any pre-configured scope.",
@@ -493,12 +481,6 @@
           "type": "string",
           "const": "allow-take-pending-downloader-context",
           "markdownDescription": "Enables the take_pending_downloader_context command without any pre-configured scope."
-        },
-        {
-          "description": "Enables the test_message_notification command without any pre-configured scope.",
-          "type": "string",
-          "const": "allow-test-message-notification",
-          "markdownDescription": "Enables the test_message_notification command without any pre-configured scope."
         },
         {
           "description": "Enables the update_settings command without any pre-configured scope.",
@@ -549,12 +531,6 @@
           "markdownDescription": "Denies the get_audio_status command without any pre-configured scope."
         },
         {
-          "description": "Denies the get_settings command without any pre-configured scope.",
-          "type": "string",
-          "const": "deny-get-settings",
-          "markdownDescription": "Denies the get_settings command without any pre-configured scope."
-        },
-        {
           "description": "Denies the inspect_instagram_post command without any pre-configured scope.",
           "type": "string",
           "const": "deny-inspect-instagram-post",
@@ -577,12 +553,6 @@
           "type": "string",
           "const": "deny-open-external-url",
           "markdownDescription": "Denies the open_external_url command without any pre-configured scope."
-        },
-        {
-          "description": "Denies the prepare_download_folder command without any pre-configured scope.",
-          "type": "string",
-          "const": "deny-prepare-download-folder",
-          "markdownDescription": "Denies the prepare_download_folder command without any pre-configured scope."
         },
         {
           "description": "Denies the report_dm_unread command without any pre-configured scope.",
@@ -619,12 +589,6 @@
           "type": "string",
           "const": "deny-take-pending-downloader-context",
           "markdownDescription": "Denies the take_pending_downloader_context command without any pre-configured scope."
-        },
-        {
-          "description": "Denies the test_message_notification command without any pre-configured scope.",
-          "type": "string",
-          "const": "deny-test-message-notification",
-          "markdownDescription": "Denies the test_message_notification command without any pre-configured scope."
         },
         {
           "description": "Denies the update_settings command without any pre-configured scope.",

@@ -23,7 +23,7 @@ pub struct AppSettings {
 impl Default for AppSettings {
     fn default() -> Self {
         Self {
-            borderless_titlebar: false,
+            borderless_titlebar: true,
             show_image_download_button: true,
             show_sidebar_following_button: true,
             mute_reels_by_default: false,
@@ -103,9 +103,12 @@ pub fn save_settings(dir: &Path, settings: &AppSettings) -> Result<(), String> {
     fs::create_dir_all(dir).map_err(|e| e.to_string())?;
     let clean = sanitize_settings(settings.clone());
     let path = dir.join(SETTINGS_FILE_NAME);
-    let tmp = dir.join(format!("{SETTINGS_FILE_NAME}.tmp"));
+    let tmp = crate::downloader::unique_temp_media_path_near(&path, "settings", "tmp");
     let body = serde_json::to_string_pretty(&clean).map_err(|e| e.to_string())?;
-    fs::write(&tmp, body).map_err(|e| e.to_string())?;
+    if let Err(err) = fs::write(&tmp, body) {
+        let _ = fs::remove_file(&tmp);
+        return Err(err.to_string());
+    }
     crate::downloader::replace_file_atomically(&tmp, &path)
 }
 
@@ -131,11 +134,20 @@ impl SettingsState {
         clean
     }
 
-    pub fn patch(&self, patch: SettingsPatch) -> AppSettings {
+    pub fn update_with<F>(
+        &self,
+        patch: SettingsPatch,
+        persist: F,
+    ) -> Result<(AppSettings, AppSettings), String>
+    where
+        F: FnOnce(&AppSettings) -> Result<(), String>,
+    {
         let mut guard = self.inner.lock().unwrap_or_else(|p| p.into_inner());
-        let next = apply_patch(guard.clone(), patch);
+        let prev = guard.clone();
+        let next = apply_patch(prev.clone(), patch);
+        persist(&next)?;
         *guard = next.clone();
-        next
+        Ok((prev, next))
     }
 }
 
@@ -146,7 +158,7 @@ mod tests {
     #[test]
     fn defaults_and_partial_patch_preserve_other_fields() {
         let base = AppSettings::default();
-        assert!(!base.borderless_titlebar);
+        assert!(base.borderless_titlebar);
         assert!(base.show_image_download_button);
         assert!(base.show_sidebar_following_button);
         assert!(!base.mute_reels_by_default);
@@ -156,13 +168,13 @@ mod tests {
         let patched = apply_patch(
             base,
             SettingsPatch {
-                borderless_titlebar: Some(true),
+                borderless_titlebar: Some(false),
                 show_image_download_button: Some(false),
                 appearance: Some("AMOLED".to_string()),
                 ..Default::default()
             },
         );
-        assert!(patched.borderless_titlebar);
+        assert!(!patched.borderless_titlebar);
         assert!(!patched.show_image_download_button);
         assert!(patched.show_sidebar_following_button);
         assert_eq!(patched.appearance, "amoled");
@@ -196,5 +208,64 @@ mod tests {
         assert_eq!(loaded, original);
         assert!(settings_init_js(&loaded).contains("\"borderlessTitlebar\":true"));
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn concurrent_saves_use_unique_temp_files_without_corrupting_json() {
+        use std::sync::Arc;
+        use std::thread;
+
+        let dir = Arc::new(std::env::temp_dir().join(format!(
+            "ignow-settings-concurrent-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        )));
+        let _ = fs::remove_dir_all(&*dir);
+        fs::create_dir_all(&*dir).unwrap();
+
+        let mut handles = Vec::new();
+        for tid in 0..8u64 {
+            let dir_c = Arc::clone(&dir);
+            handles.push(thread::spawn(move || {
+                for iter in 0..20u64 {
+                    let s = AppSettings {
+                        last_update_check_at: tid * 100 + iter,
+                        appearance: if (tid + iter) % 2 == 0 {
+                            "amoled".to_string()
+                        } else {
+                            "graphite".to_string()
+                        },
+                        ..Default::default()
+                    };
+                    let _ = save_settings(&dir_c, &s);
+                    let loaded = load_settings(&dir_c);
+                    assert!(matches!(
+                        loaded.appearance.as_str(),
+                        "match" | "graphite" | "amoled"
+                    ));
+                }
+            }));
+        }
+        for h in handles {
+            h.join().unwrap();
+        }
+
+        let raw = fs::read_to_string(dir.join(SETTINGS_FILE_NAME)).expect("settings.json exists");
+        let parsed: AppSettings =
+            serde_json::from_str(&raw).expect("settings.json must stay valid JSON");
+        assert!(matches!(parsed.appearance.as_str(), "graphite" | "amoled"));
+        let leftover_tmp: Vec<_> = fs::read_dir(&*dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_name().to_string_lossy().ends_with(".tmp"))
+            .collect();
+        let _ = fs::remove_dir_all(&*dir);
+        assert!(
+            leftover_tmp.is_empty(),
+            "unexpected leftover temp files: {leftover_tmp:?}"
+        );
     }
 }

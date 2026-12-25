@@ -29,7 +29,7 @@ This guide provides everything you need to know about setting up your developmen
 
 ### macOS (Apple Silicon & Intel)
 - **Xcode Command Line Tools**: `xcode-select --install`
-- macOS 10.15 Catalina or newer
+- macOS 11 Big Sur or newer
 
 ### Linux (x64)
 - **Electron-for-Linux (`electron-linux/`)** runtime & packaging dependencies:
@@ -55,15 +55,15 @@ sudo apt update && sudo apt install -y \
 
 ```
 IG-Now/
-├── frontend/                     # Assets shared by Tauri & electron-linux + injected scripts & tests
+├── frontend/                     # Assets shared by Tauri & electron-linux + injected scripts
 │   ├── downloader.html           # Standalone native IG-Now Downloader window shell
 │   ├── downloader.js             # Downloader inspection, carousel/caption state & IPC calls
 │   ├── direct-messages.js        # DM link extraction, unread reporting & scroll fixes
-│   ├── instagram-tools.js        # Injected Instagram helpers (video bar, sidebar nav, Notes clip modal)
-│   └── *.test.*                  # Frontend unit tests (links, direct-messages, instagram-tools, downloader)
+│   └── instagram-tools.js        # Injected Instagram helpers (video bar, sidebar nav, Notes clip modal)
+├── tests/frontend/               # Frontend unit tests (links, direct-messages, instagram-tools, downloader)
 ├── electron-linux/               # Electron-for-Linux desktop host & packaging (.AppImage, .deb, .rpm)
 │   ├── main.js                   # Window lifecycle, tray, IPC origin gates, WSLg/Wayland flags
-│   ├── backend.js                # Media normalization, FFmpeg/curl helpers, autostart & URL validation
+│   ├── backend.js                # Persistent NDJSON RPC bridge to the shared Rust ig-now-backend engine
 │   ├── preload-instagram.js      # Sandboxed contextBridge shim & script injector for instagram.com
 │   ├── preload-downloader.js     # Sandboxed contextBridge shim for local downloader.html
 │   ├── package.json              # Electron & electron-builder config (desktopName, targets)
@@ -110,7 +110,7 @@ node --check frontend/downloader.js
 # 2. Check Rust formatting, compilation & unit tests
 cargo fmt --manifest-path src-tauri/Cargo.toml --all -- --check
 cargo check --manifest-path src-tauri/Cargo.toml --locked
-cargo test --manifest-path src-tauri/Cargo.toml --locked --lib
+cargo test --manifest-path src-tauri/Cargo.toml --locked --all-targets
 
 # 3. Verify Electron-for-Linux (on Linux / WSL)
 cd electron-linux
@@ -137,7 +137,7 @@ Before opening a Pull Request, please ensure the following verification checks p
 
 1. Root `npm test` and `node --check` pass on `frontend/instagram-tools.js`, `frontend/direct-messages.js`, and `frontend/downloader.js`.
 2. `cargo fmt --manifest-path src-tauri/Cargo.toml --all -- --check` adheres to standard Rust formatting.
-3. `cargo check --manifest-path src-tauri/Cargo.toml --locked` and `cargo test --manifest-path src-tauri/Cargo.toml --locked --lib` complete with zero errors.
+3. `cargo check --manifest-path src-tauri/Cargo.toml --locked` and `cargo test --manifest-path src-tauri/Cargo.toml --locked --all-targets` complete with zero errors.
 4. `cd electron-linux && npm test` and `node --check` pass across `backend.js`, `main.js`, `preload-instagram.js`, `preload-downloader.js`, and `test.cjs`.
 5. **Manual Functional Smoke Test:**
    - App launches cleanly into Instagram with no visual flash.

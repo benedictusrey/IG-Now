@@ -59,8 +59,13 @@ pub fn load_saved_zoom(dir: &Path) -> f64 {
 pub fn save_zoom(dir: &Path, factor: f64) {
     let _ = fs::create_dir_all(dir);
     let path = dir.join("zoom.json");
+    let tmp = crate::downloader::unique_temp_media_path_near(&path, "zoom", "tmp");
     let body = serde_json::json!({ "zoom": clamp_zoom(factor) }).to_string();
-    let _ = fs::write(path, body);
+    if fs::write(&tmp, body).is_ok() {
+        let _ = crate::downloader::replace_file_atomically(&tmp, &path);
+    } else {
+        let _ = fs::remove_file(&tmp);
+    }
 }
 
 #[derive(Default)]
@@ -182,5 +187,59 @@ mod tests {
         assert_eq!(state.get("instagram"), 1.1);
         assert_eq!(state.apply_action("instagram", ZoomAction::Reset), 1.0);
         assert_eq!(state.get("downloader"), 0.9);
+    }
+
+    #[test]
+    fn concurrent_saves_use_unique_temp_files_without_corrupting_json() {
+        use std::sync::Arc;
+        use std::thread;
+
+        let stamp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let dir = Arc::new(std::env::temp_dir().join(format!(
+            "ignow-zoom-concurrent-{}-{}",
+            std::process::id(),
+            stamp
+        )));
+        let _ = fs::remove_dir_all(&*dir);
+        fs::create_dir_all(&*dir).unwrap();
+
+        let mut handles = Vec::new();
+        for tid in 0..8u64 {
+            let dir_c = Arc::clone(&dir);
+            handles.push(thread::spawn(move || {
+                for iter in 0..20u64 {
+                    let factor = 0.5 + (((tid * 20 + iter) % 15) as f64) * 0.1;
+                    save_zoom(&dir_c, factor);
+                    let raw = fs::read_to_string(dir_c.join("zoom.json"));
+                    if let Ok(text) = raw {
+                        let parsed: serde_json::Value = serde_json::from_str(&text)
+                            .expect("zoom.json must never be torn/corrupt");
+                        assert!(parsed.get("zoom").and_then(|v| v.as_f64()).is_some());
+                    }
+                }
+            }));
+        }
+        for h in handles {
+            h.join().unwrap();
+        }
+
+        let raw = fs::read_to_string(dir.join("zoom.json")).expect("zoom.json exists");
+        let parsed: serde_json::Value =
+            serde_json::from_str(&raw).expect("final zoom.json must be valid JSON");
+        let val = parsed.get("zoom").and_then(|v| v.as_f64()).unwrap();
+        assert!((MIN_ZOOM..=MAX_ZOOM).contains(&val));
+        let leftover_tmp: Vec<_> = fs::read_dir(&*dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_name().to_string_lossy().ends_with(".tmp"))
+            .collect();
+        let _ = fs::remove_dir_all(&*dir);
+        assert!(
+            leftover_tmp.is_empty(),
+            "unexpected leftover temp files: {leftover_tmp:?}"
+        );
     }
 }

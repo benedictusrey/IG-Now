@@ -2,7 +2,6 @@
 
 const { spawn } = require("node:child_process");
 const fs = require("node:fs");
-const fsp = fs.promises;
 const os = require("node:os");
 const path = require("node:path");
 const readline = require("node:readline");
@@ -42,6 +41,37 @@ function isAllowedInstagramNavUrl(raw) {
   }
 }
 
+function isAllowedInstagramIpcOrigin(raw) {
+  if (typeof raw !== "string") return false;
+  if (/[\x00-\x1f\x7f]/.test(raw)) return false;
+  const trimmed = raw.trim();
+  if (!trimmed || /\s/.test(trimmed) || trimmed.includes("\\")) return false;
+  try {
+    const parsed = new URL(trimmed);
+    if (parsed.protocol !== "https:") return false;
+    if (parsed.username || parsed.password || parsed.port !== "") return false;
+    const host = parsed.hostname.toLowerCase();
+    return host === "instagram.com" || host === "www.instagram.com";
+  } catch {
+    return false;
+  }
+}
+
+function isDownloaderFileOrigin(rawUrl, expectedFileUrl) {
+  if (typeof rawUrl !== "string" || typeof expectedFileUrl !== "string") return false;
+  if (/[\x00-\x1f\x7f]/.test(rawUrl) || /[\x00-\x1f\x7f]/.test(expectedFileUrl)) return false;
+  try {
+    const parsed = new URL(rawUrl);
+    const expected = new URL(expectedFileUrl);
+    if (parsed.protocol !== "file:" || expected.protocol !== "file:") return false;
+    if (parsed.hostname !== "" || expected.hostname !== "") return false;
+    const norm = (p) => path.posix.normalize(decodeURIComponent(p));
+    return norm(parsed.pathname) === norm(expected.pathname);
+  } catch {
+    return false;
+  }
+}
+
 function toMediaBuffer(data) {
   if (Buffer.isBuffer(data)) return data;
   if (ArrayBuffer.isView(data)) return Buffer.from(data.buffer, data.byteOffset, data.byteLength);
@@ -52,21 +82,6 @@ function toMediaBuffer(data) {
 
 function sanitizeHeaderValue(raw) {
   return String(raw ?? "").replace(/[\r\n\0]/g, "");
-}
-
-function cookieHeaderAndCsrfFromPairs(pairs) {
-  const seen = new Set();
-  const cookies = [];
-  let csrfToken = null;
-  for (const [rawKey, rawVal] of pairs || []) {
-    const key = sanitizeHeaderValue(rawKey).trim();
-    const val = sanitizeHeaderValue(rawVal).trim();
-    if (!key || !val || seen.has(key.toLowerCase())) continue;
-    seen.add(key.toLowerCase());
-    cookies.push(`${key}=${val}`);
-    if (key.toLowerCase() === "csrftoken") csrfToken = val;
-  }
-  return { cookieHeader: cookies.length ? cookies.join("; ") : null, csrfToken };
 }
 
 function resolveAssetDirs(baseDir = __dirname, resourcesPath = process.resourcesPath) {
@@ -86,19 +101,41 @@ function resolveAssetDirs(baseDir = __dirname, resourcesPath = process.resources
 
 function resolveBackendBinaryPath(baseDir = __dirname, resourcesPath = process.resourcesPath) {
   const binName = process.platform === "win32" ? "ig-now-backend.exe" : "ig-now-backend";
-  const candidates = [];
-  if (process.env.IGNOW_BACKEND_BIN) candidates.push(process.env.IGNOW_BACKEND_BIN);
+  const priorityCandidates = [];
+  if (process.env.IGNOW_BACKEND_BIN) priorityCandidates.push(process.env.IGNOW_BACKEND_BIN);
   if (typeof resourcesPath === "string" && resourcesPath.length > 0) {
-    candidates.push(path.join(resourcesPath, "bin", binName));
+    priorityCandidates.push(path.join(resourcesPath, "bin", binName));
   }
-  candidates.push(path.join(baseDir, "bin", binName));
+  const priorityHit = priorityCandidates.find((p) => p && fs.existsSync(p));
+  if (priorityHit) return priorityHit;
+
+  const devCandidates = [path.join(baseDir, "bin", binName)];
   if (process.env.CARGO_TARGET_DIR) {
-    candidates.push(path.join(process.env.CARGO_TARGET_DIR, "release", binName));
-    candidates.push(path.join(process.env.CARGO_TARGET_DIR, "debug", binName));
+    devCandidates.push(path.join(process.env.CARGO_TARGET_DIR, "release", "examples", binName));
+    devCandidates.push(path.join(process.env.CARGO_TARGET_DIR, "debug", "examples", binName));
+    devCandidates.push(path.join(process.env.CARGO_TARGET_DIR, "release", binName));
+    devCandidates.push(path.join(process.env.CARGO_TARGET_DIR, "debug", binName));
   }
-  candidates.push(path.resolve(baseDir, "..", "src-tauri", "target", "release", binName));
-  candidates.push(path.resolve(baseDir, "..", "src-tauri", "target", "debug", binName));
-  return candidates.find((p) => p && fs.existsSync(p)) || candidates[0];
+  devCandidates.push(path.resolve(baseDir, "..", "src-tauri", "target", "release", "examples", binName));
+  devCandidates.push(path.resolve(baseDir, "..", "src-tauri", "target", "debug", "examples", binName));
+  devCandidates.push(path.resolve(baseDir, "..", "src-tauri", "target", "release", binName));
+  devCandidates.push(path.resolve(baseDir, "..", "src-tauri", "target", "debug", binName));
+
+  let bestPath = null;
+  let bestMtime = -1;
+  for (const p of devCandidates) {
+    if (!p) continue;
+    try {
+      const mtime = fs.statSync(p).mtimeMs;
+      if (mtime > bestMtime) {
+        bestMtime = mtime;
+        bestPath = p;
+      }
+    } catch {
+      // Candidate does not exist.
+    }
+  }
+  return bestPath || priorityCandidates[0] || devCandidates[0];
 }
 
 class RustBackendClient {
@@ -118,15 +155,23 @@ class RustBackendClient {
     if (this.child && !this.child.killed && this.child.exitCode === null) {
       return this.child;
     }
+    if (this.restarts >= this.maxRestarts) {
+      throw new Error(`Rust backend exceeded maximum restart attempts (${this.maxRestarts}).`);
+    }
     const bin = this.binaryPath || resolveBackendBinaryPath();
     if (!bin || !fs.existsSync(bin)) {
       throw new Error(`Rust backend helper binary not found at "${bin}". Run "npm run build:backend".`);
     }
     this.shuttingDown = false;
-    const child = spawn(bin, [], { stdio: ["pipe", "pipe", "pipe"] });
+    const child = spawn(bin, [], {
+      stdio: ["pipe", "pipe", "ignore"],
+      detached: process.platform !== "win32",
+    });
     this.child = child;
-    this.rl = readline.createInterface({ input: child.stdout });
-    this.rl.on("line", (line) => {
+    const rl = readline.createInterface({ input: child.stdout });
+    this.rl = rl;
+    rl.on("line", (line) => {
+      if (this.child !== child) return;
       let msg;
       try {
         msg = JSON.parse(line);
@@ -134,23 +179,33 @@ class RustBackendClient {
         return;
       }
       const entry = this.pending.get(msg.id);
-      if (!entry) return;
+      if (!entry || entry.child !== child) return;
+      if (typeof msg.event === "string") {
+        if (typeof entry.onEvent === "function") entry.onEvent(msg.event, msg.payload);
+        return;
+      }
       clearTimeout(entry.timer);
       this.pending.delete(msg.id);
-      if (msg.ok) entry.resolve(msg.value);
-      else entry.reject(new Error(msg.error || "Rust backend RPC error."));
+      if (msg.ok) {
+        this.restarts = 0;
+        entry.resolve(msg.value);
+      } else {
+        entry.reject(new Error(msg.error || "Rust backend RPC error."));
+      }
     });
     const failAll = (err) => {
-      for (const [, entry] of this.pending) {
-        clearTimeout(entry.timer);
-        entry.reject(err);
-      }
-      this.pending.clear();
-      if (this.rl) {
+      if (this.child !== child) return;
+      this.child = null;
+      if (this.rl === rl) {
         try { this.rl.close(); } catch { /* ignore */ }
         this.rl = null;
       }
-      if (this.child === child) this.child = null;
+      for (const [id, entry] of this.pending) {
+        if (entry.child !== child) continue;
+        clearTimeout(entry.timer);
+        this.pending.delete(id);
+        entry.reject(err);
+      }
       if (!this.shuttingDown && this.restarts < this.maxRestarts) {
         this.restarts += 1;
       }
@@ -164,6 +219,19 @@ class RustBackendClient {
   }
 
   call(op, params = {}, timeoutMs = this.timeoutMs) {
+    const onEvent = timeoutMs && typeof timeoutMs === "object" && typeof timeoutMs.onEvent === "function"
+      ? timeoutMs.onEvent
+      : null;
+    const effectiveTimeout =
+      typeof timeoutMs === "number" && Number.isFinite(timeoutMs) && timeoutMs > 0
+        ? timeoutMs
+        : timeoutMs &&
+            typeof timeoutMs === "object" &&
+            typeof timeoutMs.timeoutMs === "number" &&
+            Number.isFinite(timeoutMs.timeoutMs) &&
+            timeoutMs.timeoutMs > 0
+          ? timeoutMs.timeoutMs
+          : this.timeoutMs;
     return new Promise((resolve, reject) => {
       let child;
       try {
@@ -175,10 +243,10 @@ class RustBackendClient {
       const id = this.seq++;
       const timer = setTimeout(() => {
         this.pending.delete(id);
-        reject(new Error(`Rust backend RPC timeout for "${op}" after ${timeoutMs}ms.`));
-      }, timeoutMs);
+        reject(new Error(`Rust backend RPC timeout for "${op}" after ${effectiveTimeout}ms.`));
+      }, effectiveTimeout);
       if (typeof timer.unref === "function") timer.unref();
-      this.pending.set(id, { resolve, reject, timer });
+      this.pending.set(id, { resolve, reject, timer, child, onEvent });
       try {
         child.stdin.write(`${JSON.stringify({ id, op, params })}\n`);
       } catch (err) {
@@ -202,9 +270,17 @@ class RustBackendClient {
       entry.reject(new Error("Rust backend shutting down."));
     }
     this.pending.clear();
-    if (child && !child.killed) {
+    if (child && child.exitCode === null && !child.killed) {
       try { child.stdin.end(); } catch { /* ignore */ }
-      try { child.kill(); } catch { /* ignore */ }
+      try {
+        if (process.platform !== "win32" && Number.isInteger(child.pid) && child.pid > 0) {
+          process.kill(-child.pid, "SIGTERM");
+        } else {
+          child.kill();
+        }
+      } catch {
+        try { child.kill(); } catch { /* ignore */ }
+      }
     }
   }
 }
@@ -217,38 +293,6 @@ function rpc(op, params = {}, timeoutMs) {
 
 function shutdown() {
   defaultClient.shutdown();
-}
-
-function uniqueTempPath(tag = "tmp", ext = "bin") {
-  return path.join(os.tmpdir(), `ignow-${tag}-${process.pid}-${Date.now()}-${Math.random().toString(16).slice(2)}.${ext}`);
-}
-
-async function replaceFileAtomically(tempPath, targetPath) {
-  try {
-    await fsp.rename(tempPath, targetPath);
-    return;
-  } catch {
-    await fsp.copyFile(tempPath, targetPath);
-    await fsp.rm(tempPath, { force: true }).catch(() => {});
-  }
-}
-
-class UnreadTracker {
-  constructor() {
-    this.count = null;
-    this.lastAlertMs = null;
-  }
-
-  update(count, suppress, nowMs = Date.now()) {
-    const clamped = Math.max(0, Math.min(9999, Math.trunc(Number(count) || 0)));
-    const prev = this.count;
-    this.count = clamped;
-    const increased = prev !== null && clamped > prev;
-    if (!increased || suppress) return false;
-    if (this.lastAlertMs !== null && nowMs - this.lastAlertMs < 5000) return false;
-    this.lastAlertMs = nowMs;
-    return true;
-  }
 }
 
 function getAutostartDesktopPath(env = process.env) {
@@ -285,24 +329,6 @@ function setAutostartEnabled(enabled, execCommand, env = process.env) {
   return false;
 }
 
-function computeCenteredWorkAreaFrame(workArea, defaultW, defaultH, minW, minH, overheadW = 0, overheadH = 0) {
-  const waX = Number(workArea?.x) || 0;
-  const waY = Number(workArea?.y) || 0;
-  const waW = Math.max(0, Number(workArea?.width) || defaultW);
-  const waH = Math.max(0, Number(workArea?.height) || defaultH);
-  const ohW = Math.max(0, Number(overheadW) || 0);
-  const ohH = Math.max(0, Number(overheadH) || 0);
-  const maxInnerW = Math.max(1, waW - ohW);
-  const maxInnerH = Math.max(1, waH - ohH);
-  const effectiveMinW = Math.min(minW, maxInnerW);
-  const effectiveMinH = Math.min(minH, maxInnerH);
-  const width = Math.max(effectiveMinW, Math.min(defaultW, maxInnerW));
-  const height = Math.max(effectiveMinH, Math.min(defaultH, maxInnerH));
-  const x = waX + Math.floor(Math.max(0, waW - (width + ohW)) / 2);
-  const y = waY + Math.floor(Math.max(0, waH - (height + ohH)) / 2);
-  return { width, height, x, y, minWidth: effectiveMinW, minHeight: effectiveMinH };
-}
-
 function estimateChromeOverhead(outerBounds, contentBounds, requestedPos) {
   let overheadW = Math.max(0, (outerBounds?.width || 0) - (contentBounds?.width || 0));
   let overheadH = Math.max(0, (outerBounds?.height || 0) - (contentBounds?.height || 0));
@@ -317,46 +343,18 @@ function estimateChromeOverhead(outerBounds, contentBounds, requestedPos) {
   return { overheadW, overheadH };
 }
 
-function buildAboutJs(version, logoB64, options = {}) {
-  const safeVer = String(version || "2.5.5").replace(/[^\w.-]/g, "");
-  const safeB64 = String(logoB64 || "").replace(/[^A-Za-z0-9+/=]/g, "");
-  const disableBackdropBlur =
-    typeof options.disableBackdropBlur === "boolean"
-      ? options.disableBackdropBlur
-      : isWslEnvironment();
-  const overlayBgCss = disableBackdropBlur
-    ? "background:rgba(6,7,10,0.90);"
-    : "background:rgba(6,7,10,0.80);backdrop-filter:blur(10px);-webkit-backdrop-filter:blur(10px);";
-  return `(function(){
-  var ID='__ignow_about',STYLE_ID='__ignow_about_style';
-  var old=document.getElementById(ID);
-  if(old){if(typeof old.__ignowClose==='function')old.__ignowClose();else old.remove();return;}
-  var prevStyle=document.getElementById(STYLE_ID);if(prevStyle)prevStyle.remove();
-  var styleEl=document.createElement('style');styleEl.id=STYLE_ID;
-  styleEl.textContent='#'+ID+'{position:fixed;inset:0;${overlayBgCss}display:flex;align-items:center;justify-content:center;padding:20px;z-index:2147483647;font-family:"Segoe UI Variable Text","Segoe UI",-apple-system,BlinkMacSystemFont,Roboto,sans-serif;opacity:0;transition:opacity 160ms ease;}#'+ID+'[data-open="1"]{opacity:1;}#'+ID+' *{box-sizing:border-box;}#'+ID+'_card{width:520px;max-width:100%;max-height:88vh;overflow-y:auto;background:#101217;border:1px solid rgba(255,255,255,0.12);border-radius:14px;box-shadow:0 24px 64px rgba(0,0,0,0.78);color:#f4f5f7;text-align:left;}#'+ID+' .ignow-ab-btn{height:34px;padding:0 14px;background:#191c23;color:#e5e7eb;font:500 12px/1 inherit;border:1px solid rgba(255,255,255,0.15);border-radius:8px;cursor:pointer;}#'+ID+' .ignow-ab-btn--primary{background:#f4f5f7;color:#0b0c0f;border-color:#f4f5f7;font-weight:600;}';
-  (document.head||document.documentElement).appendChild(styleEl);
-  function close(){document.removeEventListener('keydown',esc,true);var o=document.getElementById(ID);if(o)o.remove();var s=document.getElementById(STYLE_ID);if(s)s.remove();}
-  function esc(e){if(e.key==='Escape'){e.preventDefault();close();}}
-  document.addEventListener('keydown',esc,true);
-  var o=document.createElement('div');o.id=ID;o.setAttribute('role','dialog');o.setAttribute('aria-modal','true');o.__ignowClose=close;o.onclick=function(e){if(e.target===o)close();};
-  var c=document.createElement('div');c.id=ID+'_card';c.style.cssText='padding:22px;display:flex;flex-direction:column;gap:14px;';
-  var h=document.createElement('div');h.style.cssText='display:flex;align-items:center;gap:12px;';
-  var img=document.createElement('img');img.style.cssText='width:42px;height:42px;border-radius:10px;';if('${safeB64}')img.src='data:image/png;base64,${safeB64}';img.alt='IG-Now';
-  var t=document.createElement('div');t.innerHTML='<strong style="font-size:17px">IG-Now v${safeVer}</strong><div style="font-size:12px;color:#a4aab6">Desktop Client · Rust Backend + Electron (Linux)</div>';
-  h.appendChild(img);h.appendChild(t);c.appendChild(h);
-  var p=document.createElement('p');p.style.cssText='margin:0;font-size:12.5px;color:#c4cad6;line-height:1.5;';p.textContent='Powered by the shared IG-Now Rust media, detection, and downloader engine.';c.appendChild(p);
-  var f=document.createElement('div');f.style.cssText='display:flex;justify-content:flex-end;gap:8px;';
-  var b=document.createElement('button');b.type='button';b.className='ignow-ab-btn ignow-ab-btn--primary';b.textContent='Close';b.onclick=close;f.appendChild(b);c.appendChild(f);
-  o.appendChild(c);document.body.appendChild(o);requestAnimationFrame(function(){o.setAttribute('data-open','1');b.focus();});
-})();`;
-}
-
 function buildAutostartExecCommand(isPackaged = false, execPath = process.execPath, appDir = __dirname, env = process.env) {
   if (isPackaged) {
     const appImagePath = typeof env?.APPIMAGE === "string" ? env.APPIMAGE.trim() : "";
     return `"${appImagePath || execPath}" --minimized`;
   }
   return `"${execPath}" "${appDir}" --minimized`;
+}
+
+function buildRelaunchOptions(env = process.env, argv = process.argv) {
+  const appImage = typeof env?.APPIMAGE === "string" ? env.APPIMAGE.trim() : "";
+  const args = (Array.isArray(argv) ? argv.slice(1) : []).filter((a) => a !== "--minimized");
+  return { ...(appImage ? { execPath: appImage } : {}), args };
 }
 
 function resolveDownloadsBaseDir(electronDownloadsPath, homeDir = os.homedir()) {
@@ -366,19 +364,44 @@ function resolveDownloadsBaseDir(electronDownloadsPath, homeDir = os.homedir()) 
   return path.join(base, "IG-Now");
 }
 
+let cachedIsWsl = null;
+
 function isWslEnvironment(env = process.env, osRelease = null) {
-  if (env && (env.WSL_DISTRO_NAME || env.WSL_INTEROP || env.WSL2_GUI_APPS_ENABLED)) return true;
-  if (typeof osRelease === "string") return /microsoft|wsl/i.test(osRelease);
-  try {
-    return /microsoft|wsl/i.test(fs.readFileSync("/proc/sys/kernel/osrelease", "utf8"));
-  } catch {
-    return false;
+  const useCache = env === process.env && osRelease === null;
+  if (useCache && cachedIsWsl !== null) return cachedIsWsl;
+  let result = false;
+  if (env && (env.WSL_DISTRO_NAME || env.WSL_INTEROP || env.WSL2_GUI_APPS_ENABLED)) {
+    result = true;
+  } else if (typeof osRelease === "string") {
+    result = /microsoft|wsl/i.test(osRelease);
+  } else {
+    try {
+      result = /microsoft|wsl/i.test(fs.readFileSync("/proc/sys/kernel/osrelease", "utf8"));
+    } catch {
+      result = false;
+    }
   }
+  if (useCache) cachedIsWsl = result;
+  return result;
 }
 
 function shouldDisableGpuCompositing(platform = process.platform, argv = process.argv, env = process.env, osRelease = null) {
   if (platform !== "linux" || !isWslEnvironment(env, osRelease)) return false;
   return !(Array.isArray(argv) && argv.includes("--disable-gpu-compositing"));
+}
+
+function isBackdropBlurDisabled(platform = process.platform, argv = process.argv, env = process.env, osRelease = null) {
+  if (hasCliSwitch(argv, "disable-gpu-compositing") || hasCliSwitch(argv, "disable-gpu")) {
+    return true;
+  }
+  return platform === "linux" && isWslEnvironment(env, osRelease);
+}
+
+function livePageSettings(settings, launchBorderless) {
+  return {
+    ...(settings && typeof settings === "object" ? settings : {}),
+    borderlessTitlebar: Boolean(launchBorderless),
+  };
 }
 
 function hasCliSwitch(argv, name) {
@@ -444,62 +467,31 @@ function getLinuxStartupSwitches(platform = process.platform, argv = process.arg
   return switches;
 }
 
-const DEFAULT_SETTINGS = {
-  borderlessTitlebar: false,
-  showImageDownloadButton: true,
-  showSidebarFollowingButton: true,
-  muteReelsByDefault: false,
-  muteAppAudio: false,
-  appearance: "match",
-  autoCheckUpdates: true,
-  lastUpdateCheckAt: 0,
-};
-
-function sanitizeSettings(raw) {
-  const src = raw && typeof raw === "object" ? raw : {};
-  const appRaw = typeof src.appearance === "string" ? src.appearance.trim().toLowerCase() : "";
-  const appearance = appRaw === "graphite" || appRaw === "amoled" ? appRaw : "match";
-  const ts = Number(src.lastUpdateCheckAt);
-  return {
-    borderlessTitlebar: typeof src.borderlessTitlebar === "boolean" ? src.borderlessTitlebar : DEFAULT_SETTINGS.borderlessTitlebar,
-    showImageDownloadButton: typeof src.showImageDownloadButton === "boolean" ? src.showImageDownloadButton : DEFAULT_SETTINGS.showImageDownloadButton,
-    showSidebarFollowingButton: typeof src.showSidebarFollowingButton === "boolean" ? src.showSidebarFollowingButton : DEFAULT_SETTINGS.showSidebarFollowingButton,
-    muteReelsByDefault: typeof src.muteReelsByDefault === "boolean" ? src.muteReelsByDefault : DEFAULT_SETTINGS.muteReelsByDefault,
-    muteAppAudio: typeof src.muteAppAudio === "boolean" ? src.muteAppAudio : DEFAULT_SETTINGS.muteAppAudio,
-    appearance,
-    autoCheckUpdates: typeof src.autoCheckUpdates === "boolean" ? src.autoCheckUpdates : DEFAULT_SETTINGS.autoCheckUpdates,
-    lastUpdateCheckAt: Number.isFinite(ts) && ts >= 0 ? Math.floor(ts) : 0,
-  };
-}
-
 module.exports = {
   DEFAULT_UA,
-  DEFAULT_SETTINGS,
-  sanitizeSettings,
   RustBackendClient,
   rpc,
   shutdown,
   resolveBackendBinaryPath,
   isSafeHttpUrl,
   isAllowedInstagramNavUrl,
+  isAllowedInstagramIpcOrigin,
+  isDownloaderFileOrigin,
   toMediaBuffer,
   sanitizeHeaderValue,
-  cookieHeaderAndCsrfFromPairs,
-  uniqueTempPath,
-  replaceFileAtomically,
-  UnreadTracker,
   getAutostartDesktopPath,
   isAutostartEnabled,
   buildAutostartDesktopEntry,
   setAutostartEnabled,
-  computeCenteredWorkAreaFrame,
   estimateChromeOverhead,
-  buildAboutJs,
   resolveAssetDirs,
   buildAutostartExecCommand,
+  buildRelaunchOptions,
   resolveDownloadsBaseDir,
   isWslEnvironment,
   shouldDisableGpuCompositing,
+  isBackdropBlurDisabled,
+  livePageSettings,
   shouldDisableChromiumSandbox,
   isWaylandOzoneSession,
   getLinuxStartupSwitches,

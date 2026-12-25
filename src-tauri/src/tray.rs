@@ -20,6 +20,8 @@ use tauri_plugin_shell::ShellExt;
 /// every toggle — the menu must never show a stale ON/OFF.
 const AUTOSTART_ON: &str = "Launch on Startup: On";
 const AUTOSTART_OFF: &str = "Launch on Startup: Off";
+const REFRESH_PAGE_JS: &str =
+    "window.__ignowRefresh ? window.__ignowRefresh({ source: 'tray' }) : window.location.reload();";
 
 fn resolve_autostart_enabled(after_toggle: Option<bool>, fallback_previous: bool) -> bool {
     after_toggle.unwrap_or(fallback_previous)
@@ -359,53 +361,91 @@ pub(crate) const ABOUT_JS: &str = r##"(function() {
   var prevStyle = document.getElementById(STYLE_ID);
   if (prevStyle) prevStyle.remove();
 
-  var isLinuxWebKit = /Linux/i.test(navigator.platform || '') && !/(?:Chrome|Chromium|Edg)\//i.test(navigator.userAgent || '');
+  var blurCss = __BLUR_CSS__;
   var styleEl = document.createElement('style');
   styleEl.id = STYLE_ID;
   styleEl.textContent =
-    '#' + ID + '{position:fixed;inset:0;background:' + (isLinuxWebKit ? 'rgba(6,7,10,0.88)' : 'rgba(6,7,10,0.80);backdrop-filter:blur(10px);-webkit-backdrop-filter:blur(10px)') + ';' +
-    'display:flex;align-items:center;justify-content:center;padding:20px;z-index:2147483647;' +
-    'font-family:"Segoe UI Variable Text","Segoe UI",-apple-system,BlinkMacSystemFont,Roboto,sans-serif;opacity:0;transition:opacity 160ms ease;}' +
+    '/* Hallmark · shape: modal · theme: sunset-studio (custom) · v2.5.7 */' +
+    '/* critique: 492px About dialog with soft Sunset top key light, inset bevel, darkroom screen-blended IG monogram, full-bleed row hairlines, animated exit */' +
+    '#' + ID + '{' +
+      'color-scheme:dark;' +
+      '--ab-surface:#0e0b12;--ab-well:#1a1522;--ab-well-hover:#2d253b;' +
+      '--ab-border:rgba(255,244,248,0.085);--ab-border-strong:rgba(255,244,248,0.16);--ab-border-control:rgba(255,244,248,0.40);--ab-border-hover:rgba(255,244,248,0.50);' +
+      '--ab-scrim:rgba(7,5,9,0.84);--ab-scrim-solid:rgba(7,5,9,0.94);' +
+      '--ab-bloom-amber:rgba(245,166,35,0.11);--ab-bloom-rose:rgba(244,63,126,0.075);' +
+      '--ab-bevel:rgba(255,244,248,0.14);--ab-shadow:0 32px 80px rgba(0,0,0,0.84);' +
+      '--ab-logo-bg:radial-gradient(circle at 28% 18%,rgba(245,166,35,0.20),rgba(244,63,126,0.14) 55%,var(--ab-well));' +
+      '--ab-sheen:rgba(255,255,255,0.16);--ab-btn-shadow:rgba(0,0,0,0.48);' +
+      '--ab-ink:#faf5f7;--ab-ink-contrast:#fff6f9;--ab-muted:#c2b6c9;--ab-dim:#9d90a6;' +
+      '--ab-amber:#f5a623;--ab-accent:#c91f5c;--ab-accent-hover:#b51b53;--ab-accent-grad:linear-gradient(135deg,#c91f5c 0%,#a8184e 100%);--ab-accent-grad-hover:linear-gradient(135deg,#b51b53 0%,#961444 100%);--ab-accent-soft:rgba(244,63,126,0.14);--ab-accent-border:rgba(244,63,126,0.42);--ab-accent-text:#ff7aa8;' +
+      '--ab-ok:#34d399;--ab-ok-soft:rgba(52,211,153,0.14);--ab-focus:#f5a623;--ab-sel:rgba(244,63,126,0.28);' +
+      '--ab-scroll:rgba(194,182,201,0.30);--ab-scroll-hover:rgba(244,63,126,0.48);' +
+      '--ab-sans:"Segoe UI Variable Text","Segoe UI","SF Pro Text",-apple-system,BlinkMacSystemFont,Roboto,sans-serif;' +
+      '--ab-mono:ui-monospace,"Cascadia Mono",SFMono-Regular,Menlo,Consolas,monospace;' +
+      '--ab-ease:cubic-bezier(0.23,1,0.32,1);' +
+      'position:fixed;inset:0;' + blurCss +
+      'display:flex;align-items:center;justify-content:center;padding:20px;z-index:2147483647;' +
+      'font:13px/1.5 var(--ab-sans);opacity:0;transition:opacity 180ms var(--ab-ease);-webkit-font-smoothing:antialiased;}' +
     '#' + ID + '[data-open="1"]{opacity:1;}' +
+    '#' + ID + '[data-open="0"]{pointer-events:none;transition:opacity 160ms var(--ab-ease);}' +
     '#' + ID + ' *{box-sizing:border-box;}' +
-    '#' + ID + ' ::selection{background:rgba(59,130,246,0.32);color:#f8fafc;}' +
-    '#' + ID + '_card{width:540px;max-width:100%;max-height:88vh;overflow-y:auto;background:#101217;' +
-    'border:1px solid rgba(255,255,255,0.12);border-radius:14px;box-shadow:0 24px 64px rgba(0,0,0,0.78);color:#f4f5f7;text-align:left;' +
-    'transform:translateY(6px) scale(0.99);transition:transform 180ms cubic-bezier(0.2,0.8,0.2,1);scrollbar-width:thin;scrollbar-color:rgba(255,255,255,0.22) transparent;}' +
+    '#' + ID + ' ::selection{background:var(--ab-sel);color:var(--ab-ink);}' +
+    '#' + ID + '_card{position:relative;width:min(492px,100%);max-height:90dvh;overflow-y:auto;scrollbar-width:thin;scrollbar-color:var(--ab-scroll) transparent;' +
+      'background:radial-gradient(ellipse 76% 126px at 50% 0%,var(--ab-bloom-amber),var(--ab-bloom-rose) 48%,transparent 78%),var(--ab-surface);' +
+      'border:1px solid var(--ab-border-strong);border-radius:16px;box-shadow:inset 0 1px 0 var(--ab-bevel),var(--ab-shadow);padding:24px;color:var(--ab-ink);text-align:left;' +
+      'transform:translateY(8px) scale(0.97);transition:transform 200ms var(--ab-ease);outline:none;}' +
+    '#' + ID + '_card::-webkit-scrollbar{width:6px;height:6px;}' +
+    '#' + ID + '_card::-webkit-scrollbar-track{background:transparent;}' +
+    '#' + ID + '_card::-webkit-scrollbar-button{display:none;width:0;height:0;}' +
+    '#' + ID + '_card::-webkit-scrollbar-thumb{background:var(--ab-scroll);border-radius:999px;}' +
+    '#' + ID + '_card::-webkit-scrollbar-thumb:hover{background:var(--ab-scroll-hover);}' +
     '#' + ID + '[data-open="1"] #' + ID + '_card{transform:translateY(0) scale(1);}' +
-    '#' + ID + '_card::-webkit-scrollbar{width:6px;}' +
-    '#' + ID + '_card::-webkit-scrollbar-thumb{background:rgba(255,255,255,0.22);border-radius:999px;}' +
-    '#' + ID + ' .ignow-ab-btn{height:34px;padding:0 14px;background:#191c23;color:#e5e7eb;font:500 12px/1 inherit;' +
-    'border:1px solid rgba(255,255,255,0.15);border-radius:8px;cursor:pointer;display:inline-flex;align-items:center;gap:6px;' +
-    'transition:background 120ms ease,border-color 120ms ease,transform 80ms ease;}' +
-    '#' + ID + ' .ignow-ab-btn:hover{background:#232731;border-color:rgba(255,255,255,0.28);}' +
-    '#' + ID + ' .ignow-ab-btn:active{transform:translateY(1px);}' +
-    '#' + ID + ' .ignow-ab-btn--primary{background:#f4f5f7;color:#0b0c0f;border-color:#f4f5f7;font-weight:600;}' +
-    '#' + ID + ' .ignow-ab-btn--primary:hover{background:#e4e7ec;border-color:#e4e7ec;}' +
-    '#' + ID + ' .ignow-ab-iconbtn{width:32px;height:32px;padding:0;justify-content:center;}' +
-    '#' + ID + ' .ignow-ab-ver{display:inline-flex;align-items:center;gap:5px;padding:3px 9px;border-radius:999px;' +
-    'background:#191c23;border:1px solid rgba(255,255,255,0.14);color:#d7dce5;font:500 12px/1.2 ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;' +
-    'cursor:pointer;transition:background 120ms ease,border-color 120ms ease;}' +
-    '#' + ID + ' .ignow-ab-ver:hover{background:#232731;border-color:rgba(255,255,255,0.28);color:#f4f5f7;}' +
-    '#' + ID + ' .ignow-ab-link{color:#f4f5f7;text-decoration:underline;text-underline-offset:3px;font-weight:600;cursor:pointer;}' +
-    '#' + ID + ' .ignow-ab-link:hover{color:#93c5fd;}' +
-    '#' + ID + ' .ignow-ab-btn:focus-visible,#' + ID + ' .ignow-ab-ver:focus-visible,#' + ID + ' .ignow-ab-link:focus-visible,#' + ID + '_card:focus-visible{outline:2px solid #3b82f6;outline-offset:2px;}' +
-    '#' + ID + ' .ignow-ab-grid{display:grid;grid-template-columns:1fr 1fr;gap:14px 20px;}' +
-    '#' + ID + ' .ignow-ab-feat{display:flex;align-items:flex-start;gap:10px;min-width:0;}' +
-    '#' + ID + ' .ignow-ab-featic{width:28px;height:28px;border-radius:7px;background:#171920;border:1px solid rgba(255,255,255,0.08);' +
-    'color:#c4cad6;display:inline-flex;align-items:center;justify-content:center;flex-shrink:0;margin-top:1px;}' +
-    '#' + ID + ' .ignow-ab-feattitle{color:#f4f5f7;font-size:12.5px;font-weight:600;line-height:1.3;}' +
-    '#' + ID + ' .ignow-ab-featdesc{color:#9aa1b0;font-size:12px;line-height:1.4;margin-top:2px;}' +
-    '#' + ID + ' .ignow-ab-kbd{background:#0b0c0f;border:1px solid rgba(255,255,255,0.17);border-radius:4px;padding:1px 6px;' +
-    'color:#f4f5f7;font:500 12px/1.3 ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;}' +
-    '@media (max-width:520px){#' + ID + ' .ignow-ab-grid{grid-template-columns:1fr;}}' +
-    '@media (prefers-reduced-motion:reduce){#' + ID + ',#' + ID + '_card,#' + ID + ' .ignow-ab-btn,#' + ID + ' .ignow-ab-ver{transition:none!important;}}';
+    '#' + ID + '[data-open="0"] #' + ID + '_card{transition:transform 160ms var(--ab-ease);}' +
+    '#' + ID + ' .ignow-ab-close{position:absolute;top:16px;right:16px;width:32px;height:32px;padding:0;border-radius:8px;border:1px solid var(--ab-border-control);background:transparent;color:var(--ab-muted);cursor:pointer;display:inline-flex;align-items:center;justify-content:center;transition:background-color 140ms var(--ab-ease),border-color 140ms var(--ab-ease),color 140ms var(--ab-ease),transform 120ms var(--ab-ease);}' +
+    '#' + ID + ' .ignow-ab-close:active{transform:scale(0.97);}' +
+    '#' + ID + ' .ignow-ab-head{display:flex;align-items:center;gap:16px;margin-bottom:14px;padding-right:38px;}' +
+    '#' + ID + ' .ignow-ab-titlecol{min-width:0;}' +
+    '#' + ID + ' .ignow-ab-logowrap{width:52px;height:52px;border-radius:14px;overflow:hidden;background:var(--ab-logo-bg);border:1px solid var(--ab-border-strong);display:inline-flex;align-items:center;justify-content:center;flex-shrink:0;box-shadow:inset 0 1px 0 var(--ab-bevel),0 8px 20px var(--ab-btn-shadow);}' +
+    '#' + ID + ' .ignow-ab-logo{width:100%;height:100%;display:block;object-fit:cover;filter:invert(1) hue-rotate(180deg) saturate(1.22) brightness(1.10) contrast(1.18);mix-blend-mode:screen;}' +
+    '#' + ID + ' .ignow-ab-title{margin:0;font-size:20px;font-weight:700;line-height:1.15;letter-spacing:-0.02em;color:var(--ab-ink);overflow-wrap:break-word;}' +
+    '#' + ID + ' .ignow-ab-chips{margin-top:8px;display:flex;align-items:center;gap:8px;flex-wrap:wrap;}' +
+    '#' + ID + ' .ignow-ab-runtime{display:inline-flex;align-items:center;padding:4px 8px;border-radius:6px;background:var(--ab-accent-soft);border:1px solid var(--ab-accent-border);color:var(--ab-accent-text);font-size:12px;font-weight:600;line-height:1;}' +
+    '#' + ID + ' .ignow-ab-ver{display:inline-flex;align-items:center;padding:4px 8px;border-radius:6px;background:var(--ab-well);border:1px solid var(--ab-border-control);color:var(--ab-ink);font:500 12px/1 var(--ab-mono);font-variant-numeric:tabular-nums;cursor:pointer;transition:background-color 140ms var(--ab-ease),border-color 140ms var(--ab-ease),color 140ms var(--ab-ease),transform 120ms var(--ab-ease);}' +
+    '#' + ID + ' .ignow-ab-ver.is-copied{background:var(--ab-ok-soft);border-color:var(--ab-ok);color:var(--ab-ok);}' +
+    '#' + ID + ' .ignow-ab-ver:active{transform:scale(0.97);}' +
+    '#' + ID + ' .ignow-ab-meta{margin:0 0 16px;font-size:13px;line-height:1.5;color:var(--ab-muted);}' +
+    '#' + ID + ' .ignow-ab-grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:0;border-top:1px solid var(--ab-border);border-bottom:1px solid var(--ab-border);margin-bottom:20px;}' +
+    '#' + ID + ' .ignow-ab-feat{display:flex;align-items:center;gap:9px;padding:11px 12px 11px 0;border-bottom:1px solid var(--ab-border);min-width:0;}' +
+    '#' + ID + ' .ignow-ab-feat:nth-child(even){padding:11px 0 11px 12px;}' +
+    '#' + ID + ' .ignow-ab-feat:nth-last-child(-n+2){border-bottom:0;}' +
+    '#' + ID + ' .ignow-ab-featic{width:16px;height:16px;color:var(--ab-amber);display:inline-flex;align-items:center;justify-content:center;flex-shrink:0;}' +
+    '#' + ID + ' .ignow-ab-feat:nth-child(even) .ignow-ab-featic{color:var(--ab-accent-text);}' +
+    '#' + ID + ' .ignow-ab-feattitle{color:var(--ab-ink);font-size:12.5px;font-weight:500;line-height:1.3;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;}' +
+    '#' + ID + ' .ignow-ab-foot{display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap;}' +
+    '#' + ID + ' .ignow-ab-author{font-size:12px;line-height:1.4;color:var(--ab-dim);}' +
+    '#' + ID + ' .ignow-ab-actions{display:flex;gap:8px;align-items:center;}' +
+    '#' + ID + ' .ignow-ab-btn{height:32px;padding:0 13px;background:transparent;color:var(--ab-muted);font:600 12px/1 var(--ab-sans);' +
+      'border:1px solid var(--ab-border-control);border-radius:8px;cursor:pointer;display:inline-flex;align-items:center;justify-content:center;gap:6px;' +
+      'white-space:nowrap;transition:background-color 140ms var(--ab-ease),border-color 140ms var(--ab-ease),color 140ms var(--ab-ease),transform 120ms var(--ab-ease);}' +
+    '#' + ID + ' .ignow-ab-btn:active{transform:scale(0.97);}' +
+    '#' + ID + ' .ignow-ab-btn--primary{background:var(--ab-accent-grad);color:var(--ab-ink-contrast);border-color:var(--ab-accent);padding:0 16px;' +
+      'box-shadow:inset 0 1px 0 var(--ab-sheen),0 1px 3px var(--ab-btn-shadow);}' +
+    '#' + ID + ' .ignow-ab-link{color:var(--ab-accent-text);text-decoration:none;font-weight:600;cursor:pointer;transition:color 140ms var(--ab-ease);}' +
+    '@media (hover:hover) and (pointer:fine){' +
+      '#' + ID + ' .ignow-ab-close:hover{background:var(--ab-well);border-color:var(--ab-border-hover);color:var(--ab-ink);}' +
+      '#' + ID + ' .ignow-ab-ver:hover:not(.is-copied){border-color:var(--ab-border-hover);}' +
+      '#' + ID + ' .ignow-ab-btn:hover{background:var(--ab-well);border-color:var(--ab-border-hover);color:var(--ab-ink);}' +
+      '#' + ID + ' .ignow-ab-btn--primary:hover{background:var(--ab-accent-grad-hover);border-color:var(--ab-accent-hover);color:var(--ab-ink-contrast);}' +
+      '#' + ID + ' .ignow-ab-link:hover{color:var(--ab-ink);text-decoration:underline;text-underline-offset:3px;}}' +
+    '#' + ID + ' .ignow-ab-close:focus-visible,#' + ID + ' .ignow-ab-btn:focus-visible,#' + ID + ' .ignow-ab-ver:focus-visible,#' + ID + ' .ignow-ab-link:focus-visible{outline:2px solid var(--ab-focus);outline-offset:2px;}' +
+    '@media (max-width:480px){#' + ID + ' .ignow-ab-grid{grid-template-columns:minmax(0,1fr);}#' + ID + ' .ignow-ab-feat,#' + ID + ' .ignow-ab-feat:nth-child(even){padding:11px 0;}#' + ID + ' .ignow-ab-feat:nth-last-child(-n+2){border-bottom:1px solid var(--ab-border);}#' + ID + ' .ignow-ab-feat:last-child{border-bottom:0;}}' +
+    '@media (prefers-reduced-motion:reduce){#' + ID + ',#' + ID + '_card,#' + ID + ' .ignow-ab-close,#' + ID + ' .ignow-ab-btn,#' + ID + ' .ignow-ab-link,#' + ID + ' .ignow-ab-ver{transition:none;}}';
   (document.head || document.documentElement).appendChild(styleEl);
 
   var previousFocus = document.activeElement;
-  function el(tag, css, extra) {
+  function el(tag, cls, extra) {
     var e = document.createElement(tag);
-    if (css) e.style.cssText = css;
+    if (cls) e.className = cls;
     if (extra) Object.assign(e, extra);
     return e;
   }
@@ -429,20 +469,22 @@ pub(crate) const ABOUT_JS: &str = r##"(function() {
       return;
     }
     if (e.key === 'Tab') {
-      var list = card.querySelectorAll('button:not([disabled]), a[href], [tabindex]:not([tabindex="-1"])');
+      var list = card.querySelectorAll('button:not([disabled]), a[href], input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])');
       if (!list.length) return;
       var first = list[0], last = list[list.length - 1];
       if (e.shiftKey && (document.activeElement === first || !card.contains(document.activeElement))) {
         e.preventDefault();
         last.focus();
-      } else if (!e.shiftKey && document.activeElement === last) {
+      } else if (!e.shiftKey && (document.activeElement === last || !card.contains(document.activeElement))) {
         e.preventDefault();
         first.focus();
       }
     }
   }
-  function close() {
-    document.removeEventListener('keydown', escClose, true);
+  var closing = false;
+  var copyTimer = null;
+  function finishClose() {
+    if (copyTimer) { clearTimeout(copyTimer); copyTimer = null; }
     var o = document.getElementById(ID);
     if (o) o.remove();
     var s = document.getElementById(STYLE_ID);
@@ -450,6 +492,19 @@ pub(crate) const ABOUT_JS: &str = r##"(function() {
     if (previousFocus && typeof previousFocus.focus === 'function') {
       try { previousFocus.focus(); } catch (err) {}
     }
+  }
+  function close() {
+    if (closing) return;
+    closing = true;
+    document.removeEventListener('keydown', escClose, true);
+    var o = document.getElementById(ID);
+    var reduced = window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+    if (!o || reduced) {
+      finishClose();
+      return;
+    }
+    o.setAttribute('data-open', '0');
+    setTimeout(finishClose, 180);
   }
   document.addEventListener('keydown', escClose, true);
 
@@ -465,98 +520,76 @@ pub(crate) const ABOUT_JS: &str = r##"(function() {
   card.id = ID + '_card';
   card.tabIndex = -1;
 
-  var header = el('div',
-    'display:flex;align-items:center;justify-content:space-between;gap:14px;' +
-    'padding:18px 22px 16px;border-bottom:1px solid rgba(255,255,255,0.09);background:#0c0d11;border-radius:14px 14px 0 0;');
-  var brandRow = el('div', 'display:flex;align-items:center;gap:14px;min-width:0;');
-  var logo = el('img',
-    'width:46px;height:46px;display:block;border-radius:11px;flex-shrink:0;' +
-    'border:1px solid rgba(255,255,255,0.12);box-shadow:0 6px 18px rgba(0,0,0,0.45);');
+  var closeX = el('button', 'ignow-ab-close', { type: 'button' });
+  closeX.setAttribute('aria-label', 'Close About window');
+  closeX.innerHTML = '<svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><path d="M18 6 6 18M6 6l12 12"/></svg>';
+  closeX.onclick = close;
+  card.appendChild(closeX);
+
+  var header = el('div', 'ignow-ab-head');
+  var logoWrap = el('span', 'ignow-ab-logowrap');
+  var logo = el('img', 'ignow-ab-logo');
   logo.src = 'data:image/png;base64,' + `__LOGO_B64__`;
   logo.alt = 'IG-Now logo';
   logo.draggable = false;
-  var titleCol = el('div', 'min-width:0;');
-  var titleRow = el('div', 'display:flex;align-items:center;gap:8px;flex-wrap:wrap;');
-  var h2 = el('h2', 'margin:0;font-size:17px;font-weight:700;line-height:1.25;letter-spacing:-0.015em;color:#f4f5f7;');
+  logoWrap.appendChild(logo);
+  var titleCol = el('div', 'ignow-ab-titlecol');
+  var h2 = el('h2', 'ignow-ab-title');
   h2.id = ID + '_title';
   h2.textContent = 'IG-Now';
-  var verBtn = el('button', '', { type: 'button', className: 'ignow-ab-ver', title: 'Copy version details' });
+  var chips = el('div', 'ignow-ab-chips');
+  var rtChip = el('span', 'ignow-ab-runtime');
+  rtChip.textContent = '__RUNTIME_LABEL__';
+  var verBtn = el('button', 'ignow-ab-ver', { type: 'button', title: 'Copy version details' });
   verBtn.textContent = 'v__VERSION__';
   verBtn.setAttribute('aria-label', 'Copy IG-Now version v__VERSION__');
   verBtn.onclick = function() {
-    var summary = 'IG-Now v__VERSION__ (Desktop Client · Rust & Tauri v2)';
-    if (navigator.clipboard && navigator.clipboard.writeText) {
-      navigator.clipboard.writeText(summary).then(function() {
-        verBtn.textContent = 'Copied';
-        setTimeout(function() { verBtn.textContent = 'v__VERSION__'; }, 1400);
-      }).catch(function() {});
-    }
+    var summary = 'IG-Now v__VERSION__ (Instagram desktop client, Rust and __RUNTIME_LABEL__)';
+    if (!navigator.clipboard || !navigator.clipboard.writeText) return;
+    navigator.clipboard.writeText(summary).then(function() {
+      verBtn.textContent = 'Copied';
+      verBtn.classList.add('is-copied');
+      if (copyTimer) clearTimeout(copyTimer);
+      copyTimer = setTimeout(function() {
+        copyTimer = null;
+        verBtn.textContent = 'v__VERSION__';
+        verBtn.classList.remove('is-copied');
+      }, 1200);
+    }).catch(function() {});
   };
-  titleRow.appendChild(h2);
-  titleRow.appendChild(verBtn);
-  var metaLine = el('p', 'margin:4px 0 0;font-size:12px;line-height:1.4;color:#a4aab6;');
-  metaLine.textContent = 'Instagram Desktop Client · Rust & Tauri v2';
-  titleCol.appendChild(titleRow);
-  titleCol.appendChild(metaLine);
-  brandRow.appendChild(logo);
-  brandRow.appendChild(titleCol);
-  header.appendChild(brandRow);
-
-  var closeX = el('button', '', { type: 'button', className: 'ignow-ab-btn ignow-ab-iconbtn' });
-  closeX.setAttribute('aria-label', 'Close About window');
-  closeX.innerHTML = '<svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M18 6 6 18M6 6l12 12"/></svg>';
-  closeX.onclick = close;
-  header.appendChild(closeX);
+  chips.appendChild(rtChip);
+  chips.appendChild(verBtn);
+  titleCol.appendChild(h2);
+  titleCol.appendChild(chips);
+  header.appendChild(logoWrap);
+  header.appendChild(titleCol);
   card.appendChild(header);
 
-  var body = el('div', 'padding:18px 22px 20px;display:flex;flex-direction:column;gap:16px;');
-  var feats = el('div', '', { className: 'ignow-ab-grid' });
+  var metaLine = el('p', 'ignow-ab-meta');
+  metaLine.textContent = '__SUBTITLE__';
+  card.appendChild(metaLine);
+
+  var feats = el('div', 'ignow-ab-grid');
   var items = [
-    ['<svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polygon points="6 4 20 12 6 20 6 4"/></svg>',
-      'Reels & Video Controls', 'Seek line, ±5s skip, and synced volume slider'],
-    ['<svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3v12"/><path d="m7 10 5 5 5-5"/><path d="M5 20h14"/></svg>',
-      'Native Downloader', 'H.264+AAC .mp4, .m4a audio, and post bundles'],
-    ['<svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5"/><path d="M15.54 8.46a5 5 0 0 1 0 7.07"/><path d="M19.07 4.93a10 10 0 0 1 0 14.14"/></svg>',
-      'Foreground Audio Sync', 'Grouped IG-Now mixer & pause-on-hide guard'],
-    ['<svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M19 12H5"/><path d="m12 19-7-7 7-7"/></svg>',
-      'Back Navigation & Esc', 'Sidebar Back & Esc return to pre-click view'],
-    ['<svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/></svg>',
-      'DM Alerts & Links', 'Native unread alerts and safe external links'],
-    ['<svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 2 2 7l10 5 10-5-10-5Z"/><path d="m2 17 10 5 10-5"/><path d="m2 12 10 5 10-5"/></svg>',
-      'System Tray & Layout', 'Close-to-tray & native Instagram comments intact']
+    ['<svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect width="18" height="14" x="3" y="5" rx="2"/><path d="M3 9h18"/></svg>', 'Borderless Window'],
+    ['<svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.95" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5"/><path d="M15.54 8.46a5 5 0 0 1 0 7.07"/></svg>', 'Smart Audio Monitor'],
+    ['<svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3v12"/><path d="m7 10 5 5 5-5"/><path d="M5 20h14"/></svg>', 'Media Downloader'],
+    ['<svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polygon points="6 4 20 12 6 20 6 4"/></svg>', 'Reels and Video Controls'],
+    ['<svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/></svg>', 'Quick Image Viewer'],
+    ['<svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10Z"/><path d="m9 12 2 2 4-4"/></svg>', 'Settings and Updater']
   ];
   items.forEach(function (f) {
-    var row = el('div', '', { className: 'ignow-ab-feat' });
-    var ic = el('span', '', { className: 'ignow-ab-featic' });
+    var row = el('div', 'ignow-ab-feat');
+    var ic = el('span', 'ignow-ab-featic');
     ic.innerHTML = f[0];
-    var copy = el('div', 'min-width:0;');
-    var ttl = el('div', '', { className: 'ignow-ab-feattitle', textContent: f[1] });
-    var dsc = el('div', '', { className: 'ignow-ab-featdesc', textContent: f[2] });
-    copy.appendChild(ttl);
-    copy.appendChild(dsc);
     row.appendChild(ic);
-    row.appendChild(copy);
+    row.appendChild(el('span', 'ignow-ab-feattitle', { textContent: f[1] }));
     feats.appendChild(row);
   });
-  body.appendChild(feats);
+  card.appendChild(feats);
 
-  var keysStrip = el('div',
-    'display:flex;flex-wrap:wrap;gap:10px 14px;align-items:center;padding:10px 12px;' +
-    'border-radius:8px;background:#16181f;border:1px solid rgba(255,255,255,0.08);' +
-    'font-size:12px;line-height:1.4;color:#a4aab6;');
-  var isMac = /Mac|iPhone|iPad|iPod/i.test(navigator.platform || (navigator.userAgentData && navigator.userAgentData.platform) || '');
-  keysStrip.innerHTML =
-    '<span><kbd class="ignow-ab-kbd">Esc</kbd> Back / close</span>' +
-    '<span><kbd class="ignow-ab-kbd">&larr; &rarr;</kbd> Seek &plusmn;5s</span>' +
-    '<span><kbd class="ignow-ab-kbd">&uarr; &darr;</kbd> Prev / next reel</span>' +
-    '<span><kbd class="ignow-ab-kbd">Alt+&larr;</kbd> History back</span>' +
-    '<span><kbd class="ignow-ab-kbd">' + (isMac ? 'Cmd+Click' : 'Ctrl+Click') + '</kbd> Zoom image</span>';
-  body.appendChild(keysStrip);
-
-  var footer = el('div',
-    'display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap;' +
-    'padding-top:12px;border-top:1px solid rgba(255,255,255,0.09);');
-  var author = el('div', 'font-size:12px;line-height:1.4;color:#a4aab6;');
+  var footer = el('div', 'ignow-ab-foot');
+  var author = el('div', 'ignow-ab-author');
   var authorLink = document.createElement('a');
   authorLink.className = 'ignow-ab-link';
   authorLink.textContent = '@benedictusrey';
@@ -566,32 +599,31 @@ pub(crate) const ABOUT_JS: &str = r##"(function() {
     e.stopImmediatePropagation();
     openUrl('https://github.com/benedictusrey');
   };
-  author.appendChild(document.createTextNode('Maintained by '));
+  author.appendChild(document.createTextNode('By '));
   author.appendChild(authorLink);
   footer.appendChild(author);
 
-  var actions = el('div', 'display:flex;gap:8px;align-items:center;');
-  var repoBtn = el('button', '', { type: 'button', className: 'ignow-ab-btn' });
-  repoBtn.textContent = 'GitHub \u2197';
+  var actions = el('div', 'ignow-ab-actions');
+  var repoBtn = el('button', 'ignow-ab-btn', { type: 'button' });
+  repoBtn.textContent = 'GitHub';
   repoBtn.onclick = function(e) {
     e.preventDefault();
     e.stopImmediatePropagation();
     openUrl('https://github.com/benedictusrey/IG-Now');
   };
-  var gotit = el('button', '', { type: 'button', className: 'ignow-ab-btn ignow-ab-btn--primary' });
+  var gotit = el('button', 'ignow-ab-btn ignow-ab-btn--primary', { type: 'button' });
   gotit.textContent = 'Close';
   gotit.onclick = close;
   actions.appendChild(repoBtn);
   actions.appendChild(gotit);
   footer.appendChild(actions);
-  body.appendChild(footer);
+  card.appendChild(footer);
 
-  card.appendChild(body);
   overlay.appendChild(card);
   document.body.appendChild(overlay);
   requestAnimationFrame(function() {
     overlay.setAttribute('data-open', '1');
-    gotit.focus();
+    try { card.focus({ preventScroll: true }); } catch (err) { card.focus(); }
   });
 })();"##;
 
@@ -642,11 +674,84 @@ fn navigate(app: &AppHandle, path: &str) {
     }
 }
 
+fn escape_js_single_quoted(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for ch in raw.chars() {
+        match ch {
+            '\\' => out.push_str("\\\\"),
+            '\'' => out.push_str("\\'"),
+            '\r' => out.push_str("\\r"),
+            '\n' => out.push_str("\\n"),
+            '\u{2028}' => out.push_str("\\u2028"),
+            '\u{2029}' => out.push_str("\\u2029"),
+            c if c.is_control() => {}
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+/// Build the single-source-of-truth About overlay JS for both Tauri and Electron Linux.
+pub fn build_about_js(
+    runtime_label: &str,
+    subtitle: &str,
+    version: &str,
+    disable_backdrop_blur: bool,
+) -> String {
+    let safe_ver: String = version
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
+        .collect();
+    let safe_ver = if safe_ver.is_empty() {
+        env!("CARGO_PKG_VERSION")
+    } else {
+        safe_ver.as_str()
+    };
+    let blur_expr = if disable_backdrop_blur {
+        "'background:var(--ab-scrim-solid);'"
+    } else {
+        "(/Linux/i.test(navigator.platform||'')&&!/(?:Chrome|Chromium|Edg)\\//i.test(navigator.userAgent||''))?'background:var(--ab-scrim-solid);':'background:var(--ab-scrim);backdrop-filter:blur(12px);-webkit-backdrop-filter:blur(12px);'"
+    };
+    let runtime_esc = escape_js_single_quoted(runtime_label);
+    let subtitle_esc = escape_js_single_quoted(subtitle);
+    let mut out =
+        String::with_capacity(ABOUT_JS.len() + crate::about_logo::ABOUT_LOGO_PNG_B64.len());
+    let mut rest = ABOUT_JS;
+    while let Some(pos) = rest.find("__") {
+        out.push_str(&rest[..pos]);
+        let tail = &rest[pos..];
+        if let Some(after) = tail.strip_prefix("__BLUR_CSS__") {
+            out.push_str(blur_expr);
+            rest = after;
+        } else if let Some(after) = tail.strip_prefix("__RUNTIME_LABEL__") {
+            out.push_str(&runtime_esc);
+            rest = after;
+        } else if let Some(after) = tail.strip_prefix("__SUBTITLE__") {
+            out.push_str(&subtitle_esc);
+            rest = after;
+        } else if let Some(after) = tail.strip_prefix("__VERSION__") {
+            out.push_str(safe_ver);
+            rest = after;
+        } else if let Some(after) = tail.strip_prefix("__LOGO_B64__") {
+            out.push_str(crate::about_logo::ABOUT_LOGO_PNG_B64);
+            rest = after;
+        } else {
+            out.push_str("__");
+            rest = &tail[2..];
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
 fn show_about(app: &AppHandle) {
     if let Some(window) = open_instagram_window(app) {
-        let about_js = ABOUT_JS
-            .replace("__VERSION__", env!("CARGO_PKG_VERSION"))
-            .replace("__LOGO_B64__", crate::about_logo::ABOUT_LOGO_PNG_B64);
+        let about_js = build_about_js(
+            "Tauri v2",
+            "Fast desktop client for Instagram built on a shared Rust engine.",
+            env!("CARGO_PKG_VERSION"),
+            false,
+        );
         let _ = window.eval(&about_js);
     }
 }
@@ -674,7 +779,7 @@ pub fn setup_tray(app: &AppHandle) -> Result<(), Box<dyn Error>> {
             "ig_profile" => navigate(app, "/accounts/edit/"),
             "refresh" => {
                 if let Some(window) = open_instagram_window(app) {
-                    let _ = window.eval("window.location.reload();");
+                    let _ = window.eval(REFRESH_PAGE_JS);
                 }
             }
             "zoom_in" => {
@@ -715,7 +820,15 @@ pub fn setup_tray(app: &AppHandle) -> Result<(), Box<dyn Error>> {
                         && !window.is_minimized().unwrap_or(false);
                     crate::memory::set_webview_low_memory_mode(&window, true);
                     if visible {
-                        crate::memory::set_webview_low_memory_mode(&window, false);
+                        let win_for_restore = window.clone();
+                        std::thread::spawn(move || {
+                            std::thread::sleep(std::time::Duration::from_secs(2));
+                            let still_visible = win_for_restore.is_visible().unwrap_or(false)
+                                && !win_for_restore.is_minimized().unwrap_or(false);
+                            if still_visible {
+                                crate::memory::set_webview_low_memory_mode(&win_for_restore, false);
+                            }
+                        });
                     }
                 }
             }
@@ -759,14 +872,55 @@ pub fn setup_tray(app: &AppHandle) -> Result<(), Box<dyn Error>> {
                 }
             }
             "cobalt_guide" => {
-                let app_handle = app.clone();
-                std::thread::spawn(move || {
-                    if let Err(error) =
-                        crate::open_downloader_window_internal(&app_handle, None, None, None, None)
-                    {
-                        eprintln!("[IG-Now] Failed to open IG-Now Downloader: {error}");
+                if let Some(ig_win) = active_instagram(app) {
+                    let app_handle = app.clone();
+                    let app_err_handle = app.clone();
+                    let triggered = ig_win.eval_with_callback(
+                        "(function(){ if (window.__ignowTools && window.__ignowTools.openNativeDownloader) { window.__ignowTools.openNativeDownloader('', null); return 'ok'; } return 'missing'; })()",
+                        move |result| {
+                            if result.trim().trim_matches('"') != "ok" {
+                                let app_fallback = app_handle.clone();
+                                std::thread::spawn(move || {
+                                    if let Err(error) = crate::open_downloader_window_internal(
+                                        &app_fallback,
+                                        None,
+                                        None,
+                                        None,
+                                        None,
+                                    ) {
+                                        eprintln!("[IG-Now] Failed to open IG-Now Downloader: {error}");
+                                    }
+                                });
+                            }
+                        },
+                    );
+                    if triggered.is_err() {
+                        std::thread::spawn(move || {
+                            if let Err(error) = crate::open_downloader_window_internal(
+                                &app_err_handle,
+                                None,
+                                None,
+                                None,
+                                None,
+                            ) {
+                                eprintln!("[IG-Now] Failed to open IG-Now Downloader: {error}");
+                            }
+                        });
                     }
-                });
+                } else {
+                    let app_handle = app.clone();
+                    std::thread::spawn(move || {
+                        if let Err(error) = crate::open_downloader_window_internal(
+                            &app_handle,
+                            None,
+                            None,
+                            None,
+                            None,
+                        ) {
+                            eprintln!("[IG-Now] Failed to open IG-Now Downloader: {error}");
+                        }
+                    });
+                }
             }
             "open_settings" => {
                 if let Some(window) = open_instagram_window(app) {
@@ -1183,5 +1337,73 @@ mod menu_tests {
             .expect("tools submenu present");
         assert!(!tools.iter().any(|r| id_of(r) == Some("open_settings")));
         assert!(!tools.iter().any(|r| id_of(r) == Some("check_updates")));
+    }
+
+    #[test]
+    fn build_about_js_generates_tauri_and_electron_variants_from_single_source() {
+        let strip_comments = |src: &str| -> String {
+            let mut out = String::with_capacity(src.len());
+            let mut rest = src;
+            while let Some(start) = rest.find("/*") {
+                out.push_str(&rest[..start]);
+                if let Some(end) = rest[start + 2..].find("*/") {
+                    rest = &rest[start + 2 + end + 2..];
+                } else {
+                    rest = "";
+                    break;
+                }
+            }
+            out.push_str(rest);
+            out
+        };
+
+        let ver = env!("CARGO_PKG_VERSION");
+        let tauri_js = super::build_about_js(
+            "Tauri v2",
+            "Fast desktop client for Instagram built on a shared Rust engine.",
+            ver,
+            false,
+        );
+        let electron_js = super::build_about_js(
+            "Electron Linux",
+            "Desktop client for Instagram powered by a shared Rust downloader.",
+            ver,
+            true,
+        );
+
+        assert!(tauri_js.contains("Tauri v2"));
+        assert!(tauri_js.contains("Rust and Tauri v2"));
+        assert!(tauri_js.contains("backdrop-filter:blur(12px)"));
+        assert!(tauri_js.contains(&format!("v{ver}")));
+        assert!(tauri_js.contains(crate::about_logo::ABOUT_LOGO_PNG_B64));
+        assert!(!strip_comments(&tauri_js).contains('\u{00b7}'));
+        assert!(!tauri_js.contains('\u{2197}'));
+
+        assert!(electron_js.contains("Electron Linux"));
+        assert!(electron_js.contains("Rust and Electron Linux"));
+        assert!(!electron_js.contains("backdrop-filter:blur("));
+        assert!(electron_js.contains("var(--ab-scrim-solid)"));
+        assert!(electron_js.contains(&format!("v{ver}")));
+        assert!(electron_js.contains(crate::about_logo::ABOUT_LOGO_PNG_B64));
+        assert!(!strip_comments(&electron_js).contains('\u{00b7}'));
+        assert!(!electron_js.contains('\u{2197}'));
+
+        assert_eq!(logo_png_bytes().len(), 10_329);
+    }
+
+    #[test]
+    fn tray_refresh_routes_through_smart_refresh_with_reload_fallback() {
+        assert!(
+            super::REFRESH_PAGE_JS.contains("window.__ignowRefresh"),
+            "tray refresh must route through window.__ignowRefresh"
+        );
+        assert!(
+            super::REFRESH_PAGE_JS.contains("source: 'tray'"),
+            "tray refresh must tag source as 'tray'"
+        );
+        assert!(
+            super::REFRESH_PAGE_JS.contains("window.location.reload()"),
+            "tray refresh must keep window.location.reload() fallback"
+        );
     }
 }

@@ -4,7 +4,7 @@ const fs = require("node:fs");
 const path = require("node:path");
 const { JSDOM } = require("jsdom");
 
-const source = fs.readFileSync(path.join(__dirname, "instagram-tools.js"), "utf8");
+const source = fs.readFileSync(path.join(__dirname, "../../frontend", "instagram-tools.js"), "utf8");
 
 function setRect(el, rect) {
   el.getBoundingClientRect = () => ({
@@ -89,6 +89,45 @@ function createFixture(urlPath = "/reels/C9xTestReel/", { showComments = false, 
         if (command === "save_media_bytes") {
           const ext = args.mediaType === "json" ? "json" : "txt";
           return `C:\\Users\\Test\\Downloads\\IG-Now\\${args.subfolder ? args.subfolder + "\\" : ""}${args.fileStem || "file"}.${ext}`;
+        }
+        if (command === "inspect_instagram_post") {
+          const seed = args.seedPayloadJson ? JSON.parse(args.seedPayloadJson) : null;
+          const node = seed?.items?.[0] || seed?.data?.shortcode_media || seed || {};
+          const rawChildren = node.carousel_media || [];
+          const items = rawChildren.length
+            ? rawChildren.map((child, index) => {
+                const v = child.video_versions?.[0]?.url;
+                const img = child.image_versions2?.candidates?.[0]?.url || child.display_url || "";
+                const kind = v ? "video" : "image";
+                return {
+                  index,
+                  kind,
+                  thumbnailUrl: img || null,
+                  formats: [{ id: kind === "video" ? "prog-0" : "img-0", label: kind, width: 1080, height: 1350, bandwidth: 1000, ext: kind === "video" ? "mp4" : "jpg", requiresMux: false, videoUrl: v || img, audioUrl: null }]
+                };
+              })
+            : [{ index: 0, kind: "video", thumbnailUrl: null, formats: [{ id: "prog-0", label: "video", width: 1080, height: 1920, bandwidth: 1000, ext: "mp4", requiresMux: false, videoUrl: "https://cdn.instagram.com/v/hd.mp4", audioUrl: null }] }];
+          return {
+            shortcode: node.code || node.shortcode || "MockPost",
+            pk: String(node.pk || "1"),
+            username: node.user?.username || "mockuser",
+            postUrl: args.url || `https://www.instagram.com/p/${node.code || "MockPost"}/`,
+            takenAt: "2026-12-25T00:00:00Z",
+            caption: typeof node.caption === "string" ? node.caption : (node.caption?.text || ""),
+            ffmpegAvailable: true,
+            items
+          };
+        }
+        if (command === "download_post_selection") {
+          const items = args.post?.items || [];
+          const sub = `${args.post?.username || "ig"}-20261225-deadbeef`;
+          return {
+            savedPaths: items.map((it, i) => `C:\\Users\\Test\\Downloads\\IG-Now\\${sub}\\slide-${String(i + 1).padStart(2, "0")}.${it.kind === "video" ? "mp4" : "jpg"}`),
+            captionPath: `C:\\Users\\Test\\Downloads\\IG-Now\\${sub}\\caption.txt`,
+            metadataPath: `C:\\Users\\Test\\Downloads\\IG-Now\\${sub}\\metadata.json`,
+            subfolder: sub,
+            warning: null
+          };
         }
         if (command === "open_external_url") {
           openedUrls.push(args.url);
@@ -1017,18 +1056,16 @@ test("20-slide mixed photo+video carousel enables photo button on every photo sl
     assert.equal(singleDl.args.url, "https://cdn.instagram.com/v/mix-12-full.jpg");
     assert(singleDl.args.fileStem.endsWith("-slide-12"), `expected -slide-12 stem, got ${singleDl.args.fileStem}`);
 
-    // 4c. Item 2: Download post (media + caption) -> downloads all 20 items + caption.txt + metadata.json
+    // 4c. Item 2: Download post (media + caption) -> offloads 20-item bundle to Rust download_post_selection
     const callsBeforeBundle = f.calls.length;
     menuItems = openContextMenuOn(slide12Img);
     assert.equal(menuItems[2].textContent, "Download post (media + caption)");
     menuItems[2].click();
     await new Promise(r => setTimeout(r, 60));
-    const bundleCalls = f.calls.slice(callsBeforeBundle).filter(c => c.command === "download_media");
-    assert.equal(bundleCalls.length, 20, "bundle download must save all 20 mixed carousel items");
-    assert(bundleCalls.some(c => c.args.mediaType === "video" && c.args.url.endsWith("mix-5.mp4")));
-    assert(bundleCalls.some(c => c.args.fileStem.endsWith("-slide-20")));
-    assert(f.calls.slice(callsBeforeBundle).some(c => c.command === "save_media_bytes" && c.args.fileStem === "caption"));
-    assert(f.calls.slice(callsBeforeBundle).some(c => c.command === "save_media_bytes" && c.args.fileStem === "metadata"));
+    const bundleCalls = f.calls.slice(callsBeforeBundle).filter(c => c.command === "download_post_selection" && c.args.mode === "bundle");
+    assert.equal(bundleCalls.length, 1, "bundle download must offload to Rust download_post_selection once");
+    assert.equal(bundleCalls[0].args.post.items.length, 20, "bundle download must include all 20 mixed carousel items");
+    assert(bundleCalls[0].args.post.items.some(it => it.kind === "video" && it.formats[0].videoUrl.endsWith("mix-5.mp4")));
 
     // 4d. Item 3: Copy caption text -> uses execCommand fallback when clipboard API throws
     menuItems = openContextMenuOn(slide12Img);
@@ -1148,8 +1185,9 @@ test("extractFromReactFiber skips cross-origin Window proxies without throwing S
     items[2].click();
     await new Promise(r => setTimeout(r, 50));
 
-    const dlCalls = f.calls.filter(c => c.command === "download_media");
-    assert.equal(dlCalls.length, 2, "must download both carousel slides cleanly");
+    const bundleCalls = f.calls.filter(c => c.command === "download_post_selection" && c.args.mode === "bundle");
+    assert.equal(bundleCalls.length, 1, "must offload 2-slide bundle download to Rust cleanly");
+    assert.equal(bundleCalls[0].args.post.items.length, 2, "must include both carousel slides cleanly");
     const toastText = doc.querySelector(".ignow-toast")?.textContent || "";
     assert(!/SecurityError|Blocked a frame|video_versions/i.test(toastText), `unexpected toast error: ${toastText}`);
   } finally {
@@ -1997,7 +2035,7 @@ test("Issue #8 Note music clip selector caches GraphQL tracks, opens waveform mo
   const { JSDOM } = require("jsdom");
   const fs = require("node:fs");
   const path = require("node:path");
-  const scriptSrc = fs.readFileSync(path.join(__dirname, "instagram-tools.js"), "utf8");
+  const scriptSrc = fs.readFileSync(path.join(__dirname, "../../frontend", "instagram-tools.js"), "utf8");
   const dom = new JSDOM("<!doctype html><html><body><div id='composer'></div></body></html>", {
     url: "https://www.instagram.com/direct/inbox/",
     runScripts: "outside-only"
@@ -2254,7 +2292,7 @@ test("Issue #8 regressions: Esc on range sliders, audio ended/error feedback, Fo
   const { JSDOM } = require("jsdom");
   const fs = require("node:fs");
   const path = require("node:path");
-  const scriptSrc = fs.readFileSync(path.join(__dirname, "instagram-tools.js"), "utf8");
+  const scriptSrc = fs.readFileSync(path.join(__dirname, "../../frontend", "instagram-tools.js"), "utf8");
   const dom = new JSDOM("<!doctype html><html><body><div id='composer'></div></body></html>", {
     url: "https://www.instagram.com/direct/inbox/",
     runScripts: "outside-only"
@@ -2354,6 +2392,8 @@ test("Issue #8 regressions: Esc on range sliders, audio ended/error feedback, Fo
 
     const modal = doc.querySelector(".ignow-note-clip-modal");
     assert(modal);
+    const modalStyleText = Array.from(doc.querySelectorAll("style")).map(el => el.textContent).join("\n");
+    assert.match(modalStyleText, /\.ignow-note-clip-range:focus-visible/);
     const durRange = modal.querySelector(".ignow-note-clip-range");
     const playBtn = modal.querySelector(".ignow-note-clip-play");
     const audioEl = modal.querySelector("audio");
@@ -2409,10 +2449,7 @@ test("Issue #8 perf & edge cases: rAF waveform scrubbing, compositor transforms,
   const { JSDOM } = require("jsdom");
   const fs = require("node:fs");
   const path = require("node:path");
-  const scriptSrc = fs.readFileSync(path.join(__dirname, "instagram-tools.js"), "utf8");
-  const profileHtml = fs.readFileSync(path.join(__dirname, "profile.html"), "utf8");
-
-  assert.match(profileHtml, /@media\s*\(prefers-reduced-motion:\s*reduce\)/i, "profile.html must respect prefers-reduced-motion");
+  const scriptSrc = fs.readFileSync(path.join(__dirname, "../../frontend", "instagram-tools.js"), "utf8");
 
   const dom = new JSDOM("<!doctype html><html><body><div id='composer'></div></body></html>", {
     url: "https://www.instagram.com/direct/inbox/",
@@ -2533,7 +2570,6 @@ test("Issue #8 perf & edge cases: rAF waveform scrubbing, compositor transforms,
     assert.equal(/transition:\s*width\b/i.test(volRule), false, "volume slider must not animate layout width");
     assert.match(volRule, /width:\s*64px\s*!important/i);
     assert.match(volRule, /scaleX\(0\)/i);
-    assert.match(styleText, /\.ignow-note-clip-range:focus-visible/);
     const reducedBlock = styleText.match(/@media\s*\(prefers-reduced-motion:\s*reduce\)\s*\{[\s\S]*?\n\s*\}/)?.[0] || "";
     assert.match(reducedBlock, /\.ignow-video-controls__volume-slider/);
     assert.match(reducedBlock, /\.ignow-sidebar-back/);
@@ -2562,6 +2598,8 @@ test("Issue #8 perf & edge cases: rAF waveform scrubbing, compositor transforms,
 
     const modal = doc.querySelector(".ignow-note-clip-modal");
     assert(modal);
+    const modalStyleText = Array.from(doc.querySelectorAll("style")).map(el => el.textContent).join("\n");
+    assert.match(modalStyleText, /\.ignow-note-clip-range:focus-visible/);
     const winOverlay = modal.querySelector(".ignow-note-clip-window");
     const progFill = modal.querySelector(".ignow-note-clip-progress-fill");
     const scrubber = modal.querySelector(".ignow-note-clip-waveform");
@@ -2901,7 +2939,7 @@ test("non-Linux detached video cleanup, /direct-gated music parsing, 48-entry LR
       };
     }
   });
-  const script = fs.readFileSync(path.join(__dirname, "instagram-tools.js"), "utf8");
+  const script = fs.readFileSync(path.join(__dirname, "../../frontend", "instagram-tools.js"), "utf8");
   try {
     win.eval(script);
     await win.fetch("https://www.instagram.com/api/graphql");
@@ -3055,7 +3093,7 @@ test("v2.5.6: Settings modal, borderless titlebar overlay, hide image download b
       invoke: async (cmd, args) => {
         invokes.push({ cmd, args });
         if (cmd === "update_settings") {
-          return { settings: { ...win.__IG_SETTINGS__, ...args.patch }, requiresRestart: Boolean(args.patch?.borderlessTitlebar) };
+          return { settings: { ...win.__IG_SETTINGS__, ...args.patch }, requiresRestart: false };
         }
         if (cmd === "check_for_updates") {
           return {
@@ -3088,7 +3126,7 @@ test("v2.5.6: Settings modal, borderless titlebar overlay, hide image download b
   doc.querySelector("[role='presentation']").getBoundingClientRect = () => ({ left: 260, top: 20, width: 460, height: 460, right: 720, bottom: 480 });
   win.HTMLElement.prototype.scrollIntoView = () => {};
 
-  const script = fs.readFileSync(path.join(__dirname, "instagram-tools.js"), "utf8");
+  const script = fs.readFileSync(path.join(__dirname, "../../frontend", "instagram-tools.js"), "utf8");
   try {
     win.eval(script);
     img.dispatchEvent(new win.Event("load"));
@@ -3202,7 +3240,7 @@ test("v2.5.6 audit: muteReelsByDefault OFF clears mute pref, IPC failure rolls b
   video.pause = () => {};
   video.play = () => Promise.resolve();
   video.getBoundingClientRect = () => ({ left: 260, top: 0, width: 400, height: 700, right: 660, bottom: 700 });
-  const script = fs.readFileSync(path.join(__dirname, "instagram-tools.js"), "utf8");
+  const script = fs.readFileSync(path.join(__dirname, "../../frontend", "instagram-tools.js"), "utf8");
   try {
     win.eval(script);
     await new Promise(r => setTimeout(r, 30));
@@ -3301,7 +3339,7 @@ test("v2.5.6 audio monitor: muteAppAudio toggle mutes session/video, live meter 
   video.pause = () => {};
   video.play = () => Promise.resolve();
   video.getBoundingClientRect = () => ({ left: 0, top: 0, width: 400, height: 700, right: 400, bottom: 700 });
-  const script = fs.readFileSync(path.join(__dirname, "instagram-tools.js"), "utf8");
+  const script = fs.readFileSync(path.join(__dirname, "../../frontend", "instagram-tools.js"), "utf8");
   try {
     win.eval(script);
     win.__ignowOpenSettings();
@@ -3347,7 +3385,7 @@ test("v2.5.6 UI/UX audit: updated tray tip, focus trap, graphite parity, reduced
     autoCheckUpdates: false,
     lastUpdateCheckAt: 0
   };
-  const script = fs.readFileSync(path.join(__dirname, "instagram-tools.js"), "utf8");
+  const script = fs.readFileSync(path.join(__dirname, "../../frontend", "instagram-tools.js"), "utf8");
   try {
     win.eval(script);
     win.__ignowOpenSettings();
@@ -3355,11 +3393,14 @@ test("v2.5.6 UI/UX audit: updated tray tip, focus trap, graphite parity, reduced
     const noteText = doc.querySelector(".ignow-settings-note")?.textContent || "";
     assert(noteText.includes("Tray > Settings...") && !noteText.includes("Tray > Tools > Settings"), "footer hint must match main tray menu");
 
-    // Focus trap keeps Shift+Tab from first focusable inside modal
+    // Focus trap keeps Shift+Tab from first focusable tab inside modal
     const closeBtn = doc.querySelector(".ignow-settings-close");
-    closeBtn.focus();
+    const firstTab = doc.querySelector(".ignow-settings-tab");
+    assert.equal(doc.querySelectorAll(".ignow-settings-tab").length, 4, "2-pane Settings must render 4 category tabs");
+    assert.equal(doc.querySelectorAll(".ignow-audio-seg").length, 16, "Audio tab must render 16-segment LED meter");
+    firstTab.focus();
     const shiftTab = new win.KeyboardEvent("keydown", { key: "Tab", shiftKey: true, bubbles: true, cancelable: true });
-    closeBtn.dispatchEvent(shiftTab);
+    firstTab.dispatchEvent(shiftTab);
     assert.equal(shiftTab.defaultPrevented, true, "Shift+Tab on first focusable must wrap inside Settings modal");
 
     // CSS quality checks
@@ -3370,6 +3411,19 @@ test("v2.5.6 UI/UX audit: updated tray tip, focus trap, graphite parity, reduced
     assert(css.includes(".ignow-settings-btn:disabled"), "settings buttons need :disabled styling");
     assert(css.includes(".ignow-audio-status__label"), "live audio label needs fixed width to prevent meter jitter");
     assert(css.includes("cubic-bezier(0.23, 1, 0.32, 1)"), "transitions should use crisp ease-out curve");
+    assert(closeBtn.querySelector("svg"), "Settings close button must use an inline SVG icon instead of text glyph");
+    assert(doc.querySelector(".ignow-settings-brand .ignow-settings-mark svg"), "Settings header must show drawn SVG mark");
+    assert(doc.body.textContent.includes("Chrome tint"), "Appearance row must not repeat section heading");
+    assert(doc.body.textContent.includes("Manual check"), "Updates row must not repeat section heading");
+    assert.equal(doc.querySelectorAll(".ignow-theme-card").length, 3, "Chrome tint must render 3 bespoke theme swatch cards");
+    assert.equal(doc.querySelector(".ignow-theme-card[data-theme-mode='graphite']").getAttribute("aria-pressed"), "true");
+    doc.querySelector(".ignow-theme-card[data-theme-mode='amoled']").click();
+    await new Promise(r => setTimeout(r, 20));
+    assert.equal(doc.getElementById("ignow-opt-appearance").value, "amoled", "theme swatch click must sync accessible select");
+    assert.equal(doc.documentElement.getAttribute("data-ignow-appearance"), "amoled");
+    assert(doc.querySelector(".ignow-settings-foot"), "Settings footer band must separate tip cleanly");
+    assert(css.includes("--st-accent: #c91f5c"), "Settings modal must share v2.5.7 AA-compliant rose accent token");
+    assert(css.includes(".ignow-settings-modal[data-open=\"1\"]"), "Settings modal must animate via data-open state");
   } finally {
     win.close();
   }
@@ -3409,7 +3463,7 @@ test("v2.5.6 live fixes: borderless mounts after null body, renders 3 SVG contro
       }
     }
   };
-  const script = fs.readFileSync(path.join(__dirname, "instagram-tools.js"), "utf8");
+  const script = fs.readFileSync(path.join(__dirname, "../../frontend", "instagram-tools.js"), "utf8");
   try {
     // Simulate document_start: body does not exist yet when script evaluates
     const savedBody = doc.body;
@@ -3489,5 +3543,1604 @@ test("v2.5.6 live fixes: borderless mounts after null body, renders 3 SVG contro
     assert.equal(volBtn.dataset.ignowMutedState, "audible", "speaker icon must switch to audible when slider raised from mute");
   } finally {
     win.close();
+  }
+});
+
+test("injects Refresh button above Downloader preserving dl->fwd->back->more order across dark, light, and compact rails", async () => {
+  const f = createFixture("/");
+  try {
+    const refreshBtn = f.win.document.querySelector(".ignow-sidebar-refresh");
+    const dlBtn = f.win.document.querySelector(".ignow-sidebar-downloader");
+    const fwdBtn = f.win.document.querySelector(".ignow-sidebar-forward");
+    const backBtn = f.win.document.querySelector(".ignow-sidebar-back");
+    const moreRow = f.win.document.querySelector(".more-row");
+    assert(refreshBtn, "Refresh button must be injected");
+    assert.equal(refreshBtn.getAttribute("aria-label"), "Refresh");
+    assert(/F5/i.test(refreshBtn.title) && /Shift\+Click/i.test(refreshBtn.title));
+    assert(refreshBtn.querySelector("svg.ignow-sidebar-refresh__icon[viewBox='0 0 24 24']"), "Refresh icon must be 24x24 SVG");
+    assert.equal(refreshBtn.querySelector(".ignow-sidebar-refresh__label")?.textContent, "Refresh");
+
+    // Exact sibling order: refresh -> dl -> fwd -> back -> moreRow
+    assert.equal(refreshBtn.nextElementSibling, dlBtn, "Refresh must sit directly above Downloader");
+    assert.equal(dlBtn.nextElementSibling, fwdBtn, "Downloader must stay above Forward");
+    assert.equal(fwdBtn.nextElementSibling, backBtn, "Forward must stay above Back");
+    assert.equal(backBtn.nextElementSibling, moreRow, "Back must stay directly above More");
+
+    // Dark surface default
+    assert.equal(refreshBtn.style.color, "rgb(245, 245, 245)");
+
+    // Light surface adaptation
+    f.win.document.body.style.backgroundColor = "rgb(255, 255, 255)";
+    const moreSpan = f.win.document.querySelector(".more-row span");
+    moreSpan.style.color = "rgb(15, 20, 25)";
+    f.win.__ignowTools.installSidebarBackButton(true);
+    assert.equal(refreshBtn.style.color, "rgb(15, 20, 25)", "Refresh must adapt to light surface");
+
+    // Compact rail parity
+    const sidebar = f.win.document.querySelector(".sidebar-shell");
+    const nav = f.win.document.querySelector("nav");
+    const moreControl = f.win.document.querySelector(".more-row [role='button']");
+    setRect(sidebar, { left: 0, top: 0, width: 72, height: 900 });
+    setRect(nav, { left: 0, top: 0, width: 72, height: 600 });
+    setRect(moreControl, { left: 12, top: 760, width: 48, height: 48 });
+    f.win.__ignowTools.installSidebarBackButton(true);
+    assert.equal(refreshBtn.classList.contains("ignow-sidebar-refresh--compact"), true, "Refresh must toggle compact class on narrow rail");
+    assert.equal(dlBtn.classList.contains("ignow-sidebar-downloader--compact"), true);
+
+    // CSS includes spin animation and reduced-motion disable
+    const css = Array.from(f.win.document.querySelectorAll("style")).map(s => s.textContent || "").join("\n");
+    assert(css.includes(".ignow-sidebar-refresh--spinning .ignow-sidebar-refresh__icon"), "spin animation CSS rule must exist");
+    assert(css.includes("320ms cubic-bezier(0.23, 1, 0.32, 1)"), "spin animation must use 320ms ease-out curve");
+    assert(/prefers-reduced-motion:\s*reduce[\s\S]*\.ignow-sidebar-refresh/.test(css), "reduced-motion must disable Refresh motion");
+
+    // Observer recovery when React removes Refresh button
+    refreshBtn.remove();
+    assert.equal(f.win.document.querySelector(".ignow-sidebar-refresh"), null);
+    await new Promise(resolve => setTimeout(resolve, 160));
+    const recovered = f.win.document.querySelector(".ignow-sidebar-refresh");
+    assert(recovered, "MutationObserver must re-inject Refresh button after removal");
+    assert.equal(recovered.nextElementSibling, dlBtn, "recovered Refresh button must sit above Downloader");
+
+    // Floating fallback includes Refresh directly above Downloader
+    f.win.document.querySelector(".bottom-nav")?.remove();
+    f.win.document.querySelector(".ignow-sidebar-refresh")?.remove();
+    f.win.document.querySelector(".ignow-sidebar-downloader")?.remove();
+    f.win.document.querySelector(".ignow-sidebar-forward")?.remove();
+    f.win.document.querySelector(".ignow-sidebar-back")?.remove();
+    f.win.__ignowTools.installSidebarBackButton(true);
+    const floating = f.win.document.querySelector(".ignow-sidebar-floating-nav");
+    assert(floating, "floating nav must mount when More row is absent");
+    const fRefresh = floating.querySelector(".ignow-sidebar-refresh");
+    const fDl = floating.querySelector(".ignow-sidebar-downloader");
+    assert(fRefresh, "floating nav must include Refresh button");
+    assert.equal(fRefresh.nextElementSibling, fDl, "floating Refresh must sit above Downloader");
+  } finally {
+    f.dom.window.close();
+  }
+});
+
+test("Refresh on For You Page (/) clicks native Home link in-place without hard reload; Shift+Click forces hard reload and snapshots navHistory/audio pref", () => {
+  const f = createFixture("/");
+  try {
+    let reloads = 0;
+    let homeClicks = 0;
+    let scrollTopCalls = 0;
+    f.win.__ignowReloadForTest = () => { reloads += 1; };
+    f.win.scrollTo = arg => {
+      if ((typeof arg === "object" && arg?.top === 0) || arg === 0) scrollTopCalls += 1;
+    };
+    const homeLink = f.win.document.querySelector('nav a[href="/"]');
+    homeLink.addEventListener("click", e => {
+      e.preventDefault();
+      homeClicks += 1;
+    });
+
+    const refreshBtn = f.win.document.querySelector(".ignow-sidebar-refresh");
+    assert(refreshBtn, "Refresh button must exist");
+    assert.equal(typeof f.win.__ignowRefresh, "function", "window.__ignowRefresh must be exposed");
+    assert.equal(typeof f.win.__ignowTools.refresh, "function", "window.__ignowTools.refresh must be exposed");
+
+    // Plain click on "/" soft-refreshes via Home link without hard reload
+    refreshBtn.click();
+    assert.equal(homeClicks, 1, "Refresh on / must click native Home link");
+    assert.equal(reloads, 0, "Refresh on / must not trigger hard reload");
+    assert.equal(scrollTopCalls, 1, "Refresh on / must scroll to top");
+    assert.equal(refreshBtn.classList.contains("ignow-sidebar-refresh--spinning"), true, "Refresh click must trigger spin animation class");
+
+    // /?variant=home also soft-refreshes via Home link
+    f.win.history.pushState({}, "", "/?variant=home");
+    f.win.__ignowRefresh({ source: "tray" });
+    assert.equal(homeClicks, 2, "Refresh on /?variant=home must click native Home link");
+    assert.equal(reloads, 0, "Refresh on /?variant=home must not hard reload");
+
+    // Set user muted preference, then Shift+Click forces hard reload and snapshots state
+    const volBtn = f.win.document.querySelector(".ignow-video-controls__volume");
+    f.video.muted = false;
+    volBtn.click();
+    assert.equal(f.video.muted, true);
+
+    refreshBtn.dispatchEvent(new f.win.MouseEvent("click", { bubbles: true, cancelable: true, shiftKey: true }));
+    assert.equal(reloads, 1, "Shift+Click Refresh must force hard reload");
+    assert.equal(homeClicks, 2, "Shift+Click must bypass soft Home click");
+
+    const rawSnap = f.win.sessionStorage.getItem("__ignow_refresh_state");
+    assert(rawSnap, "hard reload must snapshot state into sessionStorage.__ignow_refresh_state");
+    const snap = JSON.parse(rawSnap);
+    assert(Array.isArray(snap.navHistory) && snap.navHistory.length >= 2, "snapshot must preserve navHistory");
+    assert.equal(snap.navIndex, snap.navHistory.length - 1, "snapshot must preserve navIndex");
+    assert.equal(snap.userAudioPreference, "muted", "snapshot must preserve userAudioPreference");
+    assert(typeof snap.ts === "number" && snap.ts > 0, "snapshot must include timestamp");
+  } finally {
+    f.dom.window.close();
+  }
+
+  // Startup restore from sessionStorage.__ignow_refresh_state
+  const restored = createFixture("/explore/", {
+    beforeEval: win => {
+      win.sessionStorage.setItem("__ignow_refresh_state", JSON.stringify({
+        navHistory: ["https://www.instagram.com/", "https://www.instagram.com/explore/"],
+        navIndex: 1,
+        userAudioPreference: "muted",
+        ts: Date.now()
+      }));
+    }
+  });
+  try {
+    assert.equal(restored.win.sessionStorage.getItem("__ignow_refresh_state"), null, "startup restore must consume and clear sessionStorage snapshot");
+    const backBtn = restored.win.document.querySelector(".ignow-sidebar-back");
+    assert.equal(backBtn.getAttribute("aria-disabled"), "false", "restored navHistory/navIndex must enable Back button");
+    Object.defineProperty(restored.video, "paused", { value: false, configurable: true });
+    restored.video.muted = false;
+    restored.video.dispatchEvent(new restored.win.Event("play"));
+    assert.equal(restored.video.muted, true, "restored userAudioPreference='muted' must keep video muted");
+  } finally {
+    restored.dom.window.close();
+  }
+});
+
+test("Refresh on /reels/<id>/ navigates via native Reels link; Refresh on /?variant=following or /<profile>/ pauses active videos and reloads with preserved state", () => {
+  // 1. /reels/<id>/ soft-refreshes via native Reels link
+  const reels = createFixture("/reels/C9xTestReel/");
+  try {
+    let reloads = 0;
+    let reelsClicks = 0;
+    reels.win.__ignowReloadForTest = () => { reloads += 1; };
+    const reelsLink = reels.win.document.querySelector('nav a[href="/reels/"]');
+    reelsLink.addEventListener("click", e => {
+      e.preventDefault();
+      reelsClicks += 1;
+    });
+    assert.equal(reels.win.__ignowRefresh(), true);
+    assert.equal(reelsClicks, 1, "Refresh on /reels/<id>/ must click native Reels link");
+    assert.equal(reloads, 0, "Refresh on /reels/<id>/ must not hard reload");
+  } finally {
+    reels.dom.window.close();
+  }
+
+  // 2. /explore/ soft-refreshes via native Explore link
+  const explore = createFixture("/explore/", {
+    beforeEval: win => {
+      const nav = win.document.querySelector("nav");
+      const a = win.document.createElement("a");
+      a.setAttribute("href", "/explore/");
+      a.innerHTML = "<span>Explore</span>";
+      nav.appendChild(a);
+    }
+  });
+  try {
+    let reloads = 0;
+    let exploreClicks = 0;
+    let scrolled = 0;
+    explore.win.__ignowReloadForTest = () => { reloads += 1; };
+    explore.win.scrollTo = () => { scrolled += 1; };
+    const exploreLink = explore.win.document.querySelector('nav a[href="/explore/"]');
+    exploreLink.addEventListener("click", e => {
+      e.preventDefault();
+      exploreClicks += 1;
+    });
+    assert.equal(explore.win.__ignowRefresh(), true);
+    assert.equal(exploreClicks, 1, "Refresh on /explore/ must click native Explore link");
+    assert.equal(scrolled, 1, "Refresh on /explore/ must scroll to top");
+    assert.equal(reloads, 0);
+  } finally {
+    explore.dom.window.close();
+  }
+
+  // 3. /?variant=following pauses active videos and performs hard reload with state snapshot
+  const following = createFixture("/?variant=following");
+  try {
+    let reloads = 0;
+    let pauseCalls = 0;
+    following.win.__ignowReloadForTest = () => { reloads += 1; };
+    following.video.pause = () => { pauseCalls += 1; };
+    assert.equal(following.win.__ignowRefresh(), true);
+    assert.equal(pauseCalls, 1, "Refresh on /?variant=following must pause active videos");
+    assert.equal(reloads, 1, "Refresh on /?variant=following must hard reload");
+    assert(following.win.sessionStorage.getItem("__ignow_refresh_state"), "Following reload must save refresh state");
+  } finally {
+    following.dom.window.close();
+  }
+
+  // 4. /<profile>/ pauses active videos and performs hard reload with state snapshot
+  const profile = createFixture("/creator_one/");
+  try {
+    let reloads = 0;
+    let pauseCalls = 0;
+    profile.win.__ignowReloadForTest = () => { reloads += 1; };
+    profile.video.pause = () => { pauseCalls += 1; };
+    assert.equal(profile.win.__ignowRefresh(), true);
+    assert.equal(pauseCalls, 1, "Refresh on /<profile>/ must pause active videos");
+    assert.equal(reloads, 1, "Refresh on /<profile>/ must hard reload");
+    assert(profile.win.sessionStorage.getItem("__ignow_refresh_state"), "Profile reload must save refresh state");
+  } finally {
+    profile.dom.window.close();
+  }
+
+  // 5. Open Instagram dialog on / forces hard reload instead of soft Home click
+  const withDialog = createFixture("/", { showComments: true });
+  try {
+    let reloads = 0;
+    let homeClicks = 0;
+    withDialog.win.__ignowReloadForTest = () => { reloads += 1; };
+    const homeLink = withDialog.win.document.querySelector('nav a[href="/"]');
+    homeLink.addEventListener("click", e => { e.preventDefault(); homeClicks += 1; });
+    assert.equal(withDialog.win.__ignowRefresh(), true);
+    assert.equal(homeClicks, 0, "open IG dialog must skip soft Home click");
+    assert.equal(reloads, 1, "open IG dialog must fall through to hard reload");
+  } finally {
+    withDialog.dom.window.close();
+  }
+
+  // 6. External sidebar link (e.g. Threads) with pathname "/" is ignored when Home link is absent
+  const extLink = createFixture("/", {
+    beforeEval: win => {
+      win.document.querySelector('nav a[href="/"]')?.remove();
+      const threads = win.document.createElement("a");
+      threads.setAttribute("href", "https://www.threads.net/");
+      threads.innerHTML = "<span>Threads</span>";
+      win.document.querySelector("nav").appendChild(threads);
+    }
+  });
+  try {
+    let reloads = 0;
+    let threadsClicks = 0;
+    extLink.win.__ignowReloadForTest = () => { reloads += 1; };
+    const threadsLink = extLink.win.document.querySelector('nav a[href="https://www.threads.net/"]');
+    threadsLink.addEventListener("click", e => {
+      e.preventDefault();
+      threadsClicks += 1;
+    });
+    assert.equal(extLink.win.__ignowRefresh(), true);
+    assert.equal(threadsClicks, 0, "external same-path link must never be clicked as Home");
+    assert.equal(reloads, 1, "missing same-origin Home link must fall back to hard reload");
+  } finally {
+    extLink.dom.window.close();
+  }
+});
+
+test("Refresh closes open IG-Now overlays and warns instead of wiping an unsent DM/comment draft until confirmed", () => {
+  const f = createFixture("/direct/t/12345/");
+  try {
+    let reloads = 0;
+    f.win.__ignowReloadForTest = () => { reloads += 1; };
+
+    // Open Settings modal and add a visible unsent DM textbox draft
+    f.win.__ignowOpenSettings();
+    assert(f.win.document.querySelector(".ignow-settings-modal"), "Settings modal should be open");
+
+    const dmBox = f.win.document.createElement("div");
+    dmBox.setAttribute("role", "textbox");
+    dmBox.setAttribute("contenteditable", "true");
+    dmBox.textContent = "Meet at 7pm?";
+    f.win.document.querySelector("main").appendChild(dmBox);
+
+    // First refresh closes IG-Now overlays, warns about unsent draft, and does NOT reload
+    const first = f.win.__ignowRefresh({ source: "sidebar" });
+    assert.equal(first, false, "first Refresh with unsent draft must return false");
+    assert.equal(f.win.document.querySelector(".ignow-settings-modal"), null, "Refresh must close open IG-Now Settings overlay");
+    assert.equal(reloads, 0, "first Refresh with unsent draft must not reload");
+    const toastText = f.win.document.querySelector(".ignow-toast")?.textContent || "";
+    assert.equal(toastText, "Unsent draft detected — click Refresh again to reload");
+
+    // Second refresh within 3000ms confirms and proceeds with reload
+    const second = f.win.__ignowRefresh({ source: "sidebar" });
+    assert.equal(second, true, "second Refresh within 3000ms must confirm and reload");
+    assert.equal(reloads, 1, "confirmed Refresh must reload page");
+  } finally {
+    f.dom.window.close();
+  }
+
+  // Hidden composer must NOT trigger draft warning
+  const hidden = createFixture("/creator_one/");
+  try {
+    let reloads = 0;
+    hidden.win.__ignowReloadForTest = () => { reloads += 1; };
+    const hiddenArea = hidden.win.document.createElement("textarea");
+    hiddenArea.style.display = "none";
+    hiddenArea.value = "hidden leftover";
+    hidden.win.document.querySelector("main").appendChild(hiddenArea);
+    assert.equal(hidden.win.__ignowRefresh(), true, "hidden textarea must not trigger draft guard");
+    assert.equal(reloads, 1);
+  } finally {
+    hidden.dom.window.close();
+  }
+});
+
+test("F5 and Ctrl/Cmd+R route through __ignowRefresh without hijacking editable inputs when Shift+Ctrl+R is pressed", () => {
+  const f = createFixture("/");
+  try {
+    let reloads = 0;
+    let homeClicks = 0;
+    f.win.__ignowReloadForTest = () => { reloads += 1; };
+    const homeLink = f.win.document.querySelector('nav a[href="/"]');
+    homeLink.addEventListener("click", e => {
+      e.preventDefault();
+      homeClicks += 1;
+    });
+
+    const f5 = new f.win.KeyboardEvent("keydown", { key: "F5", bubbles: true, cancelable: true });
+    f.win.dispatchEvent(f5);
+    assert.equal(f5.defaultPrevented, true, "F5 must be intercepted");
+    assert.equal(homeClicks, 1, "F5 on / must soft-refresh via __ignowRefresh");
+    assert.equal(reloads, 0);
+
+    const ctrlR = new f.win.KeyboardEvent("keydown", { key: "r", ctrlKey: true, bubbles: true, cancelable: true });
+    f.win.dispatchEvent(ctrlR);
+    assert.equal(ctrlR.defaultPrevented, true, "Ctrl+R must be intercepted");
+    assert.equal(homeClicks, 2, "Ctrl+R on / must soft-refresh via __ignowRefresh");
+    assert.equal(reloads, 0);
+
+    const cmdR = new f.win.KeyboardEvent("keydown", { key: "r", metaKey: true, bubbles: true, cancelable: true });
+    f.win.dispatchEvent(cmdR);
+    assert.equal(cmdR.defaultPrevented, true, "Cmd+R must be intercepted");
+    assert.equal(homeClicks, 3, "Cmd+R on / must soft-refresh via __ignowRefresh");
+    assert.equal(reloads, 0);
+
+    const shiftF5 = new f.win.KeyboardEvent("keydown", { key: "F5", shiftKey: true, bubbles: true, cancelable: true });
+    f.win.dispatchEvent(shiftF5);
+    assert.equal(shiftF5.defaultPrevented, true, "Shift+F5 must be intercepted");
+    assert.equal(reloads, 1, "Shift+F5 must force hard reload");
+
+    const shiftCtrlR = new f.win.KeyboardEvent("keydown", { key: "R", ctrlKey: true, shiftKey: true, bubbles: true, cancelable: true });
+    f.win.dispatchEvent(shiftCtrlR);
+    assert.equal(shiftCtrlR.defaultPrevented, true, "Shift+Ctrl+R outside inputs must force hard reload");
+    assert.equal(reloads, 2);
+
+    // Inside an editable input: Shift+Ctrl+R / Shift+Cmd+R must NOT be hijacked
+    const ta = f.win.document.createElement("textarea");
+    ta.value = "Draft reply";
+    f.win.document.querySelector("main").appendChild(ta);
+
+    const inputShiftCtrlR = new f.win.KeyboardEvent("keydown", { key: "R", ctrlKey: true, shiftKey: true, bubbles: true, cancelable: true });
+    ta.dispatchEvent(inputShiftCtrlR);
+    assert.equal(inputShiftCtrlR.defaultPrevented, false, "Shift+Ctrl+R inside editable input must not be hijacked");
+    assert.equal(reloads, 2);
+
+    const inputShiftCmdR = new f.win.KeyboardEvent("keydown", { key: "R", metaKey: true, shiftKey: true, bubbles: true, cancelable: true });
+    ta.dispatchEvent(inputShiftCmdR);
+    assert.equal(inputShiftCmdR.defaultPrevented, false, "Shift+Cmd+R inside editable input must not be hijacked");
+    assert.equal(reloads, 2);
+
+    // Plain Ctrl+R inside editable input routes through __ignowRefresh where draft guard protects the draft
+    const inputCtrlR = new f.win.KeyboardEvent("keydown", { key: "r", ctrlKey: true, bubbles: true, cancelable: true });
+    ta.dispatchEvent(inputCtrlR);
+    assert.equal(inputCtrlR.defaultPrevented, true, "Ctrl+R inside input routes through __ignowRefresh");
+    assert.equal(reloads, 2, "draft guard must block immediate reload");
+    assert.equal(homeClicks, 3, "draft guard must block immediate soft refresh");
+    assert.equal(
+      f.win.document.querySelector(".ignow-toast")?.textContent,
+      "Unsent draft detected — click Refresh again to reload"
+    );
+
+    // Held-key auto-repeat (repeat: true) must preventDefault without confirming the pending draft warning or re-triggering refresh
+    const repeatCtrlR = new f.win.KeyboardEvent("keydown", { key: "r", ctrlKey: true, repeat: true, bubbles: true, cancelable: true });
+    ta.dispatchEvent(repeatCtrlR);
+    assert.equal(repeatCtrlR.defaultPrevented, true, "repeat Ctrl+R must still prevent native browser reload");
+    assert.equal(reloads, 2, "repeat Ctrl+R must not confirm pending draft warning");
+    assert.equal(homeClicks, 3, "repeat Ctrl+R must not trigger soft refresh");
+
+    const repeatF5 = new f.win.KeyboardEvent("keydown", { key: "F5", repeat: true, bubbles: true, cancelable: true });
+    f.win.dispatchEvent(repeatF5);
+    assert.equal(repeatF5.defaultPrevented, true, "repeat F5 must prevent native reload");
+    assert.equal(reloads, 2, "repeat F5 must not confirm pending draft warning");
+    assert.equal(homeClicks, 3, "repeat F5 must not trigger soft refresh");
+  } finally {
+    f.dom.window.close();
+  }
+});
+
+test("contextmenu, Ctrl+Click, and pointerdown do not pierce through Settings modal or About overlay", () => {
+  const f = createFixture("/reels/C9xOverlayGate/");
+  try {
+    const doc = f.win.document;
+    const img = doc.createElement("img");
+    img.src = "https://scontent.cdninstagram.com/v/post-img.jpg";
+    setRect(img, { left: 430, top: 60, width: 420, height: 420 });
+    f.stage.appendChild(img);
+
+    let elementsFromPointCalls = 0;
+    doc.elementsFromPoint = () => {
+      elementsFromPointCalls += 1;
+      return [img, f.video, f.stage, doc.body];
+    };
+
+    // 1. Settings modal blocks contextmenu, Ctrl+Click, and pointerdown from piercing to underlying media
+    f.win.__ignowOpenSettings();
+    const settingsModal = doc.querySelector(".ignow-settings-modal");
+    const settingsPanel = doc.querySelector(".ignow-settings-panel");
+    assert(settingsModal && settingsPanel, "Settings modal should open");
+
+    const ctxSettings = new f.win.MouseEvent("contextmenu", { bubbles: true, cancelable: true, clientX: 500, clientY: 200 });
+    settingsPanel.dispatchEvent(ctxSettings);
+    assert.equal(doc.querySelector(".ignow-media-menu"), null, "contextmenu must not open media menu through Settings modal");
+
+    const ctrlClickSettings = new f.win.MouseEvent("click", { bubbles: true, cancelable: true, ctrlKey: true, clientX: 500, clientY: 200 });
+    settingsPanel.dispatchEvent(ctrlClickSettings);
+    assert.equal(doc.querySelector(".ignow-media-viewer"), null, "Ctrl+Click must not open image viewer through Settings modal");
+
+    f.video.muted = true;
+    const ptrSettings = new f.win.MouseEvent("pointerdown", { bubbles: true, cancelable: true, button: 0, clientX: 500, clientY: 200 });
+    settingsPanel.dispatchEvent(ptrSettings);
+    assert.equal(f.video.muted, true, "pointerdown through Settings modal must not unmute/activate underlying video");
+
+    doc.querySelector(".ignow-settings-close").click();
+
+    // 2. #__ignow_about overlay blocks contextmenu, Ctrl+Click, and pointerdown
+    const about = doc.createElement("div");
+    about.id = "__ignow_about";
+    const aboutCard = doc.createElement("div");
+    about.appendChild(aboutCard);
+    doc.body.appendChild(about);
+
+    const ctxAbout = new f.win.MouseEvent("contextmenu", { bubbles: true, cancelable: true, clientX: 500, clientY: 200 });
+    aboutCard.dispatchEvent(ctxAbout);
+    assert.equal(doc.querySelector(".ignow-media-menu"), null, "contextmenu must not pierce #__ignow_about overlay");
+
+    const ctrlClickAbout = new f.win.MouseEvent("click", { bubbles: true, cancelable: true, ctrlKey: true, clientX: 500, clientY: 200 });
+    aboutCard.dispatchEvent(ctrlClickAbout);
+    assert.equal(doc.querySelector(".ignow-media-viewer"), null, "Ctrl+Click must not pierce #__ignow_about overlay");
+
+    const ptrAbout = new f.win.MouseEvent("pointerdown", { bubbles: true, cancelable: true, button: 0, clientX: 500, clientY: 200 });
+    aboutCard.dispatchEvent(ptrAbout);
+    assert.equal(f.video.muted, true, "pointerdown must not pierce #__ignow_about overlay");
+    about.remove();
+
+    // 3. Single merged capture pointerdown calls elementsFromPoint at most once
+    elementsFromPointCalls = 0;
+    const overlayDiv = doc.createElement("div");
+    f.stage.appendChild(overlayDiv);
+    overlayDiv.dispatchEvent(new f.win.MouseEvent("pointerdown", { bubbles: true, cancelable: true, button: 0, clientX: 500, clientY: 200 }));
+    assert(elementsFromPointCalls <= 1, `merged pointerdown must call elementsFromPoint at most once, called ${elementsFromPointCalls} times`);
+  } finally {
+    f.dom.window.close();
+  }
+});
+
+test("Settings and Note Clip modals stack at z-index 2147483646 below borderless titlebar 2147483647", async () => {
+  const f = createFixture("/direct/inbox/");
+  try {
+    const doc = f.win.document;
+    // Open Settings modal so lazy Settings CSS is present
+    f.win.__ignowOpenSettings();
+    // Mount Note Clip button & open modal so lazy Note Clip CSS is present
+    const wrap = doc.createElement("div");
+    const songSpan = doc.createElement("span");
+    songSpan.textContent = "Sunset Drive";
+    const rmBtn = doc.createElement("button");
+    rmBtn.setAttribute("aria-label", "Remove song");
+    wrap.append(songSpan, rmBtn);
+    doc.body.appendChild(wrap);
+    await new Promise(r => setTimeout(r, 160));
+    doc.querySelector(".ignow-note-clip-btn")?.click();
+    await new Promise(r => setTimeout(r, 30));
+
+    const styles = Array.from(doc.querySelectorAll("style")).map(s => s.textContent || "").join("\n");
+    const tbZ = Number((styles.match(/#ignow-titlebar-overlay\s*\{[^}]*z-index:\s*(\d+)/) || [])[1]);
+    const mvZ = Number((styles.match(/\.ignow-media-viewer\s*\{[^}]*z-index:\s*(\d+)/) || [])[1]);
+    const stZ = Number((styles.match(/\.ignow-settings-modal\s*\{[^}]*z-index:\s*(\d+)/) || [])[1]);
+    const ncZ = Number((styles.match(/\.ignow-note-clip-modal\s*\{[^}]*z-index:\s*(\d+)/) || [])[1]);
+    assert.equal(tbZ, 2147483647, "titlebar overlay z-index must stay 2147483647");
+    assert.equal(stZ, 2147483646, `Settings modal z-index must be 2147483646, got ${stZ}`);
+    assert.equal(ncZ, 2147483646, `Note Clip modal z-index must be 2147483646, got ${ncZ}`);
+    assert(tbZ > mvZ && tbZ > stZ && tbZ > ncZ, "borderless titlebar must stack above all modal overlays");
+  } finally {
+    f.dom.window.close();
+  }
+});
+
+test("collapsed /direct/ sidebar automatically toggles compact mode via ResizeObserver without window resize", () => {
+  const roInstances = [];
+  const f = createFixture("/direct/inbox/", {
+    beforeEval: win => {
+      win.ResizeObserver = class MockResizeObserver {
+        constructor(cb) {
+          this.cb = cb;
+          this.targets = new Set();
+          roInstances.push(this);
+        }
+        observe(el) { this.targets.add(el); }
+        unobserve(el) { this.targets.delete(el); }
+        disconnect() { this.targets.clear(); }
+        trigger(target) {
+          this.cb([{ target, contentRect: target.getBoundingClientRect() }], this);
+        }
+      };
+    }
+  });
+  try {
+    const doc = f.win.document;
+    const sidebar = doc.querySelector(".sidebar-shell");
+    const nav = doc.querySelector("nav");
+    const moreControl = doc.querySelector(".more-row [role='button']");
+    const moreSpan = doc.querySelector(".more-row span");
+    setRect(moreSpan, { left: 48, top: 770, width: 52, height: 20 });
+    f.win.__ignowTools.installSidebarBackButton(true);
+    const backBtn = doc.querySelector(".ignow-sidebar-back");
+    const refreshBtn = doc.querySelector(".ignow-sidebar-refresh");
+
+    assert.equal(backBtn.classList.contains("ignow-sidebar-back--compact"), false, "starts expanded at 220px");
+    assert(roInstances.length >= 1, "must attach a ResizeObserver to the sidebar container");
+    const ro = roInstances.find(inst => inst.targets.size > 0);
+    assert(ro, "ResizeObserver must be actively observing the sidebar");
+
+    // Collapse sidebar to 72px WITHOUT dispatching window resize
+    setRect(sidebar, { left: 0, top: 0, width: 72, height: 900 });
+    setRect(nav, { left: 0, top: 0, width: 72, height: 600 });
+    setRect(moreControl, { left: 12, top: 760, width: 48, height: 48 });
+    const observedTarget = Array.from(ro.targets)[0];
+    ro.trigger(observedTarget);
+
+    assert.equal(backBtn.classList.contains("ignow-sidebar-back--compact"), true, "Back button must switch to compact mode via ResizeObserver");
+    assert.equal(refreshBtn.classList.contains("ignow-sidebar-refresh--compact"), true, "Refresh button must switch to compact mode via ResizeObserver");
+  } finally {
+    f.dom.window.close();
+  }
+});
+
+test("Reels auto-native mute sync does not flip global userAudioPreference on neighbor videos", async () => {
+  const f = createFixture("/reels/C9xAutoSync/");
+  try {
+    const doc = f.win.document;
+    const main = doc.querySelector("main");
+
+    // Create neighbor Reel B inside the same Reels stage container alongside Reel A (f.video)
+    const wrapB = doc.createElement("div");
+    const videoB = doc.createElement("video");
+    videoB.src = "https://scontent.cdninstagram.com/v/reel-b.mp4";
+    setRect(videoB, { left: 430, top: 900, width: 420, height: 740 });
+    wrapB.appendChild(videoB);
+    f.stage.appendChild(wrapB);
+
+    // Mount controls on neighbor videoB too
+    f.win.dispatchEvent(new f.win.Event("scroll"));
+    videoB.dispatchEvent(new f.win.Event("canplay", { bubbles: true }));
+    videoB.dispatchEvent(new f.win.Event("play", { bubbles: true }));
+
+    // Native corner mute button on Reel A whose click handler also fires volumechange (muted=true) on neighbor Reel B
+    const igCornerMute = doc.createElement("button");
+    igCornerMute.setAttribute("aria-label", "Audio is muted");
+    setRect(igCornerMute, { left: 710, top: 680, width: 32, height: 32 });
+    igCornerMute.addEventListener("click", () => {
+      igCornerMute.setAttribute("aria-label", "Audio is playing");
+      f.video.muted = false;
+      f.video.dispatchEvent(new f.win.Event("volumechange"));
+      // Instagram's Reels controller syncs/mutes offscreen neighbor videoB and fires volumechange on it
+      videoB.muted = true;
+      videoB.dispatchEvent(new f.win.Event("volumechange"));
+    });
+    f.stage.appendChild(igCornerMute);
+
+    // Trigger auto-unmute on Reel A (non-explicit) -> schedules auto native mute button click
+    f.video.src = "https://scontent.cdninstagram.com/v/reel-a.mp4";
+    Object.defineProperty(f.video, "paused", { value: false, configurable: true });
+    f.video.muted = true;
+    f.video.dispatchEvent(new f.win.Event("play"));
+    await new Promise(r => setTimeout(r, 240));
+    assert.equal(igCornerMute.getAttribute("aria-label"), "Audio is playing", "auto-native sync should have clicked corner button");
+
+    // Next Reel C starts playing: global userAudioPreference must NOT have been flipped to 'muted' by neighbor videoB
+    f.video.src = "https://scontent.cdninstagram.com/v/reel-c.mp4";
+    f.video.muted = true;
+    f.video.dispatchEvent(new f.win.Event("play"));
+    assert.equal(f.video.muted, false, "neighbor video volumechange during auto-native sync must not flip global userAudioPreference to muted");
+  } finally {
+    f.dom.window.close();
+  }
+});
+
+test("muteAppAudio stays muted through volumechange and minimize/restore on non-Windows runtimes", () => {
+  const f = createFixture("/reels/C9xLinuxMute/", {
+    beforeEval: win => {
+      Object.defineProperty(win.navigator, "platform", { value: "Linux x86_64", configurable: true });
+      win.__IG_SETTINGS__ = { muteAppAudio: true, muteReelsByDefault: false };
+    }
+  });
+  try {
+    f.video.src = "https://scontent.cdninstagram.com/v/linux-reel.mp4";
+    Object.defineProperty(f.video, "paused", { value: false, configurable: true });
+    f.video.pause = () => { Object.defineProperty(f.video, "paused", { value: true, configurable: true }); };
+    f.video.play = () => {
+      Object.defineProperty(f.video, "paused", { value: false, configurable: true });
+      return Promise.resolve();
+    };
+    f.video.muted = true;
+
+    // 1. Site tries to unmute via volumechange -> must immediately re-mute when muteAppAudio is true
+    f.video.muted = false;
+    f.video.dispatchEvent(new f.win.Event("volumechange"));
+    assert.equal(f.video.muted, true, "muteAppAudio must force muted=true on volumechange");
+
+    // 2. Simulate minimize -> restore when video had been playing (even if _ignowMutedByHide captured false before toggle)
+    f.win.__ignowApplySettings({ muteAppAudio: false });
+    f.video.muted = false;
+    f.win.__onWindowHidden();
+    // User enables muteAppAudio while hidden, then restores window
+    f.win.__ignowApplySettings({ muteAppAudio: true });
+    f.win.__resumeIfNeeded();
+    assert.equal(f.video.muted, true, "__resumeIfNeeded must keep video muted when muteAppAudio is enabled");
+
+    // 3. __ignowEnsureForegroundAudio must also keep video muted when muteAppAudio is enabled
+    f.win.__onWindowHidden();
+    f.win.__ignowEnsureForegroundAudio();
+    assert.equal(f.video.muted, true, "__ignowEnsureForegroundAudio must keep video muted when muteAppAudio is enabled");
+  } finally {
+    f.dom.window.close();
+  }
+});
+
+test("ArrowLeft/ArrowRight do not hijack cursor inside nested contenteditable child elements", () => {
+  const f = createFixture("/reels/C9xEditable/");
+  try {
+    const doc = f.win.document;
+    Object.defineProperty(f.video, "duration", { value: 60, configurable: true });
+    let curTime = 20;
+    Object.defineProperty(f.video, "currentTime", {
+      get: () => curTime,
+      set: v => { curTime = v; },
+      configurable: true
+    });
+
+    const composer = doc.createElement("div");
+    composer.setAttribute("contenteditable", "true");
+    const para = doc.createElement("p");
+    const span = doc.createElement("span");
+    span.textContent = "Writing a comment";
+    para.appendChild(span);
+    composer.appendChild(para);
+    doc.body.appendChild(composer);
+
+    const leftEv = new f.win.KeyboardEvent("keydown", { key: "ArrowLeft", bubbles: true, cancelable: true });
+    span.dispatchEvent(leftEv);
+    assert.equal(leftEv.defaultPrevented, false, "ArrowLeft inside nested contenteditable child must not be intercepted");
+    assert.equal(curTime, 20, "video must not seek when pressing ArrowLeft inside nested contenteditable");
+
+    const rightEv = new f.win.KeyboardEvent("keydown", { key: "ArrowRight", bubbles: true, cancelable: true });
+    span.dispatchEvent(rightEv);
+    assert.equal(rightEv.defaultPrevented, false, "ArrowRight inside nested contenteditable child must not be intercepted");
+    assert.equal(curTime, 20, "video must not seek when pressing ArrowRight inside nested contenteditable");
+
+    // Also verify Tab / Shift+Tab focus trap inside showViewer()
+    const img = doc.createElement("img");
+    img.src = "https://scontent.cdninstagram.com/v/viewer-trap.jpg";
+    setRect(img, { left: 100, top: 100, width: 400, height: 400 });
+    doc.body.appendChild(img);
+    img.dispatchEvent(new f.win.MouseEvent("click", { bubbles: true, cancelable: true, ctrlKey: true }));
+    const viewer = doc.querySelector(".ignow-media-viewer");
+    assert(viewer, "media viewer should open on Ctrl+Click");
+    const focusables = Array.from(viewer.querySelectorAll("button:not([disabled]), input:not([disabled])"));
+    assert(focusables.length >= 2);
+    const first = focusables[0];
+    const last = focusables[focusables.length - 1];
+    last.focus();
+    const tabFwd = new f.win.KeyboardEvent("keydown", { key: "Tab", bubbles: true, cancelable: true });
+    last.dispatchEvent(tabFwd);
+    assert.equal(tabFwd.defaultPrevented, true, "Tab on last control in media viewer must wrap to first");
+    assert.equal(doc.activeElement, first);
+    const tabBack = new f.win.KeyboardEvent("keydown", { key: "Tab", shiftKey: true, bubbles: true, cancelable: true });
+    first.dispatchEvent(tabBack);
+    assert.equal(tabBack.defaultPrevented, true, "Shift+Tab on first control in media viewer must wrap to last");
+    assert.equal(doc.activeElement, last);
+  } finally {
+    f.dom.window.close();
+  }
+});
+
+test("detached video on Windows/macOS calls teardown() and removes orphaned controls + host listeners", async () => {
+  const f = createFixture("/reels/C9xDetachWin/", {
+    beforeEval: win => {
+      Object.defineProperty(win.navigator, "platform", { value: "Win32", configurable: true });
+    }
+  });
+  try {
+    const doc = f.win.document;
+    const host = f.video.parentElement;
+    assert(host.querySelector(".ignow-video-controls"), "video controls must initially be mounted on host");
+    assert.equal(f.video.dataset.ignowNativeControls, "1");
+
+    // Remove only the <video> while host stays connected (simulating React unmounting media node)
+    let playCalls = 0;
+    f.video.play = () => { playCalls += 1; return Promise.resolve(); };
+    f.video.pause = () => {};
+    f.video.load = () => {};
+    f.video.remove();
+
+    await new Promise(r => setTimeout(r, 200));
+
+    assert.equal(host.querySelector(".ignow-video-controls"), null, "detached video on Windows must tear down and remove orphaned .ignow-video-controls");
+    assert.equal(f.video.dataset.ignowNativeControls, undefined, "teardown must clear dataset.ignowNativeControls");
+    // Host pointerenter listener must have been aborted by teardown()
+    host.dispatchEvent(new f.win.MouseEvent("pointerenter", { bubbles: true }));
+    assert.equal(playCalls, 0, "aborted host listeners must not fire after teardown");
+  } finally {
+    f.dom.window.close();
+  }
+});
+
+test("canGoBack returns false at navIndex 0 even when history.length > 1 and falls back to closing modal/home", () => {
+  const f = createFixture("/explore/", {
+    beforeEval: win => {
+      Object.defineProperty(win.history, "length", { value: 5, configurable: true });
+    }
+  });
+  try {
+    const doc = f.win.document;
+    const backBtn = doc.querySelector(".ignow-sidebar-back");
+    assert.equal(backBtn.getAttribute("aria-disabled"), "true", "Back must be disabled at navIndex 0 even when window.history.length > 1");
+
+    let backCalls = 0;
+    f.win.history.back = () => { backCalls += 1; };
+
+    // With an open dialog + Close button, navigateBack closes dialog instead of calling broken history.back()
+    const dialog = doc.createElement("div");
+    dialog.setAttribute("role", "dialog");
+    const closeBtn = doc.createElement("button");
+    closeBtn.setAttribute("aria-label", "Close");
+    setRect(closeBtn, { left: 900, top: 20, width: 32, height: 32 });
+    let closedDialog = false;
+    closeBtn.addEventListener("click", () => {
+      closedDialog = true;
+      dialog.remove();
+    });
+    dialog.appendChild(closeBtn);
+    doc.body.appendChild(dialog);
+
+    assert.equal(f.win.__ignowTools.navigateBack(), true);
+    assert.equal(closedDialog, true, "navigateBack at navIndex 0 must fall back to closing open dialog");
+    assert.equal(backCalls, 0, "navigateBack at navIndex 0 must not call window.history.back()");
+  } finally {
+    f.dom.window.close();
+  }
+});
+
+test("fast pointerup on seek slider flushes final clientX position", () => {
+  const f = createFixture("/reels/C9xFastSeek/");
+  try {
+    const doc = f.win.document;
+    Object.defineProperty(f.video, "duration", { value: 100, configurable: true });
+    let curTime = 0;
+    Object.defineProperty(f.video, "currentTime", {
+      get: () => curTime,
+      set: v => { curTime = v; },
+      configurable: true
+    });
+    const progress = doc.querySelector(".ignow-video-controls__progress");
+    assert(progress, "seek progress input must exist");
+    setRect(progress, { left: 0, top: 700, width: 200, height: 10 });
+
+    // Hold rAF callbacks so pointerup arrives BEFORE rAF flushes pointermove
+    const queuedRafs = [];
+    f.win.requestAnimationFrame = cb => { queuedRafs.push(cb); return queuedRafs.length; };
+
+    progress.dispatchEvent(new f.win.MouseEvent("pointerdown", { bubbles: true, cancelable: true, button: 0, clientX: 20, clientY: 705 }));
+    assert.equal(curTime, 10, "pointerdown seeks immediately to 10s");
+
+    progress.dispatchEvent(new f.win.MouseEvent("pointermove", { bubbles: true, cancelable: true, button: 0, clientX: 160, clientY: 705 }));
+    assert.equal(curTime, 10, "pointermove is rAF-coalesced before tick");
+
+    // Fast pointerup at clientX=180 (90s) before rAF fires MUST flush final position immediately
+    progress.dispatchEvent(new f.win.MouseEvent("pointerup", { bubbles: true, cancelable: true, button: 0, clientX: 180, clientY: 705 }));
+    assert.equal(curTime, 90, "fast pointerup must flush final clientX seek position immediately");
+  } finally {
+    f.dom.window.close();
+  }
+});
+
+test("Note Clip modal isolates wheel/click events and re-checks activeTrackKey across song swaps", async () => {
+  let resolveSongA = null;
+  let noteSubmitStatusOk = false;
+  const f = createFixture("/direct/inbox/", {
+    beforeEval: win => {
+      win.fetch = async (url, init) => {
+        const u = String(url);
+        if (u.includes("/api/v1/clips/music/")) {
+          const bodyStr = String(init?.body || "");
+          if (bodyStr.includes("cl-song-a")) {
+            await new Promise(resolve => { resolveSongA = resolve; });
+            return {
+              ok: true,
+              json: async () => ({
+                metadata: {
+                  music_info: {
+                    music_asset_info: {
+                      audio_cluster_id: "cl-song-a",
+                      audio_asset_id: "as-song-a",
+                      title: "Song A",
+                      display_artist: "Artist A",
+                      duration_in_ms: 90000,
+                      fast_start_progressive_download_url: "https://cdn.instagram.com/v/song-a.m4a"
+                    }
+                  }
+                }
+              })
+            };
+          }
+          return {
+            ok: true,
+            json: async () => ({
+              metadata: {
+                music_info: {
+                  music_asset_info: {
+                    audio_cluster_id: "cl-song-b",
+                    audio_asset_id: "as-song-b",
+                    title: "Song B",
+                    display_artist: "Artist B",
+                    duration_in_ms: 120000,
+                    fast_start_progressive_download_url: "https://cdn.instagram.com/v/song-b.m4a"
+                  }
+                }
+              }
+            })
+          };
+        }
+        return {
+          ok: noteSubmitStatusOk,
+          status: noteSubmitStatusOk ? 200 : 500,
+          url: u,
+          headers: { get: () => "application/json" },
+          text: async () => "{}"
+        };
+      };
+    }
+  });
+  try {
+    const doc = f.win.document;
+    // Seed Song A and Song B via fetch response
+    noteSubmitStatusOk = true;
+    await f.win.fetch("https://www.instagram.com/api/graphql", {
+      method: "POST",
+      body: "seed=1"
+    });
+    // Use XHR to seed both Song A and Song B
+    const origXhr = f.win.XMLHttpRequest;
+    const xhrProto = origXhr.prototype;
+    const fakeXhr = new origXhr();
+    Object.defineProperty(fakeXhr, "responseType", { value: "", configurable: true });
+    Object.defineProperty(fakeXhr, "responseText", {
+      value: JSON.stringify({
+        tracks: [
+          { audio_cluster_id: "cl-song-a", audio_asset_id: "as-song-a", title: "Song A", display_artist: "Artist A", duration_in_ms: 90000, web_30s_preview_download_url: "https://cdn.instagram.com/v/a-prev.m4a" },
+          { audio_cluster_id: "cl-song-b", audio_asset_id: "as-song-b", title: "Song B", display_artist: "Artist B", duration_in_ms: 120000, web_30s_preview_download_url: "https://cdn.instagram.com/v/b-prev.m4a" }
+        ]
+      }),
+      configurable: true
+    });
+    fakeXhr.open("POST", "https://www.instagram.com/api/graphql");
+    fakeXhr.dispatchEvent(new f.win.Event("load"));
+
+    const composer = doc.createElement("div");
+    const titleSpan = doc.createElement("span");
+    titleSpan.textContent = "Song A";
+    const artistSpan = doc.createElement("span");
+    artistSpan.textContent = "Artist A";
+    const rmBtn = doc.createElement("button");
+    rmBtn.setAttribute("aria-label", "Remove song");
+    composer.append(titleSpan, artistSpan, rmBtn);
+    doc.body.appendChild(composer);
+    await new Promise(r => setTimeout(r, 160));
+
+    const clipBtn = doc.querySelector(".ignow-note-clip-btn");
+    assert(clipBtn, "Select clip button must mount");
+
+    // 1. Start opening Song A modal (blocks on ensureFullTrackMetadata), then swap song to Song B before Song A resolves
+    clipBtn.click();
+    await new Promise(r => setTimeout(r, 15));
+    titleSpan.textContent = "Song B";
+    artistSpan.textContent = "Artist B";
+    // Trigger MutationObserver rescan for song swap while removeBtn stays connected
+    const marker = doc.createElement("span");
+    composer.appendChild(marker);
+    await new Promise(r => setTimeout(r, 160));
+    // Now resolve stale Song A fetch -> must NOT open Song A modal!
+    assert(resolveSongA, "Song A metadata fetch must be in flight");
+    resolveSongA();
+    await new Promise(r => setTimeout(r, 30));
+    assert.equal(doc.querySelector(".ignow-note-clip-modal"), null, "stale Song A fetch must not open modal after swapping to Song B");
+
+    // 2. Open Song B modal -> test wheel and click isolation
+    clipBtn.click();
+    await new Promise(r => setTimeout(r, 30));
+    const modal = doc.querySelector(".ignow-note-clip-modal");
+    assert(modal, "Song B modal must open");
+    assert.equal(modal.querySelector(".ignow-note-clip-title").textContent, "Song B");
+
+    let bodyClicks = 0;
+    let bodyWheels = 0;
+    doc.body.addEventListener("click", () => { bodyClicks += 1; });
+    doc.body.addEventListener("wheel", () => { bodyWheels += 1; });
+    const card = modal.querySelector(".ignow-note-clip-card");
+    const wheelEv = new f.win.WheelEvent("wheel", { deltaY: 120, bubbles: true, cancelable: true });
+    card.dispatchEvent(wheelEv);
+    assert.equal(wheelEv.defaultPrevented, true, "wheel inside Note Clip modal must be prevented from scrolling feed");
+    assert.equal(bodyWheels, 0, "wheel inside Note Clip modal must not bubble to document.body");
+
+    card.dispatchEvent(new f.win.MouseEvent("click", { bubbles: true, cancelable: true }));
+    assert.equal(bodyClicks, 0, "click inside Note Clip modal must not bubble to document.body");
+
+    // 3. Apply clip and send failing HTTP 500 fetch -> committedClip must NOT be cleared on !res.ok
+    modal.querySelector("[data-clip-duration='10']").click();
+    modal.querySelector(".ignow-note-clip-apply").click();
+    assert.match(clipBtn.textContent, /^Clip /, "applied clip label must show on button");
+
+    noteSubmitStatusOk = false;
+    await f.win.fetch("https://www.instagram.com/api/graphql", {
+      method: "POST",
+      body: JSON.stringify({
+        variables: { input: { additional_params: { note_create_params: { note_create_info: { music_note_create_info: { start_time: 0, duration: 30000 } } } } } }
+      })
+    });
+    await new Promise(r => setTimeout(r, 20));
+    assert.match(clipBtn.textContent, /^Clip /, "HTTP error (!res.ok) must not clear committed clip selection");
+  } finally {
+    f.dom.window.close();
+  }
+});
+
+test("Settings audio polling pauses when switching off the Audio tab and Settings/Note Clip CSS injects lazily", async () => {
+  let audioStatusCalls = 0;
+  const f = createFixture("/direct/inbox/", {
+    beforeEval: win => {
+      win.__TAURI__ = {
+        core: {
+          invoke: async cmd => {
+            if (cmd === "get_audio_status") {
+              audioStatusCalls += 1;
+              return { supported: true, muted: false, userMuted: false, hiddenMuted: false, volume: 0.8, peak: 0.3, activeSessions: 1 };
+            }
+            return null;
+          }
+        }
+      };
+    }
+  });
+  try {
+    const doc = f.win.document;
+
+    // 1. Lazy CSS: neither Settings panel CSS nor Note Clip card CSS is injected at cold startup
+    const startupCss = Array.from(doc.querySelectorAll("style")).map(s => s.textContent || "").join("\n");
+    assert.equal(startupCss.includes(".ignow-settings-panel"), false, "Settings CSS must not be injected at cold startup");
+    assert.equal(startupCss.includes(".ignow-note-clip-card"), false, "Note Clip CSS must not be injected at cold startup");
+
+    // 2. Opening Settings injects Settings CSS lazily
+    f.win.__ignowOpenSettings({ tab: "audio" });
+    await new Promise(r => setTimeout(r, 40));
+    const afterSettingsCss = Array.from(doc.querySelectorAll("style")).map(s => s.textContent || "").join("\n");
+    assert(afterSettingsCss.includes(".ignow-settings-panel"), "Settings CSS must inject on first Settings open");
+
+    // While on Audio tab, polling runs on interval
+    const callsAtAudioOpen = audioStatusCalls;
+    await new Promise(r => setTimeout(r, 680));
+    assert(audioStatusCalls > callsAtAudioOpen, `Audio tab must actively poll get_audio_status (${callsAtAudioOpen} -> ${audioStatusCalls})`);
+
+    // Switching off Audio tab pauses interval polling
+    doc.querySelector(".ignow-settings-tab[data-tab='general']").click();
+    const callsAfterSwitchOff = audioStatusCalls;
+    await new Promise(r => setTimeout(r, 700));
+    assert.equal(audioStatusCalls, callsAfterSwitchOff, "switching off Audio tab must pause get_audio_status polling");
+
+    // Switching back to Audio tab resumes polling immediately
+    doc.querySelector(".ignow-settings-tab[data-tab='audio']").click();
+    await new Promise(r => setTimeout(r, 40));
+    assert(audioStatusCalls > callsAfterSwitchOff, "returning to Audio tab must resume get_audio_status polling");
+    doc.querySelector(".ignow-settings-close").click();
+
+    // 3. Opening Note Clip modal injects Note Clip CSS lazily
+    const wrap = doc.createElement("div");
+    const song = doc.createElement("span");
+    song.textContent = "Lazy Song";
+    const rm = doc.createElement("button");
+    rm.setAttribute("aria-label", "Remove song");
+    wrap.append(song, rm);
+    doc.body.appendChild(wrap);
+    await new Promise(r => setTimeout(r, 160));
+    doc.querySelector(".ignow-note-clip-btn").click();
+    await new Promise(r => setTimeout(r, 30));
+    const afterClipCss = Array.from(doc.querySelectorAll("style")).map(s => s.textContent || "").join("\n");
+    assert(afterClipCss.includes(".ignow-note-clip-card"), "Note Clip CSS must inject on first Note Clip modal open");
+  } finally {
+    f.dom.window.close();
+  }
+});
+
+test("Task 6 review fixes: Linux connected offscreen teardown preserves deferred observer, failed muteReelsByDefault restores user-activated video, upgraded track.key stays open, and XHR 500 preserves committedClip", async () => {
+  // 1. Linux connected offscreen video teardown must keep deferredVideoObserver watching so scrolling back restores src
+  const ioInstances = [];
+  const linux = createFixture("/explore/", {
+    beforeEval: win => {
+      Object.defineProperty(win.navigator, "platform", { value: "Linux x86_64", configurable: true });
+      Object.defineProperty(win.navigator, "userAgent", {
+        value: "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/605.1.15 Safari/605.1.15",
+        configurable: true
+      });
+      win.IntersectionObserver = class MockIO {
+        constructor(cb) {
+          this.cb = cb;
+          this.observed = new Set();
+          ioInstances.push(this);
+        }
+        observe(el) { this.observed.add(el); }
+        unobserve(el) { this.observed.delete(el); }
+        disconnect() { this.observed.clear(); }
+      };
+    }
+  });
+  try {
+    const doc = linux.win.document;
+    const feedVid = doc.createElement("video");
+    feedVid.src = "https://scontent.cdninstagram.com/v/feed-linux.mp4";
+    Object.defineProperty(feedVid, "paused", { value: true, writable: true, configurable: true });
+    feedVid.pause = () => { feedVid.paused = true; };
+    feedVid.load = () => {};
+    setRect(feedVid, { left: 100, top: 100, width: 400, height: 500 });
+    doc.querySelector("main").appendChild(feedVid);
+    feedVid.dispatchEvent(new linux.win.Event("canplay", { bubbles: true }));
+    assert.equal(feedVid.dataset.ignowNativeControls, "1", "controls mounted on visible feed video");
+
+    // Scroll far offscreen (>3.5*vh) -> deferVideoSource + teardown while still connected
+    setRect(feedVid, { left: 100, top: 4000, width: 400, height: 500 });
+    linux.win.dispatchEvent(new linux.win.Event("scroll"));
+    await new Promise(r => setTimeout(r, 180));
+    assert.equal(feedVid.dataset.ignowNativeControls, undefined, "Linux far-offscreen video controls torn down");
+    assert.equal(feedVid.dataset.ignowDeferredSrc, "https://scontent.cdninstagram.com/v/feed-linux.mp4", "progressive src deferred");
+    const deferredIo = ioInstances.find(io => io.observed.has(feedVid) && io.cb.toString().includes("restoreDeferredVideo"));
+    assert(deferredIo, "connected offscreen Linux video must remain observed by deferredVideoObserver after teardown");
+  } finally {
+    linux.dom.window.close();
+  }
+
+  // 2. Failed saveSettingsPatch({ muteReelsByDefault: true }) clears stale ignowMutedByIgnow and unmutes user-activated video
+  const rollback = createFixture("/reels/C9xRollback/", {
+    beforeEval: win => {
+      win.__TAURI__ = {
+        core: {
+          invoke: async cmd => {
+            if (cmd === "update_settings") throw new Error("IPC write failed");
+            return null;
+          }
+        }
+      };
+    }
+  });
+  try {
+    Object.defineProperty(rollback.video, "paused", { value: false, configurable: true });
+    rollback.video.muted = false;
+    rollback.video.dataset.ignowAudioUserActivated = "1";
+    rollback.win.__ignowOpenSettings();
+    const muteToggle = rollback.win.document.getElementById("ignow-opt-muteReelsByDefault");
+    muteToggle.checked = true;
+    muteToggle.dispatchEvent(new rollback.win.Event("change"));
+    await new Promise(r => setTimeout(r, 30));
+    assert.equal(rollback.video.muted, false, "failed muteReelsByDefault patch must unmute user-activated playing video");
+    assert.equal(rollback.video.dataset.ignowMutedByIgnow, undefined, "failed muteReelsByDefault patch must clear stale ignowMutedByIgnow");
+  } finally {
+    rollback.dom.window.close();
+  }
+
+  // 3 & 4. Upgraded track.key in openNoteClipModal keeps modal open across rescans + XHR 500 preserves committedClip while XHR 200 clears it
+  const clip = createFixture("/direct/inbox/", {
+    beforeEval: win => {
+      win.XMLHttpRequest.prototype.send = function () {};
+      win.fetch = async url => {
+        if (String(url).includes("/api/v1/clips/music/")) {
+          return {
+            ok: true,
+            json: async () => ({
+              metadata: {
+                music_info: {
+                  music_asset_info: {
+                    audio_cluster_id: "cl-upgraded-99",
+                    audio_asset_id: "as-initial-99",
+                    title: "Upgrade Song",
+                    display_artist: "Upgrade Artist",
+                    duration_in_ms: 90000,
+                    fast_start_progressive_download_url: "https://cdn.instagram.com/v/upgraded.m4a"
+                  }
+                }
+              }
+            })
+          };
+        }
+        return { ok: true, url: String(url), headers: { get: () => "application/json" }, text: async () => "{}" };
+      };
+    }
+  });
+  try {
+    const doc = clip.win.document;
+    // Seed track with ONLY audio_asset_id (no audio_cluster_id yet), so ensureFullTrackMetadata upgrades track.key
+    const seedXhr = new clip.win.XMLHttpRequest();
+    Object.defineProperty(seedXhr, "status", { value: 200, configurable: true });
+    Object.defineProperty(seedXhr, "responseType", { value: "", configurable: true });
+    Object.defineProperty(seedXhr, "responseText", {
+      value: JSON.stringify({
+        audio_asset_id: "as-initial-99",
+        title: "Upgrade Song",
+        display_artist: "Upgrade Artist",
+        duration_in_ms: 90000,
+        web_30s_preview_download_url: "https://cdn.instagram.com/v/prev-99.m4a"
+      }),
+      configurable: true
+    });
+    seedXhr.open("POST", "https://www.instagram.com/api/graphql");
+    seedXhr.dispatchEvent(new clip.win.Event("load"));
+
+    const composer = doc.createElement("div");
+    const t = doc.createElement("span");
+    t.textContent = "Upgrade Song";
+    const a = doc.createElement("span");
+    a.textContent = "Upgrade Artist";
+    const rm = doc.createElement("button");
+    rm.setAttribute("aria-label", "Remove song");
+    composer.append(t, a, rm);
+    doc.body.appendChild(composer);
+    await new Promise(r => setTimeout(r, 160));
+
+    const clipBtn = doc.querySelector(".ignow-note-clip-btn");
+    clipBtn.click();
+    await new Promise(r => setTimeout(r, 30));
+    assert(doc.querySelector(".ignow-note-clip-modal"), "modal must open after key upgrade");
+
+    // Trigger rescan via MutationObserver -> upgraded activeTrackKey must NOT close open modal!
+    const nudge = doc.createElement("div");
+    nudge.appendChild(doc.createElement("img"));
+    doc.body.appendChild(nudge);
+    await new Promise(r => setTimeout(r, 160));
+    assert(doc.querySelector(".ignow-note-clip-modal"), "rescan after track.key upgrade must keep Note Clip modal open");
+
+    // Apply clip and send via XHR returning HTTP 500 -> committedClip must be preserved
+    doc.querySelector("[data-clip-duration='10']").click();
+    doc.querySelector(".ignow-note-clip-apply").click();
+    assert.match(clipBtn.textContent, /^Clip /);
+
+    const payload = JSON.stringify({
+      variables: { input: { additional_params: { note_create_params: { note_create_info: { music_note_create_info: { start_time: 0, duration: 30000 } } } } } }
+    });
+    const origSend = clip.win.XMLHttpRequest.prototype.send;
+    const xhrFail = new clip.win.XMLHttpRequest();
+    xhrFail.open("POST", "https://www.instagram.com/api/graphql");
+    Object.defineProperty(xhrFail, "status", { value: 500, configurable: true });
+    xhrFail.send(payload);
+    xhrFail.dispatchEvent(new clip.win.Event("load"));
+    assert.match(clipBtn.textContent, /^Clip /, "XHR HTTP 500 must NOT clear committedClip");
+
+    const xhrOk = new clip.win.XMLHttpRequest();
+    xhrOk.open("POST", "https://www.instagram.com/api/graphql");
+    Object.defineProperty(xhrOk, "status", { value: 200, configurable: true });
+    xhrOk.send(payload);
+    xhrOk.dispatchEvent(new clip.win.Event("load"));
+    assert.equal(clipBtn.textContent, "Select clip", "XHR HTTP 200 must clear committedClip");
+  } finally {
+    clip.dom.window.close();
+  }
+});
+
+test("Refresh ignores zero-width/readonly drafts and dismisses #__ignow_about modal", () => {
+  const f = createFixture("/profile/");
+  try {
+    const doc = f.win.document;
+    let reloads = 0;
+    f.win.__ignowReloadForTest = () => { reloads += 1; };
+
+    // Lexical/Draft.js placeholder with zero-width space must not trigger draft warning
+    const editor = doc.createElement("div");
+    editor.setAttribute("contenteditable", "true");
+    editor.textContent = "\u200B\uFEFF ";
+    setRect(editor, { left: 100, top: 100, width: 200, height: 30 });
+    doc.body.appendChild(editor);
+
+    const roArea = doc.createElement("textarea");
+    roArea.readOnly = true;
+    roArea.value = "readonly text";
+    setRect(roArea, { left: 100, top: 140, width: 200, height: 30 });
+    doc.body.appendChild(roArea);
+
+    const about = doc.createElement("div");
+    about.id = "__ignow_about";
+    doc.body.appendChild(about);
+
+    const refreshed = f.win.__ignowRefresh({ source: "sidebar" });
+    assert.equal(refreshed, true, "zero-width/readonly inputs must not block refresh");
+    assert.equal(reloads, 1, "refresh should proceed to reload without false draft warning");
+    assert.equal(doc.getElementById("__ignow_about"), null, "refresh must dismiss #__ignow_about modal");
+  } finally {
+    f.dom.window.close();
+  }
+});
+
+test("Option+ArrowLeft/Right does not navigate when editing text and shortcuts do not fire while #__ignow_about is open", () => {
+  const f = createFixture("/direct/inbox/");
+  try {
+    const doc = f.win.document;
+    // Build navigation history so navigateBack() would fire if not guarded
+    f.win.history.pushState({}, "", "/direct/t/123/");
+    let backCalls = 0;
+    let forwardCalls = 0;
+    f.win.history.back = () => { backCalls += 1; };
+    f.win.history.forward = () => { forwardCalls += 1; };
+
+    const ta = doc.createElement("textarea");
+    ta.value = "hello world";
+    doc.body.appendChild(ta);
+    ta.focus();
+
+    const optLeft = new f.win.KeyboardEvent("keydown", { key: "ArrowLeft", altKey: true, bubbles: true, cancelable: true });
+    ta.dispatchEvent(optLeft);
+    assert.equal(optLeft.defaultPrevented, false, "Option+ArrowLeft in textarea must not be intercepted");
+    assert.equal(backCalls, 0, "Option+ArrowLeft in textarea must not navigate back");
+
+    const optRight = new f.win.KeyboardEvent("keydown", { key: "ArrowRight", altKey: true, bubbles: true, cancelable: true });
+    ta.dispatchEvent(optRight);
+    assert.equal(optRight.defaultPrevented, false, "Option+ArrowRight in textarea must not be intercepted");
+    assert.equal(forwardCalls, 0, "Option+ArrowRight in textarea must not navigate forward");
+
+    // Outside text input: Option+ArrowLeft still navigates back
+    ta.blur();
+    const navLeft = new f.win.KeyboardEvent("keydown", { key: "ArrowLeft", altKey: true, bubbles: true, cancelable: true });
+    doc.body.dispatchEvent(navLeft);
+    assert.equal(navLeft.defaultPrevented, true, "Alt+ArrowLeft outside text input must still navigate back");
+    assert.equal(backCalls, 1);
+
+    // While #__ignow_about is open, zoom / Alt+Arrow / video seek shortcuts must NOT fire
+    const zoomCalls = [];
+    const origInvoke = f.win.__TAURI__.core.invoke;
+    f.win.__TAURI__.core.invoke = async (cmd, args) => {
+      if (cmd === "adjust_zoom") zoomCalls.push(args.action);
+      return origInvoke(cmd, args);
+    };
+    const about = doc.createElement("div");
+    about.id = "__ignow_about";
+    let aboutClosed = 0;
+    about.__ignowClose = () => { aboutClosed += 1; about.remove(); };
+    doc.body.appendChild(about);
+
+    const aboutZoom = new f.win.KeyboardEvent("keydown", { key: "d", code: "KeyD", bubbles: true, cancelable: true });
+    doc.body.dispatchEvent(aboutZoom);
+    assert.equal(aboutZoom.defaultPrevented, false, "zoom shortcut must not fire while #__ignow_about is open");
+    assert.deepEqual(zoomCalls, []);
+
+    const aboutNav = new f.win.KeyboardEvent("keydown", { key: "ArrowLeft", altKey: true, bubbles: true, cancelable: true });
+    doc.body.dispatchEvent(aboutNav);
+    assert.equal(aboutNav.defaultPrevented, false, "Alt+ArrowLeft must not navigate while #__ignow_about is open");
+    assert.equal(backCalls, 1);
+
+    // Escape must still close #__ignow_about cleanly
+    const escEv = new f.win.KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true });
+    doc.dispatchEvent(escEv);
+    assert.equal(aboutClosed, 1, "Escape must still invoke aboutEl.__ignowClose()");
+    assert.equal(doc.getElementById("__ignow_about"), null);
+  } finally {
+    f.dom.window.close();
+  }
+});
+
+test(".ignow-video-controls stacks below Settings, Note Clip, and Image Viewer modals", () => {
+  const f = createFixture("/");
+  try {
+    const doc = f.win.document;
+    // Open Settings modal so its lazy stylesheet is injected
+    f.win.__ignowOpenSettings();
+    const styles = Array.from(doc.querySelectorAll("style")).map(s => s.textContent || "").join("\n");
+    const vcZ = Number((styles.match(/\.ignow-video-controls\s*\{[^}]*z-index:\s*(\d+)/) || [])[1]);
+    const dlZ = Number((styles.match(/\.ignow-image-download-btn\s*\{[^}]*z-index:\s*(\d+)/) || [])[1]);
+    const mvZ = Number((styles.match(/\.ignow-media-viewer\s*\{[^}]*z-index:\s*(\d+)/) || [])[1]);
+    const smZ = Number((styles.match(/\.ignow-settings-modal\s*\{[^}]*z-index:\s*(\d+)/) || [])[1]);
+    const tbZ = Number((styles.match(/#ignow-titlebar-overlay\s*\{[^}]*z-index:\s*(\d+)/) || [])[1]);
+    const ncZ = Number((source.match(/\.ignow-note-clip-modal\s*\{[^}]*z-index:\s*(\d+)/) || [])[1]);
+
+    assert.equal(vcZ, 2147483642, `expected .ignow-video-controls z-index 2147483642, got ${vcZ}`);
+    assert.equal(vcZ, dlZ, ".ignow-video-controls must match .ignow-image-download-btn z-index");
+    assert(vcZ < mvZ, `video controls (${vcZ}) must stack below Image Viewer (${mvZ})`);
+    assert(vcZ < smZ, `video controls (${vcZ}) must stack below Settings modal (${smZ})`);
+    assert(vcZ < ncZ, `video controls (${vcZ}) must stack below Note Clip modal (${ncZ})`);
+    assert(mvZ < tbZ && smZ < tbZ, "titlebar overlay must stay above modals");
+  } finally {
+    f.dom.window.close();
+  }
+});
+
+test("update_settings returning requiresRestart: true preserves live borderless titlebar overlay until restart and serializes concurrent patches", async () => {
+  let saved = {
+    borderlessTitlebar: true,
+    showImageDownloadButton: true,
+    showSidebarFollowingButton: true,
+    muteReelsByDefault: false,
+    muteAppAudio: false,
+    appearance: "match",
+    autoCheckUpdates: false,
+    lastUpdateCheckAt: 0
+  };
+  let inFlight = 0;
+  let maxConcurrent = 0;
+  let releaseFirst = null;
+  const patchOrder = [];
+
+  const f = createFixture("/", {
+    beforeEval: win => {
+      win.__IG_SETTINGS__ = { ...saved };
+      win.__TAURI__ = {
+        core: {
+          invoke: async (cmd, args) => {
+            if (cmd === "update_settings") {
+              patchOrder.push({ ...args.patch });
+              inFlight += 1;
+              maxConcurrent = Math.max(maxConcurrent, inFlight);
+              try {
+                if (patchOrder.length === 1) {
+                  await new Promise(resolve => { releaseFirst = resolve; });
+                }
+                const prevBorderless = saved.borderlessTitlebar;
+                saved = { ...saved, ...args.patch };
+                const requiresRestart = prevBorderless !== saved.borderlessTitlebar;
+                // Simulate Tauri macOS: lib.rs evals __ignowApplySettings with saved `next` even when requires_restart is true!
+                if (win.__ignowApplySettings) {
+                  win.__ignowApplySettings({ ...saved });
+                }
+                return { settings: { ...saved }, requiresRestart };
+              } finally {
+                inFlight -= 1;
+              }
+            }
+            return null;
+          }
+        }
+      };
+    }
+  });
+  try {
+    const doc = f.win.document;
+    assert(doc.getElementById("ignow-titlebar-overlay"), "live borderless overlay should start mounted");
+    assert(doc.documentElement.classList.contains("ignow-borderless"));
+
+    f.win.__ignowOpenSettings();
+    const borderlessInput = doc.getElementById("ignow-opt-borderlessTitlebar");
+    const dlToggle = doc.getElementById("ignow-opt-showImageDownloadButton");
+
+    // Fire two rapid consecutive changes: borderless OFF (slow, requiresRestart: true) + hide image download btn
+    borderlessInput.checked = false;
+    borderlessInput.dispatchEvent(new f.win.Event("change"));
+    dlToggle.checked = false;
+    dlToggle.dispatchEvent(new f.win.Event("change"));
+
+    await new Promise(r => setTimeout(r, 15));
+    assert.equal(maxConcurrent, 1, "saveSettingsPatch must serialize concurrent update_settings IPC calls");
+    assert.equal(patchOrder.length, 1, "second patch must wait until first IPC settles");
+
+    releaseFirst();
+    await new Promise(r => setTimeout(r, 40));
+
+    assert.equal(maxConcurrent, 1, "serialized queue must never run >1 update_settings at once");
+    assert.equal(patchOrder.length, 2, "both patches must complete in order");
+    assert(doc.getElementById("ignow-titlebar-overlay"), "requiresRestart: true must preserve live #ignow-titlebar-overlay until restart");
+    assert(doc.documentElement.classList.contains("ignow-borderless"), "requiresRestart: true must keep html.ignow-borderless class");
+    assert(doc.documentElement.classList.contains("ignow-hide-image-dl"), "second serialized patch must remain applied without being clobbered");
+    const restartRow = doc.querySelector("#ignow-pane-general .ignow-settings-update-box");
+    assert(restartRow && restartRow.hidden === false, "restart notice must appear when borderless differs from live state");
+
+    // Reopening Settings must still reflect the saved borderlessTitlebar: false preference and keep restart notice visible
+    f.win.__ignowOpenSettings();
+    const reopenedBorderless = doc.getElementById("ignow-opt-borderlessTitlebar");
+    const reopenedRestartRow = doc.querySelector("#ignow-pane-general .ignow-settings-update-box");
+    assert.equal(reopenedBorderless.checked, false, "Settings toggle must reflect saved preference");
+    assert.equal(reopenedRestartRow.hidden, false, "reopening Settings while restart is pending must show restart notice");
+    assert(doc.getElementById("ignow-titlebar-overlay"), "reopening Settings must still preserve live titlebar overlay");
+
+    // Toggling Borderless BACK ON to match live state clears borderlessRestartPending and hides restartRow
+    reopenedBorderless.checked = true;
+    reopenedBorderless.dispatchEvent(new f.win.Event("change"));
+    await new Promise(r => setTimeout(r, 40));
+    assert.equal(reopenedBorderless.checked, true, "toggling borderless back ON must keep toggle checked");
+    assert.equal(reopenedRestartRow.hidden, true, "toggling borderless back to live state must hide restart notice");
+    assert(doc.getElementById("ignow-titlebar-overlay"), "live titlebar overlay must remain mounted");
+  } finally {
+    f.dom.window.close();
+  }
+});
+
+test("refreshCurrentView calls aboutEl.__ignowClose() instead of raw remove and hard-reloads singular /reel/<id>/ permalinks", () => {
+  const f = createFixture("/reel/C9xSinglePermalink/");
+  try {
+    const doc = f.win.document;
+    let reloads = 0;
+    let reelsClicks = 0;
+    f.win.__ignowReloadForTest = () => { reloads += 1; };
+    const reelsLink = doc.querySelector('nav a[href="/reels/"]');
+    reelsLink.addEventListener("click", e => {
+      e.preventDefault();
+      reelsClicks += 1;
+    });
+
+    const about = doc.createElement("div");
+    about.id = "__ignow_about";
+    let closeFnCalled = 0;
+    about.__ignowClose = () => {
+      closeFnCalled += 1;
+      about.remove();
+    };
+    doc.body.appendChild(about);
+
+    assert.equal(f.win.__ignowRefresh({ source: "sidebar" }), true);
+    assert.equal(closeFnCalled, 1, "refreshCurrentView must invoke aboutEl.__ignowClose() to clean up listeners/style");
+    assert.equal(doc.getElementById("__ignow_about"), null);
+    assert.equal(reelsClicks, 0, "singular /reel/<id>/ permalink must NOT click /reels/ feed link");
+    assert.equal(reloads, 1, "singular /reel/<id>/ permalink must hard-reload cleanly");
+  } finally {
+    f.dom.window.close();
+  }
+});
+
+test("Note Clip fetch(Request) network error does not retry unpatched POST", async () => {
+  let postFetchCalls = 0;
+  let capturedBody = "";
+  const f = createFixture("/direct/inbox/", {
+    beforeEval: win => {
+      // Minimal Request polyfill for JSDOM if missing
+      if (typeof win.Request !== "function") {
+        win.Request = class MockRequest {
+          constructor(input, init = {}) {
+            this.url = typeof input === "string" ? input : input.url;
+            this.method = init.method || (typeof input === "object" && input.method) || "GET";
+            this._body = "body" in init ? init.body : (typeof input === "object" ? input._body : "");
+          }
+          clone() { return new win.Request(this.url, { method: this.method, body: this._body }); }
+          async text() { return String(this._body || ""); }
+        };
+      }
+      win.XMLHttpRequest.prototype.send = function () {};
+      win.fetch = async input => {
+        const url = typeof input === "string" ? input : input?.url || "";
+        if (url.includes("/api/v1/clips/music/")) {
+          return {
+            ok: true,
+            json: async () => ({
+              metadata: {
+                music_info: {
+                  music_asset_info: {
+                    audio_cluster_id: "cl-req-err-1",
+                    audio_asset_id: "as-req-err-1",
+                    title: "Retry Guard Song",
+                    display_artist: "Guard Artist",
+                    duration_in_ms: 90000,
+                    fast_start_progressive_download_url: "https://cdn.instagram.com/v/retry-guard.m4a"
+                  }
+                }
+              }
+            })
+          };
+        }
+        postFetchCalls += 1;
+        capturedBody = typeof input?.text === "function" ? await input.text() : "";
+        throw new Error("Network disconnected");
+      };
+    }
+  });
+  try {
+    const doc = f.win.document;
+    // Seed track and open Note Clip modal to set committedClip
+    const seedXhr = new f.win.XMLHttpRequest();
+    Object.defineProperty(seedXhr, "status", { value: 200, configurable: true });
+    Object.defineProperty(seedXhr, "responseType", { value: "", configurable: true });
+    Object.defineProperty(seedXhr, "responseText", {
+      value: JSON.stringify({
+        audio_cluster_id: "cl-req-err-1",
+        audio_asset_id: "as-req-err-1",
+        title: "Retry Guard Song",
+        display_artist: "Guard Artist",
+        duration_in_ms: 90000,
+        fast_start_progressive_download_url: "https://cdn.instagram.com/v/retry-guard.m4a"
+      }),
+      configurable: true
+    });
+    seedXhr.open("POST", "https://www.instagram.com/api/graphql");
+    seedXhr.dispatchEvent(new f.win.Event("load"));
+
+    const composer = doc.createElement("div");
+    const t = doc.createElement("span");
+    t.textContent = "Retry Guard Song";
+    const a = doc.createElement("span");
+    a.textContent = "Guard Artist";
+    const rm = doc.createElement("button");
+    rm.setAttribute("aria-label", "Remove song");
+    composer.append(t, a, rm);
+    doc.body.appendChild(composer);
+    await new Promise(r => setTimeout(r, 160));
+
+    doc.querySelector(".ignow-note-clip-btn").click();
+    await new Promise(r => setTimeout(r, 30));
+    doc.querySelector("[data-clip-duration='15']").click();
+    doc.querySelector(".ignow-note-clip-apply").click();
+
+    const payload = JSON.stringify({
+      variables: {
+        input: {
+          additional_params: {
+            note_create_params: {
+              note_create_info: {
+                music_note_create_info: { start_time: 0, duration: 30000 }
+              }
+            }
+          }
+        }
+      }
+    });
+    const req = new f.win.Request("https://www.instagram.com/api/graphql", { method: "POST", body: payload });
+    await assert.rejects(() => f.win.fetch(req), /Network disconnected/);
+    assert.equal(postFetchCalls, 1, "network error on originalFetch(Request) must NEVER retry an unpatched duplicate POST");
+    assert(capturedBody.includes("15000"), `expected patched 15000ms duration in sent request, got ${capturedBody}`);
+  } finally {
+    f.dom.window.close();
+  }
+});
+
+test("Settings modal Shift+Tab from panel stays trapped inside modal and wheel deltaY === 0 does not zoom out viewer", async () => {
+  const f = createFixture("/", {
+    beforeEval: win => {
+      Object.defineProperty(win.navigator, "platform", { value: "MacIntel", configurable: true });
+    }
+  });
+  try {
+    const doc = f.win.document;
+    // macOS shortcut hint parity on Refresh tooltip and Settings footer
+    const refreshBtn = doc.querySelector(".ignow-sidebar-refresh");
+    assert(refreshBtn.title.includes("Cmd+R"), `expected Cmd+R hint on macOS, got: ${refreshBtn.title}`);
+
+    f.win.__ignowOpenSettings();
+    const modal = doc.querySelector(".ignow-settings-modal");
+    const panel = doc.querySelector(".ignow-settings-panel");
+    const kbd = doc.querySelector(".ignow-settings-kbd");
+    assert.equal(kbd?.textContent, "Cmd", "Settings footer hint must show Cmd on macOS");
+
+    // Immediately after open, panel has focus (not in focusable list) -> Shift+Tab must wrap to last VISIBLE focusable inside modal (skipping hidden Restart Now)
+    panel.focus();
+    assert.equal(doc.activeElement, panel);
+    const shiftTab = new f.win.KeyboardEvent("keydown", { key: "Tab", shiftKey: true, bubbles: true, cancelable: true });
+    panel.dispatchEvent(shiftTab);
+    assert.equal(shiftTab.defaultPrevented, true, "Shift+Tab from panel must be intercepted by focus trap");
+    assert(modal.contains(doc.activeElement) && doc.activeElement !== panel, "focus must land inside Settings modal");
+    assert.equal(doc.activeElement.closest("[hidden]"), null, "Shift+Tab must never focus an element inside a hidden container");
+    assert.equal(
+      doc.activeElement,
+      doc.getElementById("ignow-opt-showSidebarFollowingButton"),
+      "Shift+Tab from panel must land on last visible General control, not hidden Restart Now button"
+    );
+
+    doc.querySelector(".ignow-settings-close").click();
+
+    // Image Viewer wheel deltaY === 0 (horizontal trackpad scroll) must NOT zoom out
+    const img = doc.createElement("img");
+    img.src = "https://scontent.cdninstagram.com/v/wheel-guard.jpg";
+    Object.defineProperty(img, "complete", { value: true });
+    Object.defineProperty(img, "naturalWidth", { value: 1080 });
+    Object.defineProperty(img, "naturalHeight", { value: 1080 });
+    setRect(img, { left: 260, top: 20, width: 460, height: 460 });
+    doc.querySelector("article").appendChild(img);
+
+    img.dispatchEvent(new f.win.MouseEvent("click", { ctrlKey: true, bubbles: true, cancelable: true }));
+    const viewer = doc.querySelector(".ignow-media-viewer");
+    assert(viewer, "viewer must open");
+    const viewport = viewer.querySelector(".ignow-media-viewer__viewport");
+    const viewerImg = viewer.querySelector(".ignow-media-viewer__image");
+    const beforeTransform = viewerImg.style.transform;
+    viewport.dispatchEvent(new f.win.WheelEvent("wheel", { deltaX: 120, deltaY: 0, bubbles: true, cancelable: true }));
+    assert.equal(viewerImg.style.transform, beforeTransform, "horizontal wheel with deltaY === 0 must not zoom out viewer");
+  } finally {
+    f.dom.window.close();
   }
 });
