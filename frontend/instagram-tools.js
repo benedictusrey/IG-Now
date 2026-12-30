@@ -2568,6 +2568,8 @@
   function isNativeAudioButton(button) {
     if (!(button instanceof Element)) return false;
     if (button.closest(".ignow-video-controls, .ignow-sidebar-refresh, .ignow-sidebar-back, .ignow-sidebar-forward, .ignow-sidebar-downloader, .ignow-sidebar-floating-nav, #__ignow_about")) return false;
+    // The Reels "Pause reel" button covers the video and holds the mute button.
+    if (button.querySelector("button, [role='button']")) return false;
     const label = buttonAccessibleLabel(button);
     if (!label) return false;
     if (/(download|caption|comment|like|share|repost|save|bookmark|close|dismiss|next|prev|back|more|settings)/i.test(label)) return false;

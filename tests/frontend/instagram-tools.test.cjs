@@ -526,30 +526,43 @@ test("mute/unmute icon accurately reflects muted=true, volume=0, and external na
   }
 });
 
-test("Instagram's mute button follows IG-Now's when it sits outside the video's own container", () => {
+test("Instagram's mute button follows IG-Now's inside the Reels pause overlay", () => {
+  // Structure seen on instagram.com on 2026-12-30: a "Pause reel" button covers
+  // the video, outside its container, and holds the unlabelled mute button.
   const f = createFixture("/reels/C9xFarMute/");
   try {
-    const volBtn = f.win.document.querySelector(".ignow-video-controls__volume");
-    const addButton = (left, top) => {
-      const button = f.win.document.createElement("button");
-      button.setAttribute("aria-label", "Audio is playing");
-      setRect(button, { left, top, width: 32, height: 32 });
-      button.addEventListener("click", () => {
-        const muted = button.getAttribute("aria-label") === "Audio is playing";
-        button.setAttribute("aria-label", muted ? "Audio is muted" : "Audio is playing");
+    const doc = f.win.document;
+    const volBtn = doc.querySelector(".ignow-video-controls__volume");
+    const v = f.video.getBoundingClientRect();
+    let pauses = 0;
+    const addOverlay = top => {
+      const overlay = doc.createElement("div");
+      overlay.setAttribute("role", "button");
+      overlay.setAttribute("aria-label", "Pause reel");
+      overlay.innerHTML = '<div role="presentation"><div role="button"><svg role="img" aria-label="Audio is playing"></svg></div></div>';
+      setRect(overlay, { left: v.left, top, width: v.width, height: v.height });
+      overlay.addEventListener("click", () => { pauses += 1; });
+      const button = overlay.querySelector("[role='button']");
+      setRect(button, { left: v.right - 44, top: top + v.height - 44, width: 28, height: 28 });
+      const icon = button.querySelector("svg");
+      button.addEventListener("click", event => {
+        event.stopPropagation();
+        icon.setAttribute("aria-label", icon.getAttribute("aria-label") === "Audio is playing" ? "Audio is muted" : "Audio is playing");
       });
-      f.win.document.body.appendChild(button);
-      return button;
+      doc.body.appendChild(overlay);
+      return icon;
     };
-    const onVideo = addButton(710, 680);
-    const onAnotherVideo = addButton(710, 5000);
+    const onVideo = addOverlay(v.top);
+    const onNextReel = addOverlay(v.top + 5000);
     f.video.muted = false;
     volBtn.click();
     assert.equal(f.video.muted, true);
+    assert.equal(pauses, 0, "syncing the icon must not pause the Reel");
     assert.equal(onVideo.getAttribute("aria-label"), "Audio is muted");
-    assert.equal(onAnotherVideo.getAttribute("aria-label"), "Audio is playing", "another video's button is left alone");
+    assert.equal(onNextReel.getAttribute("aria-label"), "Audio is playing", "another Reel's button is left alone");
     volBtn.click();
     assert.equal(onVideo.getAttribute("aria-label"), "Audio is playing");
+    assert.equal(pauses, 0);
   } finally {
     f.dom.window.close();
   }
