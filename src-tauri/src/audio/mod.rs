@@ -19,6 +19,8 @@ use serde::Serialize;
 use tauri::{AppHandle, Manager, WebviewWindow};
 
 #[cfg(windows)]
+mod levels;
+#[cfg(windows)]
 mod mixer;
 
 const INSTAGRAM_WINDOW_LABEL: &str = "instagram";

@@ -3,7 +3,7 @@
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
-use windows::core::{Interface, Result, GUID, HSTRING};
+use windows::core::{Interface, Result, GUID, HSTRING, PWSTR};
 use windows::Win32::Foundation::RPC_E_CHANGED_MODE;
 use windows::Win32::Media::Audio::Endpoints::IAudioMeterInformation;
 use windows::Win32::Media::Audio::{
@@ -15,55 +15,20 @@ use windows::Win32::System::Com::{
     COINIT_MULTITHREADED,
 };
 
+use super::levels::{wanted, LevelStore};
 use super::AudioStatus;
 
 /// Groups every IG-Now WebView2 audio session into one Windows Volume Mixer entry.
 /// Dedicated IG-Now GUID (distinct from TubeNow and other Tauri apps).
 pub(crate) const IG_NOW_AUDIO_GROUP: GUID = GUID::from_u128(0x9e4d2f10_6a7b_4c88_a1e9_72c3d8b12301);
 const APP_DISPLAY_NAME: &str = "IG-Now";
-const MUTE_OWNER_FILE: &str = "mixer-mute";
 
 pub struct Mixer {
     devices: IMMDeviceEnumerator,
     icon: Option<HSTRING>,
     known: HashSet<String>,
-    muted: Option<bool>,
-    ownership: MuteOwnership,
-}
-
-/// Remembers, across launches, whether the mute Windows saved for IG-Now's entry
-/// was written by IG-Now. Only then may IG-Now clear it; any other mute belongs
-/// to the user (Volume Mixer, EarTrumpet, ...).
-struct MuteOwnership {
-    file: Option<PathBuf>,
-    ours: bool,
-}
-
-impl MuteOwnership {
-    /// With no record yet, assume the mute is ours once: v2.5.7 muted the entry
-    /// whenever it was hidden and could quit in that state.
-    fn load(dir: Option<PathBuf>) -> Self {
-        let file = dir.map(|dir| dir.join(MUTE_OWNER_FILE));
-        let saved = file
-            .as_ref()
-            .and_then(|file| std::fs::read_to_string(file).ok());
-        Self {
-            ours: saved.is_none_or(|text| text.trim() != "user"),
-            file,
-        }
-    }
-
-    fn set(&mut self, ours: bool) {
-        if self.ours == ours && self.file.as_ref().is_none_or(|file| file.exists()) {
-            return;
-        }
-        self.ours = ours;
-        if let Some(file) = &self.file {
-            if let Err(error) = std::fs::write(file, if ours { "ig-now" } else { "user" }) {
-                eprintln!("[IG-Now][Audio] cannot save mixer mute owner: {error}");
-            }
-        }
-    }
+    manual_mute: Option<bool>,
+    levels: LevelStore,
 }
 
 impl Mixer {
@@ -80,21 +45,18 @@ impl Mixer {
                     .ok()
                     .map(|exe| HSTRING::from(icon_location(&exe))),
                 known: HashSet::new(),
-                muted: None,
-                ownership: MuteOwnership::load(state_dir),
+                manual_mute: None,
+                levels: LevelStore::load(state_dir),
             })
         }
     }
 
-    /// Brand, group, and mute sessions owned by `processes` on every active output device.
-    /// Returns how many matching sessions were found.
-    pub fn apply(&mut self, processes: &[u32], muted: bool) -> usize {
+    /// Set, brand and group the sessions owned by `processes` on every active
+    /// output device. Returns how many matching sessions were found.
+    pub fn apply(&mut self, processes: &[u32], manual_mute: bool) -> usize {
         let mut present = HashSet::new();
-        if muted {
-            self.ownership.set(true);
-        }
-        for session in enumerate_sessions_for_pids(&self.devices, processes) {
-            match self.update(&session, muted) {
+        for (device, session) in enumerate_sessions_for_pids(&self.devices, processes) {
+            match self.update(&device, &session, manual_mute) {
                 Ok(id) => {
                     present.insert(id);
                 }
@@ -103,25 +65,33 @@ impl Mixer {
         }
         // Forget closed sessions so a reconnected headset or restarted audio process counts as new.
         self.known = present;
-        self.muted = Some(muted);
-        // Our own mute is cleared once a live session has accepted the unmute.
-        if !muted && !self.known.is_empty() {
-            self.ownership.set(false);
-        }
+        self.manual_mute = Some(manual_mute);
         self.known.len()
     }
 
-    fn update(&self, session: &IAudioSessionControl2, muted: bool) -> Result<String> {
+    fn update(
+        &self,
+        device: &str,
+        session: &IAudioSessionControl2,
+        manual_mute: bool,
+    ) -> Result<String> {
         unsafe {
             let raw = session.GetSessionInstanceIdentifier()?;
-            let id = raw.to_string();
-            CoTaskMemFree(Some(raw.0.cast()));
-            let id = id?;
+            let id = take_string(raw)?;
             let is_new = !self.known.contains(&id);
-            if must_write_mute(is_new, self.muted, muted, self.ownership.ours) {
-                session
-                    .cast::<ISimpleAudioVolume>()?
-                    .SetMute(muted, std::ptr::null())?;
+            if is_new || self.manual_mute != Some(manual_mute) {
+                let level = wanted(self.levels.get(device), manual_mute);
+                let control = session.cast::<ISimpleAudioVolume>()?;
+                // Mute before raising the volume, unmute after lowering it.
+                if level.muted {
+                    control.SetMute(true, std::ptr::null())?;
+                }
+                if is_new {
+                    control.SetMasterVolume(level.volume, std::ptr::null())?;
+                }
+                if !level.muted {
+                    control.SetMute(false, std::ptr::null())?;
+                }
             }
             if is_new {
                 session.SetDuckingPreference(true)?;
@@ -134,6 +104,13 @@ impl Mixer {
             Ok(id)
         }
     }
+}
+
+/// Copy a string Core Audio allocated, then free it.
+unsafe fn take_string(raw: PWSTR) -> Result<String> {
+    let text = raw.to_string();
+    CoTaskMemFree(Some(raw.0.cast()));
+    Ok(text?)
 }
 
 /// Read-only Settings Audio meter query over the exact WebView2 `processes` list.
@@ -154,7 +131,7 @@ pub fn read_status(processes: &[u32], user_muted: bool, hidden_muted: bool) -> A
                     CLSCTX_ALL,
                 ) {
                     let sessions = enumerate_sessions_for_pids(&devices, processes);
-                    for session in &sessions {
+                    for (_, session) in &sessions {
                         active_sessions += 1;
                         if let Ok(volume) = session.cast::<ISimpleAudioVolume>() {
                             if matches!(volume.GetMute(), Ok(m) if m.as_bool()) {
@@ -199,7 +176,7 @@ pub fn read_status(processes: &[u32], user_muted: bool, hidden_muted: bool) -> A
 fn enumerate_sessions_for_pids(
     devices: &IMMDeviceEnumerator,
     processes: &[u32],
-) -> Vec<IAudioSessionControl2> {
+) -> Vec<(String, IAudioSessionControl2)> {
     if processes.is_empty() {
         return Vec::new();
     }
@@ -216,30 +193,22 @@ fn enumerate_sessions_for_pids(
     list.unwrap_or_default()
         .iter()
         .flat_map(|device| device_sessions(device).unwrap_or_default())
-        .filter(|session| unsafe { session.GetProcessId() }.is_ok_and(|id| processes.contains(&id)))
+        .filter(|(_, session)| {
+            unsafe { session.GetProcessId() }.is_ok_and(|id| processes.contains(&id))
+        })
         .collect()
 }
 
-fn device_sessions(device: &IMMDevice) -> Result<Vec<IAudioSessionControl2>> {
+fn device_sessions(device: &IMMDevice) -> Result<Vec<(String, IAudioSessionControl2)>> {
     unsafe {
+        let id = take_string(device.GetId()?)?;
         let list = device
             .Activate::<IAudioSessionManager2>(CLSCTX_ALL, None)?
             .GetSessionEnumerator()?;
         (0..list.GetCount()?)
-            .map(|index| list.GetSession(index)?.cast())
+            .map(|index| Ok((id.clone(), list.GetSession(index)?.cast()?)))
             .collect()
     }
-}
-
-/// Write the mute only for a new session or when IG-Now's own manual mute changed,
-/// and never clear a mute that IG-Now did not set itself.
-pub(crate) fn must_write_mute(
-    is_new: bool,
-    previous: Option<bool>,
-    wanted: bool,
-    mute_is_ours: bool,
-) -> bool {
-    (is_new || previous != Some(wanted)) && (wanted || mute_is_ours)
 }
 
 /// `<program>,0`: the first icon resource embedded inside `IG-Now.exe`.
@@ -251,38 +220,89 @@ pub(crate) fn icon_location(program: &Path) -> String {
 mod tests {
     use super::*;
 
-    #[test]
-    fn must_write_mute_never_clears_a_mute_the_user_set() {
-        // Launch or recreated session: Windows restored the user's own mute.
-        assert!(!must_write_mute(true, None, false, false));
-        assert!(!must_write_mute(true, Some(false), false, false));
-        // Refresh of a known session.
-        assert!(!must_write_mute(false, Some(false), false, true));
-        // IG-Now's own mute is written and later cleared.
-        assert!(must_write_mute(true, None, true, false));
-        assert!(must_write_mute(false, Some(false), true, false));
-        assert!(must_write_mute(false, Some(true), false, true));
-        assert!(must_write_mute(true, Some(false), false, true));
+    use windows::Win32::Media::Audio::{eConsole, IAudioClient, AUDCLNT_SHAREMODE_SHARED};
+
+    /// A real, never-started stream of this process on the default output device,
+    /// left at the level another app with the same program path would leave.
+    struct Stream {
+        _client: IAudioClient,
+        volume: ISimpleAudioVolume,
+        session: IAudioSessionControl2,
+        device: String,
+    }
+
+    impl Stream {
+        fn inherited(volume: f32, muted: bool) -> Self {
+            unsafe {
+                let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+                let devices: IMMDeviceEnumerator =
+                    CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL).unwrap();
+                let device = devices.GetDefaultAudioEndpoint(eRender, eConsole).unwrap();
+                let client: IAudioClient = device.Activate(CLSCTX_ALL, None).unwrap();
+                let format = client.GetMixFormat().unwrap();
+                client
+                    .Initialize(AUDCLNT_SHAREMODE_SHARED, 0, 1_000_000, 0, format, None)
+                    .unwrap();
+                CoTaskMemFree(Some(format.cast()));
+                let stream = Self {
+                    volume: client.GetService().unwrap(),
+                    session: client
+                        .GetService::<windows::Win32::Media::Audio::IAudioSessionControl>()
+                        .unwrap()
+                        .cast()
+                        .unwrap(),
+                    device: take_string(device.GetId().unwrap()).unwrap(),
+                    _client: client,
+                };
+                stream.set(volume, muted);
+                stream
+            }
+        }
+
+        /// Change the level the way the Windows mixer does: without IG-Now's mark.
+        fn set(&self, volume: f32, muted: bool) {
+            unsafe {
+                self.volume
+                    .SetMasterVolume(volume, std::ptr::null())
+                    .unwrap();
+                self.volume.SetMute(muted, std::ptr::null()).unwrap();
+            }
+        }
+
+        fn level(&self) -> (f32, bool) {
+            unsafe {
+                (
+                    self.volume.GetMasterVolume().unwrap(),
+                    self.volume.GetMute().unwrap().as_bool(),
+                )
+            }
+        }
+    }
+
+    fn me() -> [u32; 1] {
+        [std::process::id()]
     }
 
     #[test]
-    fn mute_ownership_survives_relaunch_and_defaults_to_ours_once() {
-        let dir = std::env::temp_dir().join(format!("ignow-mute-owner-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        let load = || MuteOwnership::load(Some(dir.clone()));
+    #[ignore = "needs an output device"]
+    fn a_new_session_uses_ig_nows_level_not_the_inherited_one() {
+        let stream = Stream::inherited(0.3, true);
+        let mut mixer = Mixer::open(None).unwrap();
+        assert!(mixer.apply(&me(), false) >= 1);
+        assert_eq!(stream.level(), (1.0, false));
+        let name = unsafe { take_string(stream.session.GetDisplayName().unwrap()).unwrap() };
+        assert_eq!(name, "IG-Now");
+    }
 
-        let mut first = load();
-        assert!(
-            first.ours,
-            "upgrade from v2.5.7 may carry IG-Now's own mute"
-        );
-        first.set(false);
-        let mut second = load();
-        assert!(!second.ours, "later mixer mutes belong to the user");
-        second.set(true);
-        assert!(load().ours, "IG-Now's mute can be cleared after a relaunch");
-        let _ = std::fs::remove_dir_all(&dir);
+    #[test]
+    #[ignore = "needs an output device"]
+    fn a_refresh_leaves_a_mixer_change_alone() {
+        let stream = Stream::inherited(1.0, false);
+        let mut mixer = Mixer::open(None).unwrap();
+        mixer.apply(&me(), false);
+        stream.set(0.4, true);
+        mixer.apply(&me(), false);
+        assert_eq!(stream.level(), (0.4, true));
     }
 
     #[test]
