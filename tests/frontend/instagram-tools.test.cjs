@@ -526,6 +526,35 @@ test("mute/unmute icon accurately reflects muted=true, volume=0, and external na
   }
 });
 
+test("Instagram's mute button follows IG-Now's when it sits outside the video's own container", () => {
+  const f = createFixture("/reels/C9xFarMute/");
+  try {
+    const volBtn = f.win.document.querySelector(".ignow-video-controls__volume");
+    const addButton = (left, top) => {
+      const button = f.win.document.createElement("button");
+      button.setAttribute("aria-label", "Audio is playing");
+      setRect(button, { left, top, width: 32, height: 32 });
+      button.addEventListener("click", () => {
+        const muted = button.getAttribute("aria-label") === "Audio is playing";
+        button.setAttribute("aria-label", muted ? "Audio is muted" : "Audio is playing");
+      });
+      f.win.document.body.appendChild(button);
+      return button;
+    };
+    const onVideo = addButton(710, 680);
+    const onAnotherVideo = addButton(710, 5000);
+    f.video.muted = false;
+    volBtn.click();
+    assert.equal(f.video.muted, true);
+    assert.equal(onVideo.getAttribute("aria-label"), "Audio is muted");
+    assert.equal(onAnotherVideo.getAttribute("aria-label"), "Audio is playing", "another video's button is left alone");
+    volBtn.click();
+    assert.equal(onVideo.getAttribute("aria-label"), "Audio is playing");
+  } finally {
+    f.dom.window.close();
+  }
+});
+
 test("sidebar Back, Forward, and Downloader buttons adapt cleanly to light and dark surfaces", () => {
   const f = createFixture("/reels/C9xTestPost/");
   try {

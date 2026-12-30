@@ -2628,6 +2628,17 @@
       }
       if (scope.matches("[data-ignow-media-stage], article, [role='dialog'], main")) break;
     }
+    // Reels lay the button over the video from a container of its own.
+    const over = video.getBoundingClientRect();
+    if (over.width <= 0 || over.height <= 0) return null;
+    bestBtn = Array.from(document.querySelectorAll("button, [role='button']")).find(btn => {
+      if (!isNativeAudioButton(btn)) return false;
+      const r = btn.getBoundingClientRect();
+      const x = r.left + r.width / 2;
+      const y = r.top + r.height / 2;
+      return x >= over.left && x <= over.right && y >= over.top && y <= over.bottom;
+    }) || null;
+    if (bestBtn) nativeMuteButtons?.set(video, { btn: bestBtn, src: currentSrc });
     return bestBtn;
   }
 
