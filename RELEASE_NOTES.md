@@ -41,6 +41,11 @@ Thank you to the community members who reported bugs and suggested improvements 
 ### Keep Running in Background Toggle (`closeToTray`) ([#20](https://github.com/benedictusrey/IG-Now/issues/20))
 - **Settings -> General -> Keep running in background (`src-tauri/src/settings.rs`, `src-tauri/src/lib.rs`, `electron-linux/main.js`, `frontend/instagram-tools.js`):** Enabled by default (`closeToTray: true`) so closing hides IG-Now to the system tray. Turning it off makes `Alt+F4`, OS window close, and the borderless `X` button quit IG-Now completely with no background process left running, and updates the borderless close button tooltip dynamically between `Hide to tray` and `Close IG-Now`.
 
+### Sidebar & Reels Fixes for Instagram's Current Layout
+- **Following button:** Shows in the sidebar again after Instagram changed its page layout.
+- **Corner download button:** Turning **Show corner download button** on now applies at once, without a reload.
+- **Reels mute icon:** Instagram's mute icon now stays in step with IG-Now's own mute button.
+
 ---
 
 ## Universal Downloads (Windows, macOS & Linux)
