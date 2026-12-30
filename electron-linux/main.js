@@ -1485,7 +1485,7 @@ async function handleIpcCommand(event, command, rawArgs = {}) {
       );
       if (downloaded?.path) {
         const lowerPath = String(downloaded.path).toLowerCase();
-        if (![".exe", ".msi", ".dmg", ".appimage", ".deb"].some((ext) => lowerPath.endsWith(ext))) {
+        if (![".exe", ".msi", ".dmg", ".appimage", ".deb", ".rpm"].some((ext) => lowerPath.endsWith(ext))) {
           throw new Error("Refusing to open disallowed update file type.");
         }
         if (lowerPath.endsWith(".appimage")) {

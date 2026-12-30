@@ -129,7 +129,7 @@ pub fn is_newer_version(current: &str, candidate: &str) -> bool {
 pub fn is_allowed_installer_ext(name: &str) -> bool {
     let trimmed = name.trim();
     let lower = trimmed.to_ascii_lowercase();
-    [".exe", ".msi", ".dmg", ".appimage", ".deb"]
+    [".exe", ".msi", ".dmg", ".appimage", ".deb", ".rpm"]
         .iter()
         .any(|ext| lower.ends_with(ext) && lower.len() > ext.len())
 }
@@ -201,10 +201,55 @@ pub fn current_platform_key() -> &'static str {
     }
 }
 
+/// How this copy of IG-Now was installed on Linux.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LinuxPackage {
+    AppImage,
+    Deb,
+    Rpm,
+}
+
+fn linux_package(appimage_env: bool, dpkg_owns: bool, rpm_owns: bool) -> LinuxPackage {
+    if appimage_env {
+        LinuxPackage::AppImage
+    } else if dpkg_owns {
+        LinuxPackage::Deb
+    } else if rpm_owns {
+        LinuxPackage::Rpm
+    } else {
+        LinuxPackage::AppImage
+    }
+}
+
+fn installed_linux_package() -> LinuxPackage {
+    let Ok(exe) = std::env::current_exe() else {
+        return LinuxPackage::AppImage;
+    };
+    // A .deb started from another AppImage inherits that one's variables.
+    let appimage = std::env::var_os("APPIMAGE").is_some()
+        && std::env::var_os("APPDIR").is_none_or(|dir| exe.starts_with(dir));
+    let owned_by = |tool: &str, query: &str| {
+        std::process::Command::new(tool)
+            .arg(query)
+            .arg(&exe)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .is_ok_and(|status| status.success())
+    };
+    linux_package(
+        appimage,
+        !appimage && owned_by("dpkg", "-S"),
+        !appimage && owned_by("rpm", "-qf"),
+    )
+}
+
 pub fn select_release_asset_for<'a>(
     assets: &'a [ReleaseAsset],
     platform: &str,
     is_arm64: bool,
+    linux: LinuxPackage,
 ) -> Option<&'a ReleaseAsset> {
     let suffixes: &[&str] = match (platform, is_arm64) {
         ("windows", true) => &[
@@ -216,8 +261,16 @@ pub fn select_release_asset_for<'a>(
         ("windows", false) => &["_x64-setup.exe", "_x64_en-US.msi"],
         ("macos", true) => &["_universal.dmg", "_aarch64.dmg", "_arm64.dmg"],
         ("macos", false) => &["_universal.dmg", "_x64.dmg"],
-        ("linux", true) => &["_aarch64.AppImage", "_arm64.AppImage", "_arm64.deb"],
-        ("linux", false) => &["_amd64.AppImage", "_amd64.deb"],
+        ("linux", true) => match linux {
+            LinuxPackage::Deb => &["_arm64.deb", "_aarch64.AppImage", "_arm64.AppImage"],
+            LinuxPackage::Rpm => &[".aarch64.rpm", "_aarch64.AppImage", "_arm64.AppImage"],
+            LinuxPackage::AppImage => &["_aarch64.AppImage", "_arm64.AppImage", "_arm64.deb"],
+        },
+        ("linux", false) => match linux {
+            LinuxPackage::Deb => &["_amd64.deb", "_amd64.AppImage"],
+            LinuxPackage::Rpm => &[".x86_64.rpm", "_amd64.AppImage"],
+            LinuxPackage::AppImage => &["_amd64.AppImage", "_amd64.deb"],
+        },
         _ => return None,
     };
     suffixes.iter().find_map(|suffix| {
@@ -231,7 +284,12 @@ pub fn select_release_asset<'a>(
     assets: &'a [ReleaseAsset],
     platform: &str,
 ) -> Option<&'a ReleaseAsset> {
-    select_release_asset_for(assets, platform, cfg!(target_arch = "aarch64"))
+    let linux = if platform == "linux" {
+        installed_linux_package()
+    } else {
+        LinuxPackage::AppImage
+    };
+    select_release_asset_for(assets, platform, cfg!(target_arch = "aarch64"), linux)
 }
 
 pub fn parse_checksum_for_asset(manifest: &str, asset_name: &str) -> Option<String> {
@@ -744,28 +802,34 @@ mod tests {
             },
         ];
         assert_eq!(
-            select_release_asset_for(&x64_only_assets, "windows", false).map(|a| a.name.as_str()),
+            select_release_asset_for(&x64_only_assets, "windows", false, LinuxPackage::AppImage)
+                .map(|a| a.name.as_str()),
             Some("IG-Now_2.5.6_x64-setup.exe")
         );
         assert_eq!(
-            select_release_asset_for(&x64_only_assets, "windows", true).map(|a| a.name.as_str()),
+            select_release_asset_for(&x64_only_assets, "windows", true, LinuxPackage::AppImage)
+                .map(|a| a.name.as_str()),
             Some("IG-Now_2.5.6_x64-setup.exe"),
             "Windows ARM64 must fall back to x64 installer when no ARM64 asset is published"
         );
         assert_eq!(
-            select_release_asset_for(&x64_only_assets, "linux", false).map(|a| a.name.as_str()),
+            select_release_asset_for(&x64_only_assets, "linux", false, LinuxPackage::AppImage)
+                .map(|a| a.name.as_str()),
             Some("IG-Now_2.5.6_amd64.AppImage")
         );
         assert_eq!(
-            select_release_asset_for(&x64_only_assets, "linux", true).map(|a| a.name.as_str()),
+            select_release_asset_for(&x64_only_assets, "linux", true, LinuxPackage::AppImage)
+                .map(|a| a.name.as_str()),
             None
         );
         assert_eq!(
-            select_release_asset_for(&x64_only_assets, "macos", false).map(|a| a.name.as_str()),
+            select_release_asset_for(&x64_only_assets, "macos", false, LinuxPackage::AppImage)
+                .map(|a| a.name.as_str()),
             Some("IG-Now_2.5.6_universal.dmg")
         );
         assert_eq!(
-            select_release_asset_for(&x64_only_assets, "macos", true).map(|a| a.name.as_str()),
+            select_release_asset_for(&x64_only_assets, "macos", true, LinuxPackage::AppImage)
+                .map(|a| a.name.as_str()),
             Some("IG-Now_2.5.6_universal.dmg")
         );
 
@@ -790,11 +854,13 @@ mod tests {
             },
         ];
         assert_eq!(
-            select_release_asset_for(&arm_assets, "windows", true).map(|a| a.name.as_str()),
+            select_release_asset_for(&arm_assets, "windows", true, LinuxPackage::AppImage)
+                .map(|a| a.name.as_str()),
             Some("IG-Now_2.5.6_arm64-setup.exe")
         );
         assert_eq!(
-            select_release_asset_for(&arm_assets, "linux", true).map(|a| a.name.as_str()),
+            select_release_asset_for(&arm_assets, "linux", true, LinuxPackage::AppImage)
+                .map(|a| a.name.as_str()),
             Some("IG-Now_2.5.6_aarch64.AppImage")
         );
 
@@ -924,5 +990,51 @@ mod tests {
         assert!(is_allowed_installer_ext("IG-Now_2.5.7_universal.dmg"));
         assert!(is_allowed_installer_ext("IG-Now_2.5.7_amd64.AppImage"));
         assert!(is_allowed_installer_ext("IG-Now_2.5.7_amd64.deb"));
+    }
+
+    #[test]
+    fn linux_updates_match_the_installed_package() {
+        let release = |names: &[&str]| -> Vec<ReleaseAsset> {
+            names
+                .iter()
+                .map(|name| ReleaseAsset {
+                    name: name.to_string(),
+                    browser_download_url: String::new(),
+                    size: 1,
+                    digest: None,
+                })
+                .collect()
+        };
+        let pick = |assets: &[ReleaseAsset], package| {
+            select_release_asset_for(assets, "linux", false, package).map(|a| a.name.clone())
+        };
+        let all = release(&[
+            "IG-Now-2.5.7-1.x86_64.rpm",
+            "IG-Now_2.5.7_amd64.AppImage",
+            "IG-Now_2.5.7_amd64.deb",
+        ]);
+        assert_eq!(
+            pick(&all, LinuxPackage::AppImage).as_deref(),
+            Some("IG-Now_2.5.7_amd64.AppImage")
+        );
+        assert_eq!(
+            pick(&all, LinuxPackage::Deb).as_deref(),
+            Some("IG-Now_2.5.7_amd64.deb")
+        );
+        assert_eq!(
+            pick(&all, LinuxPackage::Rpm).as_deref(),
+            Some("IG-Now-2.5.7-1.x86_64.rpm")
+        );
+        let no_deb = release(&["IG-Now_2.5.7_amd64.AppImage"]);
+        assert_eq!(
+            pick(&no_deb, LinuxPackage::Deb).as_deref(),
+            Some("IG-Now_2.5.7_amd64.AppImage")
+        );
+        assert!(is_allowed_installer_ext("IG-Now-2.5.7-1.x86_64.rpm"));
+
+        assert_eq!(linux_package(true, true, false), LinuxPackage::AppImage);
+        assert_eq!(linux_package(false, true, false), LinuxPackage::Deb);
+        assert_eq!(linux_package(false, false, true), LinuxPackage::Rpm);
+        assert_eq!(linux_package(false, false, false), LinuxPackage::AppImage);
     }
 }
