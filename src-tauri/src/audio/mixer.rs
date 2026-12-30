@@ -10,11 +10,12 @@ use windows::Win32::Foundation::PROPERTYKEY;
 use windows::Win32::Foundation::RPC_E_CHANGED_MODE;
 use windows::Win32::Media::Audio::Endpoints::IAudioMeterInformation;
 use windows::Win32::Media::Audio::{
-    eRender, AudioSessionDisconnectReason, AudioSessionState, EDataFlow, ERole,
-    IAudioSessionControl, IAudioSessionControl2, IAudioSessionEvents, IAudioSessionEvents_Impl,
-    IAudioSessionManager2, IAudioSessionNotification, IAudioSessionNotification_Impl, IMMDevice,
-    IMMDeviceEnumerator, IMMNotificationClient, IMMNotificationClient_Impl, ISimpleAudioVolume,
-    MMDeviceEnumerator, DEVICE_STATE, DEVICE_STATE_ACTIVE,
+    eRender, AudioSessionDisconnectReason, AudioSessionState, AudioSessionStateExpired, EDataFlow,
+    ERole, IAudioSessionControl, IAudioSessionControl2, IAudioSessionEvents,
+    IAudioSessionEvents_Impl, IAudioSessionManager2, IAudioSessionNotification,
+    IAudioSessionNotification_Impl, IMMDevice, IMMDeviceEnumerator, IMMNotificationClient,
+    IMMNotificationClient_Impl, ISimpleAudioVolume, MMDeviceEnumerator, DEVICE_STATE,
+    DEVICE_STATE_ACTIVE,
 };
 use windows::Win32::System::Com::{
     CoCreateInstance, CoInitializeEx, CoTaskMemFree, CoUninitialize, CLSCTX_ALL,
@@ -35,6 +36,8 @@ pub struct Mixer {
     devices: IMMDeviceEnumerator,
     icon: Option<HSTRING>,
     known: HashMap<String, Session>,
+    /// Other apps' sessions that share IG-Now's saved level. Never written to.
+    others: HashMap<String, Session>,
     manual_mute: Option<bool>,
     levels: LevelStore,
     shared: SharedLevels,
@@ -131,9 +134,15 @@ impl Drop for Mixer {
     }
 }
 
-type Change = (String, Level);
+type Change = (Source, Level);
 
-/// One live session of IG-Now, watched for level changes until it is dropped.
+#[derive(Clone, PartialEq, Eq, Hash)]
+enum Source {
+    IgNow { device: String },
+    OtherApp { device: String, session: String },
+}
+
+/// One live session, watched for level changes until it is dropped.
 struct Session {
     device: String,
     /// The key under which Windows saves the level; other WebView2 apps share it.
@@ -155,9 +164,10 @@ impl Drop for Session {
 /// Runs on a Core Audio thread, so it only passes the new level on.
 #[implement(IAudioSessionEvents)]
 struct Watcher {
-    device: String,
+    source: Source,
     report: Sender<Change>,
     wake: Signal,
+    closed: Signal,
 }
 
 #[allow(non_snake_case)]
@@ -168,7 +178,7 @@ impl IAudioSessionEvents_Impl for Watcher_Impl {
                 volume,
                 muted: muted.as_bool(),
             };
-            if self.report.send((self.device.clone(), level)).is_ok() {
+            if self.report.send((self.source.clone(), level)).is_ok() {
                 (self.wake)();
             }
         }
@@ -186,7 +196,10 @@ impl IAudioSessionEvents_Impl for Watcher_Impl {
     fn OnGroupingParamChanged(&self, _: *const GUID, _: *const GUID) -> Result<()> {
         Ok(())
     }
-    fn OnStateChanged(&self, _: AudioSessionState) -> Result<()> {
+    fn OnStateChanged(&self, state: AudioSessionState) -> Result<()> {
+        if state == AudioSessionStateExpired {
+            (self.closed)();
+        }
         Ok(())
     }
     fn OnSessionDisconnected(&self, _: AudioSessionDisconnectReason) -> Result<()> {
@@ -229,6 +242,7 @@ impl Mixer {
                     .ok()
                     .map(|exe| HSTRING::from(icon_location(&exe))),
                 known: HashMap::new(),
+                others: HashMap::new(),
                 manual_mute: None,
                 levels: LevelStore::load(state_dir.clone()),
                 shared: SharedLevels::load(state_dir),
@@ -290,32 +304,86 @@ impl Mixer {
     /// Read, never write, the sessions that share IG-Now's saved level, so that a
     /// level the user gave another app is not overwritten when IG-Now exits.
     fn look_at_other_apps(&mut self) {
+        let mut present = HashMap::new();
         for device in active_devices(&self.devices) {
             for (device, control) in device_sessions(&device).unwrap_or_default() {
-                let _ = self.look_at(&device, &control);
+                if let Ok(Some((id, session))) = self.look_at(device, control) {
+                    present.insert(id, session);
+                }
             }
         }
+        // Let go of closed sessions, or their mixer entries could stay.
+        self.others = present;
     }
 
-    fn look_at(&mut self, device: &str, control: &IAudioSessionControl2) -> Result<()> {
+    fn look_at(
+        &mut self,
+        device: String,
+        control: IAudioSessionControl2,
+    ) -> Result<Option<(String, Session)>> {
         unsafe {
             let id = take_string(control.GetSessionInstanceIdentifier()?)?;
             let saved_as = take_string(control.GetSessionIdentifier()?)?;
             let shares = self.known.values().any(|own| own.saved_as == saved_as);
-            if shares && !self.known.contains_key(&id) {
-                self.shared.other_seen(device, &id, level_of(control)?);
+            if !shares
+                || self.known.contains_key(&id)
+                || control.GetState()? == AudioSessionStateExpired
+            {
+                return Ok(None);
             }
+            let session = match self.others.remove(&id) {
+                Some(session) => session,
+                None => {
+                    let source = Source::OtherApp {
+                        device: device.clone(),
+                        session: id.clone(),
+                    };
+                    self.watch(device, saved_as, control, source)?
+                }
+            };
+            self.shared
+                .other_seen(&session.device, &id, level_of(&session.control)?);
+            Ok(Some((id, session)))
         }
-        Ok(())
+    }
+
+    unsafe fn watch(
+        &self,
+        device: String,
+        saved_as: String,
+        control: IAudioSessionControl2,
+        source: Source,
+    ) -> Result<Session> {
+        let watcher: IAudioSessionEvents = Watcher {
+            source,
+            report: self.report.clone(),
+            wake: self.level_changed.clone(),
+            closed: self.sessions_changed.clone(),
+        }
+        .into();
+        control.RegisterAudioSessionNotification(&watcher)?;
+        Ok(Session {
+            device,
+            saved_as,
+            control,
+            watcher,
+        })
     }
 
     /// Store the levels the user set in the mixer since the last call.
     pub fn save_changes(&mut self) {
-        let latest: HashMap<String, Level> = self.changes.try_iter().collect();
-        for (device, level) in latest {
-            self.levels
-                .observe(&device, level, self.manual_mute.unwrap_or(false));
-            self.shared.wrote(&device, level);
+        let latest: HashMap<Source, Level> = self.changes.try_iter().collect();
+        for (source, level) in latest {
+            match source {
+                Source::IgNow { device } => {
+                    self.levels
+                        .observe(&device, level, self.manual_mute.unwrap_or(false));
+                    self.shared.wrote(&device, level);
+                }
+                Source::OtherApp { device, session } => {
+                    self.shared.other_seen(&device, &session, level);
+                }
+            }
         }
     }
 
@@ -363,19 +431,11 @@ impl Mixer {
                 control.SetIconPath(icon, std::ptr::null())?;
             }
             control.SetDisplayName(&HSTRING::from(APP_DISPLAY_NAME), std::ptr::null())?;
-            let watcher: IAudioSessionEvents = Watcher {
+            let saved_as = take_string(control.GetSessionIdentifier()?)?;
+            let source = Source::IgNow {
                 device: device.clone(),
-                report: self.report.clone(),
-                wake: self.level_changed.clone(),
-            }
-            .into();
-            control.RegisterAudioSessionNotification(&watcher)?;
-            let session = Session {
-                device,
-                saved_as: take_string(control.GetSessionIdentifier()?)?,
-                control,
-                watcher,
             };
+            let session = self.watch(device, saved_as, control, source)?;
             let control = &session.control;
             self.shared
                 .session_opened(&session.device, level_of(control)?);
@@ -790,6 +850,45 @@ mod tests {
         let (other, level) = OtherApp::start();
         assert_eq!(level, "(0.2, false)");
         other.quit();
+    }
+
+    #[test]
+    #[ignore = "needs an output device"]
+    fn a_change_in_another_app_that_closed_at_once_survives_too() {
+        let _stream = Stream::inherited(0.8, false);
+        let mut mixer = mixer();
+        mixer.apply(&me(), false);
+        let (mut other, _) = OtherApp::start();
+        mixer.apply(&me(), false);
+        other.set(0.2, true);
+        other.quit();
+        mixer.restore_shared();
+        let_windows_save();
+        let (other, level) = OtherApp::start();
+        assert_eq!(level, "(0.2, true)");
+        other.quit();
+    }
+
+    #[test]
+    #[ignore = "needs an output device"]
+    fn a_closed_app_is_let_go() {
+        let _stream = Stream::inherited(0.8, false);
+        let closed = Arc::new(AtomicBool::new(false));
+        let flag = closed.clone();
+        let mut mixer = Mixer::open(
+            None,
+            Arc::new(|| {}),
+            Arc::new(move || flag.store(true, Ordering::SeqCst)),
+        )
+        .unwrap();
+        let (other, _) = OtherApp::start();
+        mixer.apply(&me(), false);
+        assert_eq!(mixer.others.len(), 1);
+        closed.store(false, Ordering::SeqCst);
+        other.quit();
+        assert!(wait_for(|| closed.load(Ordering::SeqCst)));
+        mixer.apply(&me(), false);
+        assert_eq!(mixer.others.len(), 0);
     }
 
     #[test]
