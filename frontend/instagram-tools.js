@@ -6716,6 +6716,10 @@
           const inner = parsed.searchParams.get("url") || "";
           return inner && !/^ignow:\/\//i.test(inner.trim()) ? normalizeHttps(inner.trim()) : null;
         }
+        // `ignow://` typed in front of a full link: "https" is read as the host.
+        if (host === "https" && parsed.pathname.startsWith("//")) {
+          return normalizeHttps(`https:${parsed.pathname}${parsed.search}${parsed.hash}`);
+        }
         if (IG_ALLOWED_HOSTS.has(host)) {
           return normalizeHttps(`https://www.instagram.com${parsed.pathname || "/"}${parsed.search}${parsed.hash}`);
         }

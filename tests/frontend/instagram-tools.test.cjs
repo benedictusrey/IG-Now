@@ -5379,6 +5379,27 @@ test("Ctrl+L / Cmd+L opens Open Instagram URL modal, rejects non-Instagram links
   }
 });
 
+test("Open URL dialog accepts ignow:// in front of a full link", () => {
+  let navigatedTo = null;
+  const f = createFixture("/", {
+    beforeEval: win => {
+      win.__ignowNavigateForTest = url => { navigatedTo = url; };
+    }
+  });
+  try {
+    for (const prefix of ["ignow://https://", "ignow://https//"]) {
+      navigatedTo = null;
+      f.win.__ignowOpenUrlDialog();
+      const modal = f.win.document.querySelector(".ignow-open-url-modal");
+      modal.querySelector("input").value = `${prefix}www.instagram.com/p/Full1/?a=b==`;
+      modal.querySelector("form").dispatchEvent(new f.win.Event("submit", { bubbles: true, cancelable: true }));
+      assert.equal(navigatedTo, "https://www.instagram.com/p/Full1/?a=b==", prefix);
+    }
+  } finally {
+    f.dom.window.close();
+  }
+});
+
 test("Open URL dialog rejects ignow://evil.com and outer credentials/ports, sets form.noValidate for bare instagram.com links, and closes #__ignow_about", async () => {
   let navigatedTo = null;
   const f = createFixture("/", {
@@ -5409,7 +5430,13 @@ test("Open URL dialog rejects ignow://evil.com and outer credentials/ports, sets
       "ignow://user:pass@open?url=https%3A%2F%2Fwww.instagram.com%2Freel%2F1%2F",
       "ignow://open:999?url=https%3A%2F%2Fwww.instagram.com%2Freel%2F1%2F",
       "ignow://open?url=https%3A%2F%2Fwww.instagram.com%5C%40evil.com%2F",
-      "ignow://javascript:alert(1)"
+      "ignow://javascript:alert(1)",
+      "ignow://https://evil.com/p/abc",
+      "ignow://https//evil.com/p/abc",
+      "ignow://https://www.instagram.com@evil.com/p/abc",
+      "ignow://https://www.instagram.com//evil.com/p",
+      "ignow://http://www.instagram.com/p/abc/",
+      "ignow://https/www.instagram.com/p/abc/"
     ]) {
       input.value = bad;
       form.dispatchEvent(new f.win.Event("submit", { bubbles: true, cancelable: true }));

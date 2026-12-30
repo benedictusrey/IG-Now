@@ -605,7 +605,12 @@ test("parse_deep_link_url RPC validates ignow:// links and Electron registers ig
       raw: "https://m.instagram.com/p/Mobile99/",
     });
     assert.equal(mob.url, "https://www.instagram.com/p/Mobile99/");
+    const full = await client.call("parse_deep_link_url", {
+      raw: "ignow://https://www.instagram.com/p/Full1/",
+    });
+    assert.equal(full.url, "https://www.instagram.com/p/Full1/");
     for (const unsafeRaw of [
+      "ignow://https://evil.com/p/Full1/",
       "ignow://open?url=https://evil.com/@instagram.com",
       "https://www.instagram.com/linkshim/?u=https://evil.com",
       "ignow://www.instagram.com//evil.com/phish",

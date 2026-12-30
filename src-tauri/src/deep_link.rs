@@ -92,6 +92,19 @@ pub fn parse_instagram_deep_link(raw: &str) -> Option<String> {
                     .map(|(_, v)| v.into_owned())?;
                 return normalize_https_instagram_url(&candidate);
             }
+            // `ignow://` typed in front of a full link: "https" is read as the host.
+            if host == "https" && parsed.path().starts_with("//") {
+                let mut rebuilt = format!("https:{}", parsed.path());
+                if let Some(q) = parsed.query() {
+                    rebuilt.push('?');
+                    rebuilt.push_str(q);
+                }
+                if let Some(f) = parsed.fragment() {
+                    rebuilt.push('#');
+                    rebuilt.push_str(f);
+                }
+                return normalize_https_instagram_url(&rebuilt);
+            }
             if is_allowed_instagram_host(&host) {
                 let mut rebuilt = format!("https://www.instagram.com{}", parsed.path());
                 if let Some(q) = parsed.query() {
@@ -310,6 +323,35 @@ mod tests {
             ),
             Some("https://www.instagram.com/p/Mob2/".to_string())
         );
+    }
+
+    /// `ignow://` typed in front of a copied link. Browsers drop the second colon.
+    #[test]
+    fn accepts_ignow_in_front_of_a_full_link() {
+        let want =
+            "https://www.instagram.com/p/DhIkuF7jyim/?utm_source=ig_web_copy_link&fqnt=NTc4MQ==";
+        let tail = "www.instagram.com/p/DhIkuF7jyim/?utm_source=ig_web_copy_link&fqnt=NTc4MQ==";
+        for prefix in ["ignow://https://", "ignow://https//", "IGNOW://HTTPS://"] {
+            assert_eq!(
+                parse_instagram_deep_link(&format!("{prefix}{tail}")).as_deref(),
+                Some(want),
+                "{prefix}"
+            );
+        }
+        for bad in [
+            "ignow://https://evil.com/p/ABC",
+            "ignow://https//evil.com/p/ABC",
+            "ignow://https://www.instagram.com@evil.com/p/ABC",
+            "ignow://https://user:pass@www.instagram.com/p/ABC/",
+            "ignow://https://www.instagram.com:8443/p/ABC/",
+            "ignow://https://www.instagram.com//evil.com/p",
+            "ignow://https://www.instagram.com/linkshim/?u=https://evil.com",
+            "ignow://http://www.instagram.com/p/ABC/",
+            "ignow://https/www.instagram.com/p/ABC/",
+            "ignow://https",
+        ] {
+            assert_eq!(parse_instagram_deep_link(bad), None, "{bad}");
+        }
     }
 
     #[test]

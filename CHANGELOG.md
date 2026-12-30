@@ -4,6 +4,11 @@ All notable changes to **IG-Now** are documented here. The format follows [Keep 
 
 ---
 
+## [Unreleased]
+
+### Fixed
+- Links with `ignow://` typed in front of a full `https://www.instagram.com/...` address now open in IG-Now.
+
 ## [2.5.8] - 2026-12-30
 
 ### Added
