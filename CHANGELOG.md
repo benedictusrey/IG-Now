@@ -14,12 +14,20 @@ All notable changes to **IG-Now** are documented here. The format follows [Keep 
 - **Keep Running in Background Toggle ([issue #20](https://github.com/benedictusrey/IG-Now/issues/20), `src-tauri/src/settings.rs`, `src-tauri/src/lib.rs`, `electron-linux/main.js`, `frontend/instagram-tools.js`):** Added persisted `closeToTray` (`true` by default) in Settings -> General so users can disable background tray persistence and quit cleanly on `Alt+F4`, OS Close, or borderless `X`.
 
 ### Fixed
-- **Windows Volume Mixer mutes are respected across launches (`src-tauri/src/audio/mixer.rs`):** IG-Now only clears a mixer mute that it wrote itself.
+- **IG-Now's mixer level is independent of other WebView2 apps (`src-tauri/src/audio/levels.rs`, `src-tauri/src/audio/mixer.rs`):** Windows saves one level for everything played through `msedgewebview2.exe`, so IG-Now could start at TubeNow's volume or mute. IG-Now now keeps its own level per output device, saves mixer changes as they happen, and restores the shared level when it exits.
+- **The mixer icon is set before the name (`src-tauri/src/audio/mixer.rs`),** because Windows Settings reads both only once.
+- **`Ctrl+Q` works on every page in the main window (`src-tauri/src/lib.rs`, `electron-linux/main.js`),** and tray Quit and Restart use the same clean exit.
+- **`ignow://` stays with the installed app and is removed by the setup uninstaller (`src-tauri/src/deep_link.rs`, `src-tauri/windows/hooks.nsh`).**
+- **Simultaneous launches open one IG-Now (`src-tauri/src/single_instance.rs`).**
+- **Linux updates match the installed package type (`src-tauri/src/updater.rs`).**
 - **Instagram's mute button in non-English interfaces, and earlier-unmuted Reels ignoring a later mute (`frontend/instagram-tools.js`).**
 - **Unmuted Reels no longer return muted after hide and restore on Linux (`frontend/instagram-tools.js`).**
 - **Settings stay current after full page loads on Windows and macOS (`get_settings`, `src-tauri/src/lib.rs`).**
 - **Keyboard shortcuts follow the typed letter, so `Ctrl+A` on AZERTY selects text instead of matching `Ctrl+Q` (`frontend/instagram-tools.js`, `frontend/downloader.js`).**
 - **Linux packages no longer ship world-writable files when built from a Windows drive in WSL (`electron-linux/scripts/dist.js`, `electron-linux/scripts/after-pack.js`).**
+
+### Changed
+- **Releases start only on demand (`.github/workflows/release.yml`):** Pushing a tag no longer starts a macOS build.
 
 ## [2.5.7] - 2026-12-25
 

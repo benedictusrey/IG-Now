@@ -325,11 +325,13 @@ test("RustBackendClient guards stale child exit and respects maxRestarts", async
     "RustBackendClient must spawn in a dedicated process group on POSIX"
   );
   const quitIdx = mainSrc.indexOf('label: "Quit IG-Now"');
-  const quitBlock = mainSrc.slice(quitIdx, quitIdx + 220);
+  assert.match(mainSrc.slice(quitIdx, quitIdx + 100), /click: \(\) => quitCleanly\(\)/);
+  const cleanIdx = mainSrc.indexOf("function quitCleanly()");
+  const quitBlock = mainSrc.slice(cleanIdx, cleanIdx + 220);
   assert.ok(
     quitBlock.includes("backend.shutdown()") &&
       quitBlock.indexOf("backend.shutdown()") < quitBlock.indexOf("app.exit(0)"),
-    "tray Quit must call backend.shutdown() before app.exit(0)"
+    "quitCleanly must call backend.shutdown() before app.exit(0)"
   );
   const restartIdx = mainSrc.indexOf('case "restart_app":');
   const restartBlock = mainSrc.slice(restartIdx, restartIdx + 200);
