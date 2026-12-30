@@ -5144,3 +5144,712 @@ test("Settings modal Shift+Tab from panel stays trapped inside modal and wheel d
     f.dom.window.close();
   }
 });
+
+test("__ignowSyncAudioState silences playing media when muted and restores only IG-Now-muted elements without unmuting user-muted ones", () => {
+  const f = createFixture("/reels/AudioEngine1/");
+  try {
+    const doc = f.dom.window.document;
+    assert.equal(typeof f.win.__ignowSyncAudioState, "function", "window.__ignowSyncAudioState must be exported");
+
+    const playingVid = doc.createElement("video");
+    playingVid.muted = false;
+    const userMutedVid = doc.createElement("video");
+    userMutedVid.muted = true;
+    const playingAudio = doc.createElement("audio");
+    playingAudio.muted = false;
+    doc.body.append(playingVid, userMutedVid, playingAudio);
+
+    // Hide-only mute (manualMute: false, muted: true) silences unmuted elements and marks them
+    f.win.__ignowSyncAudioState({ manualMute: false, muted: true });
+    assert.equal(playingVid.muted, true, "playing video must be muted when engine muted=true");
+    assert.equal(playingAudio.muted, true, "playing audio must be muted when engine muted=true");
+    assert.equal(userMutedVid.muted, true, "user-muted video must remain muted");
+
+    // Newly unmuted element during active mute stays forced silent on volumechange/play
+    playingVid.muted = false;
+    playingVid.dispatchEvent(new f.win.Event("volumechange"));
+    assert.equal(playingVid.muted, true, "volumechange must not unmute while engine muted=true");
+
+    // Restoring window (manualMute: false, muted: false) unmutes ONLY elements IG-Now silenced
+    f.win.__ignowSyncAudioState({ manualMute: false, muted: false });
+    assert.equal(playingVid.muted, false, "IG-Now-muted video must restore on unmute");
+    assert.equal(playingAudio.muted, false, "IG-Now-muted audio must restore on unmute");
+    assert.equal(userMutedVid.muted, true, "user-muted video must NOT be unmuted by engine restore");
+
+    // Manual mute (manualMute: true, muted: true) stays silent even when visible
+    f.win.__ignowSyncAudioState({ manualMute: true, muted: true });
+    assert.equal(playingVid.muted, true);
+    assert.equal(playingAudio.muted, true);
+  } finally {
+    f.dom.window.close();
+  }
+});
+
+test("Ctrl+Q / Cmd+Q invokes quit_app (ignoring repeat/Alt/Shift/composing) even with modals open, and Keep running in background persists closeToTray", async () => {
+  const invoked = [];
+  let savedSettings = {
+    borderlessTitlebar: true,
+    closeToTray: true,
+    showImageDownloadButton: true,
+    showSidebarFollowingButton: true,
+    muteReelsByDefault: false,
+    muteAppAudio: false,
+    appearance: "match",
+    autoCheckUpdates: true,
+    lastUpdateCheckAt: 0
+  };
+  const f = createFixture("/", {
+    beforeEval: win => {
+      win.__IG_SETTINGS__ = { ...savedSettings };
+      win.__TAURI__ = {
+        core: {
+          invoke: async (cmd, args) => {
+            invoked.push({ cmd, args });
+            if (cmd === "update_settings") {
+              savedSettings = { ...savedSettings, ...(args?.patch || {}) };
+              return { settings: { ...savedSettings }, requiresRestart: false };
+            }
+            if (cmd === "window_control") return { maximized: false };
+            if (cmd === "get_audio_status") return { supported: false, muted: false, userMuted: false, hiddenMuted: false, volume: 1, peak: 0, activeSessions: 0 };
+            return null;
+          }
+        }
+      };
+    }
+  });
+  try {
+    const doc = f.win.document;
+    // Borderless close button starts as "Hide to tray"
+    const closeBtn = doc.querySelector(".ignow-titlebar-btn--close");
+    assert(closeBtn, "borderless close button must be mounted");
+    assert.equal(closeBtn.getAttribute("aria-label"), "Hide to tray");
+
+    // Open Settings and toggle "Keep running in background" off
+    f.win.__ignowOpenSettings();
+    const bgToggle = doc.getElementById("ignow-opt-closeToTray");
+    assert(bgToggle, "Settings > General must include #ignow-opt-closeToTray toggle");
+    assert.equal(bgToggle.checked, true);
+    bgToggle.checked = false;
+    bgToggle.dispatchEvent(new f.win.Event("change", { bubbles: true }));
+    await new Promise(r => setTimeout(r, 10));
+    assert.equal(savedSettings.closeToTray, false, "toggle must persist closeToTray: false");
+    assert.equal(closeBtn.getAttribute("aria-label"), "Close IG-Now", "borderless close button label must update to Close IG-Now");
+
+    // Ignored variants of Ctrl+Q (repeat, Alt, Shift, composing) must NOT invoke quit_app
+    for (const opts of [
+      { key: "q", ctrlKey: true, repeat: true },
+      { key: "q", ctrlKey: true, altKey: true },
+      { key: "q", ctrlKey: true, shiftKey: true },
+      { key: "q", ctrlKey: true, isComposing: true }
+    ]) {
+      f.win.dispatchEvent(new f.win.KeyboardEvent("keydown", { ...opts, bubbles: true, cancelable: true }));
+    }
+    assert.equal(invoked.filter(i => i.cmd === "quit_app").length, 0);
+
+    // Valid Ctrl+Q even while Settings modal is open invokes quit_app
+    const ev = new f.win.KeyboardEvent("keydown", { key: "q", ctrlKey: true, bubbles: true, cancelable: true });
+    f.win.dispatchEvent(ev);
+    assert.equal(ev.defaultPrevented, true, "Ctrl+Q must preventDefault");
+    assert.equal(invoked.filter(i => i.cmd === "quit_app").length, 1, "Ctrl+Q must invoke quit_app");
+
+    // Valid Cmd+Q also invokes quit_app
+    const evMac = new f.win.KeyboardEvent("keydown", { key: "Q", metaKey: true, bubbles: true, cancelable: true });
+    f.win.dispatchEvent(evMac);
+    assert.equal(invoked.filter(i => i.cmd === "quit_app").length, 2, "Cmd+Q must invoke quit_app");
+  } finally {
+    f.dom.window.close();
+  }
+});
+
+test("Ctrl+L / Cmd+L opens Open Instagram URL modal, rejects non-Instagram links, and navigates on valid URL submit", async () => {
+  let navigatedTo = null;
+  const f = createFixture("/", {
+    beforeEval: win => {
+      win.__ignowNavigateForTest = url => { navigatedTo = url; };
+    }
+  });
+  try {
+    const doc = f.win.document;
+    assert.equal(typeof f.win.__ignowOpenUrlDialog, "function", "window.__ignowOpenUrlDialog must be exported");
+
+    const ev = new f.win.KeyboardEvent("keydown", { key: "l", ctrlKey: true, bubbles: true, cancelable: true });
+    f.win.dispatchEvent(ev);
+    assert.equal(ev.defaultPrevented, true, "Ctrl+L must preventDefault");
+
+    const modal = doc.querySelector(".ignow-open-url-modal");
+    assert(modal, "Open Instagram URL modal must mount on Ctrl+L");
+    const input = modal.querySelector("input[type='url'], input[type='text']");
+    const form = modal.querySelector("form");
+    const errEl = modal.querySelector(".ignow-open-url-error");
+    assert(input && form && errEl, "modal must contain input, form, and error readout");
+
+    // Reject evil URL
+    input.value = "https://evil.com/@instagram.com";
+    form.dispatchEvent(new f.win.Event("submit", { bubbles: true, cancelable: true }));
+    assert.equal(navigatedTo, null, "evil URL must not navigate");
+    assert(errEl.textContent.trim().length > 0, "error message must be shown for non-Instagram URL");
+
+    // Accept ignow:// link and navigate to canonical https://www.instagram.com/...
+    input.value = "ignow://open?url=https%3A%2F%2Fwww.instagram.com%2Freel%2FDeep123%2F";
+    form.dispatchEvent(new f.win.Event("submit", { bubbles: true, cancelable: true }));
+    assert.equal(navigatedTo, "https://www.instagram.com/reel/Deep123/", "valid ignow:// URL must normalize and navigate");
+    assert.equal(doc.querySelector(".ignow-open-url-modal"), null, "modal must close after navigating");
+  } finally {
+    f.dom.window.close();
+  }
+});
+
+test("Open URL dialog rejects ignow://evil.com and outer credentials/ports, sets form.noValidate for bare instagram.com links, and closes #__ignow_about", async () => {
+  let navigatedTo = null;
+  const f = createFixture("/", {
+    beforeEval: win => {
+      win.__ignowNavigateForTest = url => { navigatedTo = url; };
+    }
+  });
+  try {
+    const doc = f.win.document;
+    // Simulate open About overlay at z-index 2147483647
+    const about = doc.createElement("div");
+    about.id = "__ignow_about";
+    let aboutClosed = false;
+    about.__ignowClose = () => { aboutClosed = true; about.remove(); };
+    doc.body.appendChild(about);
+
+    f.win.__ignowOpenUrlDialog();
+    assert.equal(aboutClosed, true, "openUrlModal must close #__ignow_about so it never opens behind About");
+    assert.equal(doc.getElementById("__ignow_about"), null);
+
+    const modal = doc.querySelector(".ignow-open-url-modal");
+    const form = modal.querySelector("form");
+    const input = modal.querySelector("input");
+    assert.equal(form.noValidate, true, "form.noValidate must be true so bare instagram.com/... submits cleanly");
+
+    for (const bad of [
+      "ignow://evil.com/p/abc",
+      "ignow://user:pass@open?url=https%3A%2F%2Fwww.instagram.com%2Freel%2F1%2F",
+      "ignow://open:999?url=https%3A%2F%2Fwww.instagram.com%2Freel%2F1%2F",
+      "ignow://open?url=https%3A%2F%2Fwww.instagram.com%5C%40evil.com%2F",
+      "ignow://javascript:alert(1)"
+    ]) {
+      input.value = bad;
+      form.dispatchEvent(new f.win.Event("submit", { bubbles: true, cancelable: true }));
+      assert.equal(navigatedTo, null, `must reject unsafe URL: ${bad}`);
+    }
+
+    // Valid bare instagram.com link must normalize and navigate
+    input.value = "instagram.com/reel/BareLink1/";
+    form.dispatchEvent(new f.win.Event("submit", { bubbles: true, cancelable: true }));
+    assert.equal(navigatedTo, "https://www.instagram.com/reel/BareLink1/");
+  } finally {
+    f.dom.window.close();
+  }
+});
+
+test("__ignowApplySettings muting before __ignowSyncAudioState still restores audio when muteAppAudio turns off", async () => {
+  const f = createFixture("/reels/MuteOrder1/");
+  try {
+    const doc = f.win.document;
+    const v = doc.createElement("video");
+    v.muted = false;
+    doc.body.appendChild(v);
+
+    // Settings update arrives BEFORE AudioEngine sync
+    f.win.__ignowApplySettings({ muteAppAudio: true });
+    f.win.__ignowSyncAudioState({ manualMute: true, muted: true });
+    assert.equal(v.muted, true, "video must be muted");
+
+    // Now unmute via Settings + AudioEngine
+    f.win.__ignowApplySettings({ muteAppAudio: false });
+    f.win.__ignowSyncAudioState({ manualMute: false, muted: false });
+    assert.equal(v.muted, false, "video muted by IG-Now settings must restore when unmuted");
+  } finally {
+    f.dom.window.close();
+  }
+});
+
+test("hide -> __ignowSyncAudioState(muted:true) -> __resumeIfNeeded restores unmuted audio even if resume runs before unmute eval", async () => {
+  const f = createFixture("/reels/HideRestoreAudio1/");
+  try {
+    const doc = f.win.document;
+    const v = doc.createElement("video");
+    let paused = false;
+    Object.defineProperty(v, "paused", { get: () => paused, configurable: true });
+    v.pause = () => { paused = true; };
+    v.play = () => { paused = false; return Promise.resolve(); };
+    v.muted = false;
+    v.volume = 0.8;
+    v.getBoundingClientRect = () => ({ left: 100, top: 80, right: 500, bottom: 700, width: 400, height: 620 });
+    doc.body.appendChild(v);
+
+    // 1. Window hides: __onWindowHidden + AudioEngine mute
+    f.win.__onWindowHidden();
+    f.win.__ignowSyncAudioState({ manualMute: false, muted: true });
+    assert.equal(v.muted, true);
+    assert.equal(paused, true);
+
+    // 2. Window restores: __resumeIfNeeded runs BEFORE async __ignowSyncAudioState(muted:false) arrives
+    f.win.__resumeIfNeeded();
+    assert.equal(v.muted, false, "restoring from hide must not stay stuck muted by stale engineAudioMuted");
+    assert.equal(paused, false, "restoring from hide must resume playback");
+  } finally {
+    f.dom.window.close();
+  }
+});
+
+test("Settings Mute IG-Now audio toggle ON then OFF unmutes playing video cleanly", async () => {
+  let saved = { muteAppAudio: false };
+  const f = createFixture("/reels/SettingsMuteToggle1/", {
+    beforeEval: win => {
+      win.__TAURI__ = {
+        core: {
+          invoke: async (cmd, args) => {
+            if (cmd === "update_settings") {
+              saved = { ...saved, ...(args?.patch || {}) };
+              return { settings: saved, requiresRestart: false };
+            }
+            if (cmd === "get_audio_status") {
+              return { supported: true, muted: saved.muteAppAudio, userMuted: saved.muteAppAudio, hiddenMuted: false, volume: 1, peak: 0, activeSessions: 1 };
+            }
+            return null;
+          }
+        }
+      };
+    }
+  });
+  try {
+    const doc = f.win.document;
+    const v = doc.createElement("video");
+    Object.defineProperty(v, "paused", { get: () => false, configurable: true });
+    v.muted = false;
+    v.volume = 0.9;
+    doc.body.appendChild(v);
+
+    f.win.__ignowOpenSettings();
+    const audioTab = doc.querySelector(".ignow-settings-tab[data-tab='audio']");
+    audioTab.click();
+    const toggle = doc.getElementById("ignow-opt-muteAppAudio");
+    assert(toggle, "muteAppAudio toggle must exist");
+
+    // Toggle ON (plus native AudioEngine push arriving right after)
+    toggle.checked = true;
+    toggle.dispatchEvent(new f.win.Event("change", { bubbles: true }));
+    await new Promise(r => setTimeout(r, 20));
+    f.win.__ignowSyncAudioState({ manualMute: true, muted: true });
+    assert.equal(v.muted, true, "toggling Mute IG-Now audio ON must mute video");
+
+    // Toggle OFF (plus native AudioEngine push arriving right after)
+    toggle.checked = false;
+    toggle.dispatchEvent(new f.win.Event("change", { bubbles: true }));
+    await new Promise(r => setTimeout(r, 20));
+    f.win.__ignowSyncAudioState({ manualMute: false, muted: false });
+    assert.equal(v.muted, false, "toggling Mute IG-Now audio OFF must unmute video instead of leaving it stuck muted");
+  } finally {
+    f.dom.window.close();
+  }
+});
+
+test("cold-start default unmuted defends against Instagram hydration re-mute while still honoring native mute button clicks", async () => {
+  const patches = [];
+  const f = createFixture("/reels/ColdUnmuted1/", {
+    beforeEval: win => {
+      win.__TAURI__ = {
+        core: {
+          invoke: async (cmd, args) => {
+            if (cmd === "update_settings") {
+              patches.push(args?.patch || {});
+              return { settings: { muteReelsByDefault: Boolean(args?.patch?.muteReelsByDefault) }, requiresRestart: false };
+            }
+            return null;
+          }
+        }
+      };
+    }
+  });
+  try {
+    const doc = f.win.document;
+    const cornerBtn = doc.createElement("button");
+    cornerBtn.setAttribute("aria-label", "Audio is muted");
+    setRect(cornerBtn, { left: 710, top: 680, width: 32, height: 32 });
+    f.stage.appendChild(cornerBtn);
+
+    // Cold-start video plays muted by Instagram before any user click
+    Object.defineProperty(f.video, "paused", { value: false, configurable: true });
+    f.video.muted = true;
+    f.video.dispatchEvent(new f.win.Event("play"));
+    assert.equal(f.video.muted, false, "fresh install must start active video unmuted without a prior click");
+
+    // Simulate Instagram React hydration forcing video.muted = true + volumechange (no user click)
+    f.video.muted = true;
+    f.video.dispatchEvent(new f.win.Event("volumechange"));
+    assert.equal(f.video.muted, false, "auto-unmuted video must defend against page-driven hydration re-mute");
+
+    // Genuine user click on Instagram's native corner mute button MUST be respected and persisted
+    f.video.dataset.ignowNativeToggleAt = String(Date.now());
+    f.video.muted = true;
+    f.video.dispatchEvent(new f.win.Event("volumechange"));
+    await new Promise(r => setTimeout(r, 20));
+    assert.equal(f.video.muted, true, "explicit native mute click must stay muted");
+    assert.equal(patches.at(-1)?.muteReelsByDefault, true, "explicit native mute click must persist muteReelsByDefault: true");
+  } finally {
+    f.dom.window.close();
+  }
+});
+
+test("explicit mute/unmute persists muteReelsByDefault while ignoring search cards, auto-sync, hide-to-tray, and muteAppAudio", async () => {
+  const patches = [];
+  let savedMuteDefault = false;
+  const f = createFixture("/reels/PersistMute1/", {
+    beforeEval: win => {
+      win.__TAURI__ = {
+        core: {
+          invoke: async (cmd, args) => {
+            if (cmd === "update_settings") {
+              const p = args?.patch || {};
+              patches.push(p);
+              if (typeof p.muteReelsByDefault === "boolean") savedMuteDefault = p.muteReelsByDefault;
+              return { settings: { muteReelsByDefault: savedMuteDefault, muteAppAudio: Boolean(p.muteAppAudio) }, requiresRestart: false };
+            }
+            return null;
+          }
+        }
+      };
+    }
+  });
+  try {
+    const doc = f.win.document;
+    Object.defineProperty(f.video, "paused", { value: false, configurable: true });
+    f.video.muted = false;
+
+    // 1. Click IG-Now volume button to mute -> persists muteReelsByDefault: true
+    const volBtn = f.stage.querySelector(".ignow-video-controls__volume");
+    assert(volBtn, "volume button must exist");
+    volBtn.click();
+    await new Promise(r => setTimeout(r, 20));
+    assert.equal(f.video.muted, true);
+    assert.equal(patches.filter(p => typeof p.muteReelsByDefault === "boolean").length, 1);
+    assert.equal(patches.at(-1).muteReelsByDefault, true);
+
+    // 2. Click again to unmute -> persists muteReelsByDefault: false
+    volBtn.click();
+    await new Promise(r => setTimeout(r, 20));
+    assert.equal(f.video.muted, false);
+    assert.equal(patches.filter(p => typeof p.muteReelsByDefault === "boolean").length, 2);
+    assert.equal(patches.at(-1).muteReelsByDefault, false);
+
+    // 3. Hide-to-tray must NOT write muteReelsByDefault
+    const countBeforeHide = patches.filter(p => typeof p.muteReelsByDefault === "boolean").length;
+    f.win.__onWindowHidden();
+    await new Promise(r => setTimeout(r, 20));
+    assert.equal(patches.filter(p => typeof p.muteReelsByDefault === "boolean").length, countBeforeHide, "hide-to-tray must not overwrite muteReelsByDefault");
+
+    // 4. muteAppAudio active -> clicking video volume must NOT overwrite muteReelsByDefault
+    f.win.__ignowSyncAudioState({ manualMute: true, muted: true });
+    volBtn.click();
+    await new Promise(r => setTimeout(r, 20));
+    assert.equal(patches.filter(p => typeof p.muteReelsByDefault === "boolean").length, countBeforeHide, "muteAppAudio must not overwrite muteReelsByDefault");
+
+    // 5. Search hover-preview card must NOT overwrite muteReelsByDefault
+    const linkCard = doc.createElement("a");
+    linkCard.href = "/p/SearchCard1/";
+    const cardVideo = doc.createElement("video");
+    cardVideo.src = "https://scontent.cdninstagram.com/v/search-card.mp4";
+    setRect(cardVideo, { left: 40, top: 40, width: 220, height: 220 });
+    linkCard.appendChild(cardVideo);
+    doc.querySelector("main").appendChild(linkCard);
+    cardVideo.dispatchEvent(new f.win.Event("canplay", { bubbles: true }));
+    await new Promise(r => setTimeout(r, 20));
+    assert.equal(patches.filter(p => typeof p.muteReelsByDefault === "boolean").length, countBeforeHide, "search card must not overwrite muteReelsByDefault");
+  } finally {
+    f.dom.window.close();
+  }
+
+  // 6. Relaunch with persisted muteReelsByDefault: true keeps videos muted on startup
+  const relaunch = createFixture("/reels/RelaunchMuted1/", {
+    beforeEval: win => {
+      win.__IG_SETTINGS__ = { muteReelsByDefault: true };
+    }
+  });
+  try {
+    Object.defineProperty(relaunch.video, "paused", { value: false, configurable: true });
+    relaunch.video.muted = true;
+    relaunch.video.dispatchEvent(new relaunch.win.Event("play"));
+    assert.equal(relaunch.video.muted, true, "relaunch with persisted muteReelsByDefault: true must start muted");
+  } finally {
+    relaunch.dom.window.close();
+  }
+});
+
+test("rapid Mute -> Unmute clicks serialize muteReelsByDefault persistence in order", async () => {
+  let inFlight = 0;
+  let maxConcurrent = 0;
+  const persisted = [];
+  const f = createFixture("/reels/RapidMute1/", {
+    beforeEval: win => {
+      win.__TAURI__ = {
+        core: {
+          invoke: async (cmd, args) => {
+            if (cmd === "update_settings") {
+              inFlight += 1;
+              maxConcurrent = Math.max(maxConcurrent, inFlight);
+              const val = args?.patch?.muteReelsByDefault;
+              await new Promise(r => setTimeout(r, 25));
+              persisted.push(val);
+              inFlight -= 1;
+              return { settings: { muteReelsByDefault: Boolean(val) }, requiresRestart: false };
+            }
+            return null;
+          }
+        }
+      };
+    }
+  });
+  try {
+    Object.defineProperty(f.video, "paused", { value: false, configurable: true });
+    f.video.muted = false;
+    const volBtn = f.stage.querySelector(".ignow-video-controls__volume");
+    // Rapidly toggle Mute then Unmute
+    volBtn.click();
+    volBtn.click();
+    await new Promise(r => setTimeout(r, 90));
+    assert.equal(maxConcurrent, 1, "muteReelsByDefault writes must serialize on settingsSaveQueue");
+    assert.deepEqual(persisted, [true, false], "final persisted state must match final click order");
+  } finally {
+    f.dom.window.close();
+  }
+});
+
+test("Open URL modal parity: blocks linkshim/double-slash/encoded-CRLF, normalizes m.instagram.com, isolates wheel, sets aria-invalid, and userscript guards Electron/login", async () => {
+  let navigatedTo = null;
+  const f = createFixture("/", {
+    beforeEval: win => {
+      win.__ignowNavigateForTest = url => { navigatedTo = url; };
+    }
+  });
+  try {
+    const doc = f.win.document;
+    // Mount an image and open Image Viewer first; Ctrl+L must close it cleanly
+    const img = doc.createElement("img");
+    img.src = "https://scontent.cdninstagram.com/v/photo1.jpg";
+    Object.defineProperty(img, "naturalWidth", { value: 800, configurable: true });
+    Object.defineProperty(img, "naturalHeight", { value: 800, configurable: true });
+    setRect(img, { left: 100, top: 100, width: 400, height: 400 });
+    f.stage.appendChild(img);
+    img.dispatchEvent(new f.win.MouseEvent("click", { bubbles: true, cancelable: true, ctrlKey: true, clientX: 200, clientY: 200 }));
+    assert(doc.querySelector(".ignow-media-viewer"), "viewer should be open before Ctrl+L");
+
+    f.win.dispatchEvent(new f.win.KeyboardEvent("keydown", { key: "l", ctrlKey: true, bubbles: true, cancelable: true }));
+    assert.equal(doc.querySelector(".ignow-media-viewer"), null, "openUrlModal must dismiss Image Viewer");
+
+    const modal = doc.querySelector(".ignow-open-url-modal");
+    const form = modal.querySelector("form");
+    const input = modal.querySelector("input");
+    const errEl = modal.querySelector(".ignow-open-url-error");
+    assert.equal(input.getAttribute("aria-describedby"), errEl.id, "input must link error via aria-describedby");
+
+    // Backdrop wheel must be prevented so Reels behind modal don't scroll
+    const wheelEv = new f.win.Event("wheel", { bubbles: true, cancelable: true });
+    modal.dispatchEvent(wheelEv);
+    assert.equal(wheelEv.defaultPrevented, true, "open-url modal backdrop must isolate wheel events");
+
+    for (const bad of [
+      "https://www.instagram.com/linkshim/?u=https://evil.com",
+      "https://www.instagram.com/l.php?u=https://evil.com",
+      "ignow://open?url=https%3A%2F%2Fwww.instagram.com%2Flinkshim%2F%3Fu%3Dhttps%3A%2F%2Fevil.com",
+      "ignow://www.instagram.com//evil.com/phish",
+      "https://www.instagram.com//evil.com/",
+      "https://www.instagram.com/reel/A%0d%0aB/",
+      "https://www.instagram.com/reel/A%00B/",
+      "ignow://open?url=ignow%3A%2F%2Freel%2FABC",
+      "https://www.instagram.com/reel/" + "a".repeat(2050)
+    ]) {
+      input.value = bad;
+      form.dispatchEvent(new f.win.Event("submit", { bubbles: true, cancelable: true }));
+      assert.equal(navigatedTo, null, `must reject unsafe URL: ${bad.slice(0, 80)}`);
+      assert.equal(input.getAttribute("aria-invalid"), "true", "invalid submit must mark input aria-invalid=true");
+    }
+
+    // Editing input clears aria-invalid
+    input.dispatchEvent(new f.win.Event("input", { bubbles: true }));
+    assert.equal(input.getAttribute("aria-invalid"), null, "typing must clear aria-invalid");
+
+    // m.instagram.com normalizes cleanly to https://www.instagram.com/...
+    input.value = "https://m.instagram.com/reel/Mobile1/";
+    form.dispatchEvent(new f.win.Event("submit", { bubbles: true, cancelable: true }));
+    assert.equal(navigatedTo, "https://www.instagram.com/reel/Mobile1/");
+  } finally {
+    f.dom.window.close();
+  }
+
+  // Verify hardened companion userscript
+  const userScript = fs.readFileSync(path.join(__dirname, "..", "..", "docs", "open-in-ignow.user.js"), "utf8");
+  assert(userScript.includes("__IGNOW_ELECTRON__"), "userscript must guard against Electron-for-Linux");
+  assert(userScript.includes("m.instagram.com"), "userscript must match m.instagram.com");
+  assert(userScript.includes("/accounts/login"), "userscript must skip /accounts/login");
+  assert(userScript.includes("/linkshim"), "userscript must skip /linkshim");
+});
+
+// Browsers queue `volumechange` as a task; jsdom's plain `muted` does not fire it at all.
+function asyncMuted(win, video, initial) {
+  let muted = initial;
+  Object.defineProperty(video, "muted", {
+    configurable: true,
+    get: () => muted,
+    set: value => {
+      if (muted === Boolean(value)) return;
+      muted = Boolean(value);
+      win.setTimeout(() => video.dispatchEvent(new win.Event("volumechange")), 0);
+    }
+  });
+}
+
+const wait = ms => new Promise(resolve => setTimeout(resolve, ms));
+
+test("letter shortcuts follow the typed letter: AZERTY Ctrl+A never quits, Cyrillic Ctrl+Q still does", () => {
+  const f = createFixture("/direct/inbox/");
+  try {
+    const press = (key, code) => {
+      const event = new f.win.KeyboardEvent("keydown", { key, code, ctrlKey: true, bubbles: true, cancelable: true });
+      f.win.document.body.dispatchEvent(event);
+      return event.defaultPrevented;
+    };
+    const quits = () => f.calls.filter(c => c.command === "quit_app").length;
+    assert.equal(press("a", "KeyQ"), false, "AZERTY Select All must reach the page");
+    assert.equal(press("n", "KeyL"), false, "Dvorak Ctrl+N must not open the URL dialog");
+    assert.equal(f.win.document.querySelector(".ignow-open-url-modal"), null);
+    assert.equal(quits(), 0);
+    press("q", "KeyA");
+    assert.equal(quits(), 1, "AZERTY Ctrl+Q quits");
+    press("\u0439", "KeyQ");
+    assert.equal(quits(), 2, "Cyrillic layout Ctrl+Q quits");
+  } finally {
+    f.dom.window.close();
+  }
+});
+
+for (const label of ["Audio is playing", "Silenciar"]) {
+  test(`Instagram's own mute button stays muted and is saved (label "${label}")`, async () => {
+    const f = createFixture("/reels/NativeMute1/");
+    try {
+      const { win, video } = f;
+      Object.defineProperty(video, "paused", { value: false, configurable: true });
+      asyncMuted(win, video, true);
+      const btn = win.document.createElement("button");
+      btn.setAttribute("aria-label", label);
+      f.stage.appendChild(btn);
+      setRect(btn, { left: 800, top: 740, width: 32, height: 32 });
+      btn.addEventListener("click", () => { video.muted = !video.muted; });
+      video.dispatchEvent(new win.Event("canplay", { bubbles: true }));
+      video.dispatchEvent(new win.Event("play", { bubbles: true }));
+      await wait(900);
+      assert.equal(video.muted, false, "starts unmuted by default");
+      btn.click();
+      await wait(100);
+      assert.equal(video.muted, true, "the user's mute must not be reverted");
+      assert.equal(f.calls.filter(c => c.command === "update_settings").at(-1)?.args.patch.muteReelsByDefault, true);
+    } finally {
+      f.dom.window.close();
+    }
+  });
+}
+
+test("a reel unmuted earlier stays muted after the user mutes another video", async () => {
+  const f = createFixture("/reels/EarlierUnmute1/");
+  try {
+    const { win, video } = f;
+    Object.defineProperty(video, "paused", { value: false, configurable: true });
+    asyncMuted(win, video, true);
+    video.dispatchEvent(new win.Event("canplay", { bubbles: true }));
+    await wait(50);
+    const volume = f.stage.querySelector(".ignow-video-controls__volume");
+    if (!video.muted) volume.click();
+    volume.click();
+    await wait(50);
+    assert.equal(video.muted, false);
+    assert.equal(video.dataset.ignowAudioUserActivated, "1");
+
+    // The user mutes elsewhere: the preference changes, this element's own state does not.
+    win.__ignowApplySettings({ muteReelsByDefault: false });
+    const other = win.document.createElement("video");
+    const host = win.document.createElement("article");
+    host.appendChild(other);
+    win.document.querySelector("main").appendChild(host);
+    setRect(host, { left: 430, top: 60, width: 420, height: 740 });
+    setRect(other, { left: 430, top: 60, width: 420, height: 740 });
+    other.src = "https://cdn.instagram.com/v/other.mp4";
+    other.dispatchEvent(new win.Event("canplay", { bubbles: true }));
+    await wait(200);
+    const otherVolume = host.querySelector(".ignow-video-controls__volume");
+    assert(otherVolume, "second video needs IG-Now controls");
+    Object.defineProperty(other, "paused", { value: false, configurable: true });
+    other.muted = false;
+    otherVolume.click();
+    await wait(50);
+    assert.equal(other.muted, true);
+
+    video.dispatchEvent(new win.Event("play", { bubbles: true }));
+    await wait(100);
+    assert.equal(video.muted, true, "returning to the first reel must respect the later mute");
+  } finally {
+    f.dom.window.close();
+  }
+});
+
+test("hide and restore keeps an unmuted reel unmuted when the host mutes the page first (Electron order)", async () => {
+  const f = createFixture("/reels/HideOrder1/");
+  try {
+    const { win, video } = f;
+    let paused = false;
+    Object.defineProperty(video, "paused", { get: () => paused, configurable: true });
+    video.pause = () => { paused = true; };
+    video.play = async () => { paused = false; };
+    video.muted = false;
+    video.dispatchEvent(new win.Event("canplay", { bubbles: true }));
+    await wait(50);
+    const volume = f.stage.querySelector(".ignow-video-controls__volume");
+    volume.click();
+    volume.click();
+    assert.equal(video.muted, false);
+
+    win.__ignowSyncAudioState({ manualMute: false, muted: true });
+    win.__onWindowHidden();
+    assert.equal(video.muted, true);
+    win.__ignowSyncAudioState({ manualMute: false, muted: false });
+    win.__resumeIfNeeded();
+    assert.equal(video.muted, false);
+    assert.notEqual(video.dataset.ignowMutedByIgnow, "1");
+  } finally {
+    f.dom.window.close();
+  }
+});
+
+test("a new page replaces launch-time settings with the host's current settings", async () => {
+  const asked = [];
+  const load = extra => createFixture("/reels/StaleSettings1/", {
+    beforeEval: win => {
+      win.__IG_SETTINGS__ = { muteReelsByDefault: false, closeToTray: true };
+      win.__TAURI__ = { core: { invoke: async cmd => {
+        asked.push(cmd);
+        return cmd === "get_settings" ? { muteReelsByDefault: true, closeToTray: false, borderlessTitlebar: true } : null;
+      } } };
+      Object.assign(win, extra);
+      win.document.querySelector("video").muted = false;
+    }
+  });
+  const f = load({});
+  try {
+    await wait(30);
+    assert(asked.includes("get_settings"));
+    assert.equal(f.video.muted, true, "saved mute must apply after a full navigation");
+    assert.equal(f.win.document.querySelector(".ignow-titlebar-btn--close")?.title, "Close IG-Now");
+  } finally {
+    f.dom.window.close();
+  }
+  asked.length = 0;
+  const electron = load({ __IGNOW_ELECTRON__: true });
+  try {
+    await wait(30);
+    assert(!asked.includes("get_settings"), "Electron already injects live settings");
+  } finally {
+    electron.dom.window.close();
+  }
+});

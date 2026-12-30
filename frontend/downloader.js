@@ -1155,7 +1155,24 @@
     window.addEventListener("blur", endPan);
   }
 
+  // Match the typed letter, not the physical key: `code === "KeyQ"` is the A key
+  // on AZERTY. The physical key is used only for non-Latin layouts (Cyrillic,
+  // Greek, ...), whose keys never produce a Latin letter.
+  function matchesLetterShortcut(event, letter) {
+    const key = String(event.key || "").toLowerCase();
+    if (key === letter) return true;
+    const noLatinKey = !key || key === "unidentified" || (key.length === 1 && key > "\u024f");
+    return noLatinKey && event.code === `Key${letter.toUpperCase()}`;
+  }
+
   window.addEventListener("keydown", event => {
+    if (!event.isComposing && !event.altKey && !event.shiftKey && (event.ctrlKey || event.metaKey)
+      && matchesLetterShortcut(event, "q")) {
+      event.preventDefault();
+      event.stopImmediatePropagation();
+      if (!event.repeat) invoke("quit_app").catch(() => {});
+      return;
+    }
     if (isShortcutsOpen()) {
       if (event.key === "Escape") {
         event.preventDefault();

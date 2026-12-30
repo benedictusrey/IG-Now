@@ -20,9 +20,11 @@ fn main() {
             "adjust_zoom",
             "update_settings",
             "window_control",
+            "get_settings",
             "check_for_updates",
             "download_update",
             "restart_app",
+            "quit_app",
             "get_audio_status",
         ]),
     ))

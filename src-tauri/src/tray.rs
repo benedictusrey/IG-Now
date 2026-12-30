@@ -81,6 +81,7 @@ const MENU_LAYOUT: &[MenuRow] = &[
             MenuRow::Item("ig_notif", "Notifications"),
             MenuRow::Item("ig_profile", "My profile"),
             MenuRow::Separator,
+            MenuRow::Item("open_url", "Open Instagram URL..."),
             MenuRow::Item("refresh", "Refresh page"),
         ],
     ),
@@ -148,6 +149,22 @@ const MENU_LAYOUT: &[MenuRow] = &[
                 "usage_escape",
                 "Navigate back: Sidebar Back, Alt+Left, or Esc",
             ),
+            #[cfg(target_os = "macos")]
+            MenuRow::Hint("usage_open_url", "Open Instagram URL: Cmd+L"),
+            #[cfg(not(target_os = "macos"))]
+            MenuRow::Hint("usage_open_url", "Open Instagram URL: Ctrl+L"),
+            #[cfg(target_os = "macos")]
+            MenuRow::Hint("usage_refresh", "Refresh page: F5 or Cmd+R"),
+            #[cfg(not(target_os = "macos"))]
+            MenuRow::Hint("usage_refresh", "Refresh page: F5 or Ctrl+R"),
+            #[cfg(target_os = "macos")]
+            MenuRow::Hint("usage_settings", "Settings: Cmd+,"),
+            #[cfg(not(target_os = "macos"))]
+            MenuRow::Hint("usage_settings", "Settings: Ctrl+,"),
+            #[cfg(target_os = "macos")]
+            MenuRow::Hint("usage_quit", "Quit IG-Now: Cmd+Q"),
+            #[cfg(not(target_os = "macos"))]
+            MenuRow::Hint("usage_quit", "Quit IG-Now: Ctrl+Q"),
             MenuRow::Hint(
                 "usage_link",
                 "External links: Right-click link to open in browser",
@@ -181,6 +198,7 @@ const HANDLED_MENU_IDS: &[&str] = &[
     "ig_msgs",
     "ig_notif",
     "ig_profile",
+    "open_url",
     "refresh",
     "zoom_in",
     "zoom_out",
@@ -212,11 +230,11 @@ fn open_instagram_window(app: &AppHandle) -> Option<tauri::WebviewWindow> {
             return None;
         }
     };
+    crate::memory::set_webview_low_memory_mode(&window, false);
+    crate::sync_audio_state(app, false);
     let _ = window.unminimize();
     let _ = window.show();
     let _ = window.set_focus();
-    crate::memory::set_webview_low_memory_mode(&window, false);
-    #[cfg(target_os = "linux")]
     let _ = window.eval("if (window.__resumeIfNeeded) window.__resumeIfNeeded();");
     Some(window)
 }
@@ -651,13 +669,16 @@ fn toggle_show_hide(app: &AppHandle) {
         let visible = window.is_visible().unwrap_or(false);
         let focused = window.is_focused().unwrap_or(false);
         if minimized || !visible || !focused {
+            crate::memory::set_webview_low_memory_mode(&window, false);
+            crate::sync_audio_state(app, false);
             let _ = window.unminimize();
             let _ = window.show();
             let _ = window.set_focus();
-            #[cfg(target_os = "linux")]
             let _ = window.eval("if (window.__resumeIfNeeded) window.__resumeIfNeeded();");
         } else {
             let _ = window.eval("if (window.__onWindowHidden) window.__onWindowHidden();");
+            crate::sync_audio_state(app, true);
+            crate::memory::set_webview_low_memory_mode(&window, true);
             let _ = window.hide();
         }
     } else {
@@ -777,6 +798,13 @@ pub fn setup_tray(app: &AppHandle) -> Result<(), Box<dyn Error>> {
             "ig_msgs" => navigate(app, "/direct/inbox/"),
             "ig_notif" => navigate(app, "/notifications/"),
             "ig_profile" => navigate(app, "/accounts/edit/"),
+            "open_url" => {
+                if let Some(window) = open_instagram_window(app) {
+                    let _ = window.eval(
+                        "if (window.__ignowOpenUrlDialog) window.__ignowOpenUrlDialog();",
+                    );
+                }
+            }
             "refresh" => {
                 if let Some(window) = open_instagram_window(app) {
                     let _ = window.eval(REFRESH_PAGE_JS);
@@ -1311,6 +1339,28 @@ mod menu_tests {
     }
 
     #[test]
+    fn places_includes_open_url_above_refresh() {
+        let places = MENU_LAYOUT
+            .iter()
+            .find_map(|row| match row {
+                MenuRow::Submenu("places", _, rows) => Some(rows),
+                _ => None,
+            })
+            .expect("places submenu present");
+        let ids: Vec<_> = places.iter().filter_map(|r| id_of(r)).collect();
+        let open_idx = ids
+            .iter()
+            .position(|id| *id == "open_url")
+            .expect("open_url row in Places");
+        let refresh_idx = ids
+            .iter()
+            .position(|id| *id == "refresh")
+            .expect("refresh row in Places");
+        assert!(open_idx < refresh_idx, "open_url must sit above refresh");
+        assert!(HANDLED_MENU_IDS.contains(&"open_url"));
+    }
+
+    #[test]
     fn settings_and_updates_are_top_level_menu_items() {
         let top_ids: Vec<_> = MENU_LAYOUT.iter().filter_map(|r| id_of(r)).collect();
         let how_to_idx = top_ids
@@ -1404,6 +1454,41 @@ mod menu_tests {
         assert!(
             super::REFRESH_PAGE_JS.contains("window.location.reload()"),
             "tray refresh must keep window.location.reload() fallback"
+        );
+    }
+
+    #[test]
+    fn how_to_menu_lists_quit_refresh_settings_and_open_url_hints() {
+        let how_to = MENU_LAYOUT
+            .iter()
+            .find_map(|row| match row {
+                MenuRow::Submenu("how_to", _, rows) => Some(*rows),
+                _ => None,
+            })
+            .expect("how_to submenu present");
+        for required_id in [
+            "usage_open_url",
+            "usage_refresh",
+            "usage_settings",
+            "usage_quit",
+        ] {
+            assert!(
+                how_to
+                    .iter()
+                    .any(|row| matches!(row, MenuRow::Hint(id, _) if *id == required_id)),
+                "How to IG-Now must include Hint '{required_id}'"
+            );
+        }
+        let quit_label = how_to
+            .iter()
+            .find_map(|row| match row {
+                MenuRow::Hint("usage_quit", label) => Some(*label),
+                _ => None,
+            })
+            .expect("usage_quit hint label");
+        assert!(
+            quit_label.contains("Ctrl+Q") || quit_label.contains("Cmd+Q"),
+            "usage_quit hint must mention Ctrl+Q or Cmd+Q, got: {quit_label}"
         );
     }
 }

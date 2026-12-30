@@ -208,6 +208,11 @@ where
                 .update(count, suppress, now);
             Ok(json!({ "notify": notify }))
         }
+        "parse_deep_link_url" => {
+            let raw = opt_str(params, "raw").unwrap_or("");
+            let url = ig_now_lib::deep_link::parse_instagram_deep_link(raw);
+            Ok(json!({ "url": url }))
+        }
         "cookie_header_and_csrf_from_pairs" => {
             let pairs = parse_cookie_pairs(params);
             let (header, csrf) = downloader::cookie_header_and_csrf_from_pairs(&pairs);
@@ -1001,5 +1006,31 @@ mod tests {
 
         let valid_b64 = json!({ "dataBase64": "aGVsbG8=" });
         assert_eq!(parse_media_bytes_param(&valid_b64, 16).unwrap(), b"hello");
+    }
+
+    #[test]
+    fn rpc_parse_deep_link_url_validates_ignow_and_rejects_unsafe_urls() {
+        let req_ok = json!({
+            "id": 201,
+            "op": "parse_deep_link_url",
+            "params": { "raw": "ignow://open?url=https%3A%2F%2Fwww.instagram.com%2Freel%2FABC123%2F" }
+        })
+        .to_string();
+        let res_ok: Value = serde_json::from_str(&handle_rpc_line(&req_ok)).unwrap();
+        assert_eq!(res_ok["ok"], true);
+        assert_eq!(
+            res_ok["value"]["url"],
+            "https://www.instagram.com/reel/ABC123/"
+        );
+
+        let req_bad = json!({
+            "id": 202,
+            "op": "parse_deep_link_url",
+            "params": { "raw": "ignow://open?url=https://evil.com/@instagram.com" }
+        })
+        .to_string();
+        let res_bad: Value = serde_json::from_str(&handle_rpc_line(&req_bad)).unwrap();
+        assert_eq!(res_bad["ok"], true);
+        assert!(res_bad["value"]["url"].is_null());
     }
 }

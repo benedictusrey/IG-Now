@@ -15,6 +15,7 @@
     "allow-open-downloads-folder",
     "allow-open-external-url",
     "allow-adjust-zoom",
-    "allow-window-control"
+    "allow-window-control",
+    "allow-quit-app"
   ]
 }

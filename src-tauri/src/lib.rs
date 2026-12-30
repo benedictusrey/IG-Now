@@ -5,11 +5,13 @@
 
 mod about_logo;
 mod audio;
+pub mod deep_link;
 pub mod downloader;
 pub mod media_detect;
 pub mod memory;
 pub mod notifications;
 pub mod settings;
+mod single_instance;
 pub mod tray;
 pub mod updater;
 pub mod zoom;
@@ -497,9 +499,21 @@ const REPORT_JS: &str = r#"(function(){
 /// cycles (v2.1.0 perf fix).
 static PAUSE_RECHECK_IN_FLIGHT: AtomicBool = AtomicBool::new(false);
 
+fn current_manual_mute(app: &AppHandle) -> bool {
+    app.try_state::<settings::SettingsState>()
+        .map(|s| s.get().mute_app_audio)
+        .unwrap_or(false)
+}
+
+pub(crate) fn sync_audio_state(app: &AppHandle, window_hidden: bool) {
+    if let Some(engine) = app.try_state::<std::sync::Arc<audio::AudioEngine>>() {
+        engine.sync(app, current_manual_mute(app), window_hidden);
+    }
+}
+
 /// Pause playback when the window becomes hidden/minimized. Layered:
-/// page-side pause (in `__onWindowHidden`), then a hard mute of this app's
-/// Windows audio sessions as a guarantee.
+/// page-side pause (in `__onWindowHidden`), plus `AudioEngine` WebView mute
+/// (without muting the Windows Volume Mixer entry).
 fn pause_media_for_hidden(w: &tauri::WebviewWindow) {
     let diag = startup_diagnostics_enabled();
     if diag {
@@ -520,37 +534,23 @@ fn pause_media_for_hidden(w: &tauri::WebviewWindow) {
     } else {
         let _ = w.eval("if (window.__onWindowHidden) window.__onWindowHidden();");
     }
-    #[cfg(windows)]
-    {
-        let muted = audio::set_hidden_muted(true);
-        if diag {
-            if muted {
-                eprintln!("[IG-Now] Watchdog: audio sessions muted");
-            } else {
-                eprintln!("[IG-Now] Watchdog: no audio session found to mute");
-            }
-        }
-    }
+    sync_audio_state(w.app_handle(), true);
     memory::set_webview_low_memory_mode(w, true);
 }
 
 /// Resume playback when the window becomes visible again.
+/// Unmute WebView + clear `state.engineAudioMuted` FIRST so `__resumeIfNeeded()`
+/// never sees a stale hidden-mute flag.
 #[cfg(not(target_os = "linux"))]
 fn resume_media_for_visible(w: &tauri::WebviewWindow) {
     let diag = startup_diagnostics_enabled();
     memory::set_webview_low_memory_mode(w, false);
+    sync_audio_state(w.app_handle(), false);
     let _ = w.eval("if (window.__resumeIfNeeded) window.__resumeIfNeeded();");
     if diag {
         let _ = w.eval_with_callback(REPORT_JS, |report| {
             eprintln!("[IG-Now] Watchdog visible report: {}", report);
         });
-    }
-    #[cfg(windows)]
-    {
-        let unmuted = audio::set_hidden_muted(false);
-        if diag && unmuted {
-            eprintln!("[IG-Now] Watchdog: audio sessions unmuted");
-        }
     }
 }
 
@@ -569,8 +569,8 @@ impl Drop for WatchdogGuard {
 /// Some WebView2/WebKit builds never fire `visibilitychange` (or a resize
 /// event) for a minimized window, so the page would keep playing audio in the
 /// background. This thread polls the REAL window state and drives the page
-/// helpers on every hidden/visible transition. Cheap: two state reads every
-/// 800 ms, and the page eval only runs on a state CHANGE.
+/// helpers + `AudioEngine` on every hidden/visible transition, plus a quiet
+/// ~30 s refresh while audio plays to catch newly connected headsets.
 #[cfg(not(target_os = "linux"))]
 fn watch_instagram_window(w: tauri::WebviewWindow) {
     let _watchdog_guard = WatchdogGuard;
@@ -578,19 +578,11 @@ fn watch_instagram_window(w: tauri::WebviewWindow) {
     // visibility is still checked via `!is_visible()`.
     let state_hidden = || is_window_hidden_state(w.is_minimized().ok(), w.is_visible().ok());
     let mut last_hidden = state_hidden();
-    // Keep one grouped "IG-Now" audio session registered across active render
-    // endpoints without overriding Windows Volume Mixer when unmuted.
-    #[cfg(windows)]
-    let mut _audio_keepalive = audio::register_app_sessions_for_state(last_hidden);
-    #[cfg(windows)]
-    let mut last_endpoints = audio::active_render_endpoint_ids();
-    #[cfg(windows)]
-    let mut last_foreground = !last_hidden && w.is_focused().unwrap_or(false);
+    sync_audio_state(w.app_handle(), last_hidden);
     let diag = startup_diagnostics_enabled();
     let mut startup_ticks = 0u32;
     let mut startup_reported = !diag;
-    #[cfg(windows)]
-    let mut endpoint_tick = 0u32;
+    let mut refresh_ticks = 0u32;
     loop {
         std::thread::sleep(std::time::Duration::from_millis(800));
         if w.app_handle()
@@ -600,34 +592,6 @@ fn watch_instagram_window(w: tauri::WebviewWindow) {
             break;
         }
         let hidden = state_hidden();
-        // While focused in foreground on Windows, check device hotplugs every
-        // ~4 s (instead of 800 ms) and refresh branding without fighting user mutes.
-        #[cfg(windows)]
-        {
-            let in_foreground = !hidden && w.is_focused().unwrap_or(false);
-            if in_foreground {
-                endpoint_tick = endpoint_tick.wrapping_add(1);
-                if endpoint_tick % 5 == 0 {
-                    let endpoints = audio::active_render_endpoint_ids();
-                    if endpoints != last_endpoints {
-                        _audio_keepalive = audio::register_app_sessions_for_state(hidden);
-                        last_endpoints = endpoints;
-                    }
-                    if audio::is_user_muted() {
-                        let _ = audio::ensure_foreground_audio_ready();
-                    }
-                }
-                if !last_foreground {
-                    if audio::ensure_foreground_audio_ready() && diag {
-                        eprintln!("[IG-Now] Watchdog: foreground audio session unmuted");
-                    }
-                    let _ = w.eval(
-                        "if (window.__ignowEnsureForegroundAudio) window.__ignowEnsureForegroundAudio();",
-                    );
-                }
-            }
-            last_foreground = in_foreground;
-        }
         if hidden && !last_hidden {
             if diag {
                 eprintln!("[IG-Now] Watchdog: window hidden -> pausing media");
@@ -640,6 +604,21 @@ fn watch_instagram_window(w: tauri::WebviewWindow) {
             resume_media_for_visible(&w);
         }
         last_hidden = hidden;
+        // Every ~10 s (12 * 800 ms), refresh Windows mixer entries only while audio plays
+        // so newly plugged headsets/devices are branded promptly with zero idle work.
+        refresh_ticks = refresh_ticks.wrapping_add(1);
+        if refresh_ticks % 12 == 0 {
+            if let Some(engine) = w
+                .app_handle()
+                .try_state::<std::sync::Arc<audio::AudioEngine>>()
+            {
+                engine.refresh_while_playing(
+                    w.app_handle(),
+                    current_manual_mute(w.app_handle()),
+                    hidden,
+                );
+            }
+        }
         // Cold-start diagnostic (debug builds or IGNOW_STARTUP_REPORT=1).
         if !startup_reported {
             if hidden {
@@ -651,20 +630,10 @@ fn watch_instagram_window(w: tauri::WebviewWindow) {
                     let _ = w.eval_with_callback(REPORT_JS, |report| {
                         eprintln!("[IG-Now] Watchdog startup report: {}", report);
                     });
-                    #[cfg(windows)]
-                    audio::report_audio_state();
                 }
             }
         }
     }
-}
-
-#[cfg(target_os = "linux")]
-fn set_linux_webview_muted(window: &tauri::WebviewWindow, muted: bool) {
-    use webkit2gtk::WebViewExt;
-    let _ = window.with_webview(move |platform_webview| {
-        platform_webview.inner().set_is_muted(muted);
-    });
 }
 
 #[cfg(target_os = "linux")]
@@ -687,17 +656,47 @@ fn maybe_log_linux_startup_report(w: tauri::WebviewWindow) {
 }
 
 pub fn launch_instagram_internal(app: &AppHandle, start_minimized: bool) -> Result<(), String> {
+    launch_instagram_with_url(app, start_minimized, None)
+}
+
+pub(crate) fn open_instagram_deep_link(app: &AppHandle, raw_url: &str) -> bool {
+    let Some(canonical) = deep_link::parse_instagram_deep_link(raw_url) else {
+        return false;
+    };
+    if let Err(error) = launch_instagram_with_url(app, false, Some(&canonical)) {
+        eprintln!("[IG-Now] Failed to open deep link {canonical}: {error}");
+        return false;
+    }
+    true
+}
+
+pub fn launch_instagram_with_url(
+    app: &AppHandle,
+    start_minimized: bool,
+    target_url: Option<&str>,
+) -> Result<(), String> {
     let profile_data_dir = instagram_data_directory(app)?;
     fs::create_dir_all(&profile_data_dir).map_err(|error| error.to_string())?;
+    let resolved_target = target_url
+        .and_then(deep_link::parse_instagram_deep_link)
+        .unwrap_or_else(|| "https://www.instagram.com/".to_string());
 
     if let Some(window) = app.get_webview_window(INSTAGRAM_WINDOW_LABEL) {
         // Autostart (`--minimized`) never pops a window over the user's work.
         if !start_minimized {
+            memory::set_webview_low_memory_mode(&window, false);
+            sync_audio_state(app, false);
             let _ = window.unminimize();
             let _ = window.show();
             let _ = window.set_focus();
-            #[cfg(target_os = "linux")]
-            let _ = window.eval("if (window.__resumeIfNeeded) window.__resumeIfNeeded();");
+            if target_url.is_none() {
+                let _ = window.eval("if (window.__resumeIfNeeded) window.__resumeIfNeeded();");
+            }
+        }
+        if target_url.is_some() {
+            if let Ok(parsed) = resolved_target.parse::<tauri::Url>() {
+                let _ = window.navigate(parsed);
+            }
         }
         return Ok(());
     }
@@ -711,7 +710,7 @@ pub fn launch_instagram_internal(app: &AppHandle, start_minimized: bool) -> Resu
     let initial_url = if cfg!(target_os = "linux") {
         "about:blank"
     } else {
-        "https://www.instagram.com/"
+        resolved_target.as_str()
     };
 
     let saved_zoom = app
@@ -731,8 +730,6 @@ pub fn launch_instagram_internal(app: &AppHandle, start_minimized: bool) -> Resu
     if let Some(settings_state) = app.try_state::<settings::SettingsState>() {
         settings_state.set(saved_settings.clone());
     }
-    #[cfg(windows)]
-    let _ = audio::set_user_muted(saved_settings.mute_app_audio);
     let settings_script = settings::settings_init_js(&saved_settings);
 
     let browser_app = app.clone();
@@ -779,8 +776,9 @@ pub fn launch_instagram_internal(app: &AppHandle, start_minimized: bool) -> Resu
                 let _ = window.set_focus();
                 let _ = window.unminimize();
             }
-            #[cfg(windows)]
-            let _ = audio::ensure_foreground_audio_ready();
+            if let Some(engine) = page_load_app.try_state::<std::sync::Arc<audio::AudioEngine>>() {
+                engine.sync_live(&page_load_app, current_manual_mute(&page_load_app));
+            }
             let _ = window.eval(
                 "if (window.__ignowSyncTitlebar) window.__ignowSyncTitlebar(); if (window.__ignowEnsureForegroundAudio) window.__ignowEnsureForegroundAudio();",
             );
@@ -822,6 +820,10 @@ pub fn launch_instagram_internal(app: &AppHandle, start_minimized: bool) -> Resu
     // top system bar and the bottom taskbar (also applied for the
     // autostart-hidden case so restoring shows the right geometry).
     fit_window_to_work_area(&window);
+    if let Some(engine) = app.try_state::<std::sync::Arc<audio::AudioEngine>>() {
+        engine.attach(&window);
+        engine.sync(app, saved_settings.mute_app_audio, start_minimized);
+    }
     if (saved_zoom - zoom::DEFAULT_ZOOM).abs() > 0.001 {
         let _ = zoom::apply_window_zoom(&window, saved_zoom, false);
     }
@@ -840,12 +842,14 @@ pub fn launch_instagram_internal(app: &AppHandle, start_minimized: bool) -> Resu
         let wayland_session = is_wayland_session();
         let smooth_scroll = true;
         let initial_muted = saved_settings.mute_app_audio;
+        let linux_target_url = resolved_target.clone();
         let _ = window.with_webview(move |platform_webview| {
             let wv = platform_webview.inner();
             wv.set_is_muted(initial_muted);
             if let Some(settings) = wv.settings() {
                 settings.set_enable_smooth_scrolling(smooth_scroll);
                 settings.set_hardware_acceleration_policy(HardwareAccelerationPolicy::Always);
+                settings.set_media_playback_requires_user_gesture(false);
             }
             let cache_model = if let Some(ctx) = wv.context() {
                 if ctx.cache_model() != CacheModel::WebBrowser {
@@ -868,7 +872,7 @@ pub fn launch_instagram_internal(app: &AppHandle, start_minimized: bool) -> Resu
             eprintln!(
                 "[IG-Now] Linux runtime: gdk_backend={gdk_backend} wayland_window={wayland_session} scale={scale_factor:.2} dmabuf_disabled={dmabuf_val} ({dmabuf_reason}) skia_threads={skia_threads} vblank_timer={vblank_timer} smooth_scroll={smooth_scroll} cache_model={cache_model} gst_rank={gst_rank}"
             );
-            wv.load_uri("https://www.instagram.com/");
+            wv.load_uri(&linux_target_url);
         });
     }
 
@@ -927,6 +931,20 @@ struct UpdateSettingsResponse {
     requires_restart: bool,
 }
 
+/// Current settings for a freshly loaded page. The title bar value is what the
+/// window actually uses, because macOS applies a change only after a restart.
+#[tauri::command]
+fn get_settings(
+    window: tauri::WebviewWindow,
+    settings_state: tauri::State<'_, settings::SettingsState>,
+) -> settings::AppSettings {
+    let mut current = settings_state.get();
+    if let Ok(decorated) = window.is_decorated() {
+        current.borderless_titlebar = !decorated;
+    }
+    current
+}
+
 #[tauri::command]
 fn update_settings(
     app: AppHandle,
@@ -949,13 +967,10 @@ fn update_settings(
             requires_restart = true;
         }
     }
-    #[cfg(windows)]
     if prev.mute_app_audio != next.mute_app_audio {
-        let _ = audio::set_user_muted(next.mute_app_audio);
-    }
-    #[cfg(target_os = "linux")]
-    if prev.mute_app_audio != next.mute_app_audio {
-        set_linux_webview_muted(&window, next.mute_app_audio);
+        if let Some(engine) = app.try_state::<std::sync::Arc<audio::AudioEngine>>() {
+            engine.sync_live(&app, next.mute_app_audio);
+        }
     }
     let mut prev_ui = prev.clone();
     prev_ui.last_update_check_at = next.last_update_check_at;
@@ -975,6 +990,23 @@ fn update_settings(
 #[serde(rename_all = "camelCase")]
 struct WindowControlResponse {
     maximized: bool,
+}
+
+fn should_close_to_tray(app: &AppHandle) -> bool {
+    app.try_state::<settings::SettingsState>()
+        .map(|s| s.get().close_to_tray)
+        .unwrap_or(true)
+}
+
+fn quit_application_cleanly(app: &AppHandle) {
+    if let Some(win) = app.get_webview_window(INSTAGRAM_WINDOW_LABEL) {
+        let _ = win.eval("if (window.__onWindowHidden) window.__onWindowHidden();");
+    }
+    sync_audio_state(app, true);
+    if let Some(inst) = app.try_state::<single_instance::SingleInstance>() {
+        inst.release();
+    }
+    app.exit(0);
 }
 
 #[tauri::command]
@@ -1003,9 +1035,14 @@ fn window_control(
         }),
         "close" => {
             if window.label() == INSTAGRAM_WINDOW_LABEL {
-                let _ = window.eval("if (window.__onWindowHidden) window.__onWindowHidden();");
-                memory::set_webview_low_memory_mode(&window, true);
-                window.hide().map_err(|e| e.to_string())?;
+                if should_close_to_tray(window.app_handle()) {
+                    let _ = window.eval("if (window.__onWindowHidden) window.__onWindowHidden();");
+                    sync_audio_state(window.app_handle(), true);
+                    memory::set_webview_low_memory_mode(&window, true);
+                    window.hide().map_err(|e| e.to_string())?;
+                } else {
+                    quit_application_cleanly(window.app_handle());
+                }
             } else {
                 window.close().map_err(|e| e.to_string())?;
             }
@@ -1103,33 +1140,26 @@ async fn download_update(
 
 #[tauri::command]
 fn restart_app(app: AppHandle) {
+    if let Some(inst) = app.try_state::<single_instance::SingleInstance>() {
+        inst.release();
+    }
     app.restart();
 }
 
 #[tauri::command]
+fn quit_app(app: AppHandle) {
+    quit_application_cleanly(&app);
+}
+
+#[tauri::command]
 async fn get_audio_status(
-    settings_state: tauri::State<'_, settings::SettingsState>,
+    app: AppHandle,
+    audio_engine: tauri::State<'_, std::sync::Arc<audio::AudioEngine>>,
 ) -> Result<audio::AudioStatus, String> {
-    #[cfg(windows)]
-    {
-        let _ = settings_state;
-        tokio::task::spawn_blocking(audio::get_audio_status)
-            .await
-            .map_err(|e| e.to_string())
-    }
-    #[cfg(not(windows))]
-    {
-        let user_muted = settings_state.get().mute_app_audio;
-        Ok(audio::AudioStatus {
-            supported: false,
-            muted: user_muted,
-            user_muted,
-            hidden_muted: false,
-            volume: 1.0,
-            peak: 0.0,
-            active_sessions: 0,
-        })
-    }
+    let engine = audio_engine.inner().clone();
+    tokio::task::spawn_blocking(move || engine.status(&app))
+        .await
+        .map_err(|e| e.to_string())
 }
 
 #[tauri::command]
@@ -2732,6 +2762,7 @@ pub fn run() {
     tauri::Builder::default()
         .plugin(tauri_plugin_notification::init())
         .manage(notifications::MessageNotifications::default())
+        .manage(audio::AudioEngine::new())
         .manage(downloader::DownloaderProbeState::default())
         .manage(settings::SettingsState::default())
         .manage(updater::VerifiedUpdateState::default())
@@ -2758,20 +2789,82 @@ pub fn run() {
             adjust_zoom,
             update_settings,
             window_control,
+            get_settings,
             check_for_updates,
             download_update,
             restart_app,
+            quit_app,
             get_audio_status
         ])
         .setup(|app| {
+            let startup_deep_link =
+                deep_link::extract_deep_link_from_args(std::env::args().skip(1));
+            let lock_dir = app
+                .path()
+                .app_data_dir()
+                .unwrap_or_else(|_| std::env::temp_dir().join("ig-now"));
+            let handoff_handle = app.handle().clone();
+            match single_instance::SingleInstance::try_acquire(
+                &lock_dir,
+                startup_deep_link.as_deref(),
+                move |incoming_url| {
+                    let validated_url = match incoming_url {
+                        Some(raw) => match deep_link::parse_instagram_deep_link(&raw) {
+                            Some(canonical) => Some(canonical),
+                            None => return,
+                        },
+                        None => None,
+                    };
+                    let handle = handoff_handle.clone();
+                    let _ = handoff_handle.run_on_main_thread(move || {
+                        if let Some(url) = validated_url {
+                            let _ = open_instagram_deep_link(&handle, &url);
+                        } else if let Some(window) =
+                            handle.get_webview_window(INSTAGRAM_WINDOW_LABEL)
+                        {
+                            memory::set_webview_low_memory_mode(&window, false);
+                            sync_audio_state(&handle, false);
+                            let _ = window.unminimize();
+                            let _ = window.show();
+                            let _ = window.set_focus();
+                            let _ = window.eval(
+                                "if (window.__resumeIfNeeded) window.__resumeIfNeeded();",
+                            );
+                        } else if let Err(error) = launch_instagram_internal(&handle, false) {
+                            eprintln!("[IG-Now] Failed to launch Instagram on handoff: {error}");
+                        }
+                    });
+                },
+            ) {
+                single_instance::AcquireOutcome::Primary(guard) => {
+                    app.manage(guard);
+                }
+                single_instance::AcquireOutcome::HandedOff => {
+                    app.handle().exit(0);
+                    return Ok(());
+                }
+                single_instance::AcquireOutcome::Failed(err) => {
+                    eprintln!("[IG-Now] Single-instance lock unavailable ({err}); continuing");
+                }
+            }
+
+            #[cfg(windows)]
+            deep_link::register_windows_url_protocol();
+
             if let Err(error) = tray::setup_tray(app.handle()) {
                 eprintln!("[IG-Now] Tray setup failed: {error}");
             }
 
-            // Launch hidden to tray when started by the OS autostart feature.
-            let start_minimized = std::env::args().any(|arg| arg == "--minimized");
+            // Launch hidden to tray when started by the OS autostart feature,
+            // unless explicitly invoked with a deep-link URL.
+            let start_minimized = startup_deep_link.is_none()
+                && std::env::args().any(|arg| arg == "--minimized");
 
-            if let Err(error) = launch_instagram_internal(app.handle(), start_minimized) {
+            if let Err(error) = launch_instagram_with_url(
+                app.handle(),
+                start_minimized,
+                startup_deep_link.as_deref(),
+            ) {
                 eprintln!("[IG-Now] Failed to launch Instagram: {error}");
             }
 
@@ -2782,17 +2875,20 @@ pub fn run() {
         .on_window_event(|window, event| match event {
             tauri::WindowEvent::CloseRequested { api, .. } => {
                 if window.label() == INSTAGRAM_WINDOW_LABEL {
-                    // Minimal, deterministic close-to-tray: prevent the close
-                    // FIRST, pause via a plain eval (no callbacks/threads/COM —
-                    // those were observed to race with the OS close processing
-                    // and occasionally let the window be destroyed), then hide.
-                    // The watchdog's hidden-transition applies the full layered
-                    // pause within ~800 ms.
-                    api.prevent_close();
-                    if let Some(win) = window.get_webview_window(INSTAGRAM_WINDOW_LABEL) {
-                        let _ = win.eval("if (window.__onWindowHidden) window.__onWindowHidden();");
-                        memory::set_webview_low_memory_mode(&win, true);
-                        let _ = win.hide();
+                    if should_close_to_tray(window.app_handle()) {
+                        // Minimal, deterministic close-to-tray: prevent the close
+                        // FIRST, pause via a plain eval, silence WebView via AudioEngine, then hide.
+                        api.prevent_close();
+                        if let Some(win) = window.get_webview_window(INSTAGRAM_WINDOW_LABEL) {
+                            let _ =
+                                win.eval("if (window.__onWindowHidden) window.__onWindowHidden();");
+                            sync_audio_state(win.app_handle(), true);
+                            memory::set_webview_low_memory_mode(&win, true);
+                            let _ = win.hide();
+                        }
+                    } else {
+                        api.prevent_close();
+                        quit_application_cleanly(window.app_handle());
                     }
                 }
             }
@@ -2812,8 +2908,7 @@ pub fn run() {
                     && window.is_visible().unwrap_or(false)
                     && !window.is_minimized().unwrap_or(false)
                 {
-                    #[cfg(windows)]
-                    let _ = audio::ensure_foreground_audio_ready();
+                    sync_audio_state(window.app_handle(), false);
                     if let Some(win) = window.get_webview_window(INSTAGRAM_WINDOW_LABEL) {
                         memory::set_webview_low_memory_mode(&win, false);
                         #[cfg(target_os = "linux")]
@@ -2833,18 +2928,30 @@ pub fn run() {
         .expect("error while building IG-Now")
         .run(|app_handle, event| {
             #[cfg(target_os = "macos")]
-            if let tauri::RunEvent::Reopen {
-                has_visible_windows: false,
-                ..
-            } = event
-            {
-                if let Some(window) = app_handle.get_webview_window(INSTAGRAM_WINDOW_LABEL) {
-                    let _ = window.unminimize();
-                    let _ = window.show();
-                    let _ = window.set_focus();
-                } else if let Err(error) = launch_instagram_internal(app_handle, false) {
-                    eprintln!("[IG-Now] Failed to reopen Instagram window: {error}");
+            match event {
+                tauri::RunEvent::Reopen {
+                    has_visible_windows: false,
+                    ..
+                } => {
+                    if let Some(window) = app_handle.get_webview_window(INSTAGRAM_WINDOW_LABEL) {
+                        memory::set_webview_low_memory_mode(&window, false);
+                        sync_audio_state(app_handle, false);
+                        let _ = window.unminimize();
+                        let _ = window.show();
+                        let _ = window.set_focus();
+                        let _ = window.eval("if (window.__resumeIfNeeded) window.__resumeIfNeeded();");
+                    } else if let Err(error) = launch_instagram_internal(app_handle, false) {
+                        eprintln!("[IG-Now] Failed to reopen Instagram window: {error}");
+                    }
                 }
+                tauri::RunEvent::Opened { urls } => {
+                    for url in urls {
+                        if open_instagram_deep_link(app_handle, url.as_str()) {
+                            break;
+                        }
+                    }
+                }
+                _ => {}
             }
             #[cfg(not(target_os = "macos"))]
             let _ = (app_handle, event);

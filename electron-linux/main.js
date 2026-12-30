@@ -21,7 +21,7 @@ const { pathToFileURL } = require("node:url");
 const backend = require("./backend");
 const pkg = require("./package.json");
 
-const APP_VERSION = pkg.version || "2.5.7";
+const APP_VERSION = pkg.version || "2.5.8";
 const { frontendDir: FRONTEND_DIR, iconsDir: ICONS_DIR } = backend.resolveAssetDirs(
   __dirname,
   process.resourcesPath
@@ -55,6 +55,7 @@ const REMOTE_COMMANDS = new Set([
   "check_for_updates",
   "download_update",
   "restart_app",
+  "quit_app",
   "get_audio_status",
   "inspect_instagram_post",
   "download_post_selection",
@@ -69,6 +70,7 @@ const DOWNLOADER_COMMANDS = new Set([
   "open_external_url",
   "adjust_zoom",
   "window_control",
+  "quit_app",
 ]);
 
 const startedAtMs = Date.now();
@@ -205,10 +207,28 @@ function evalInInstagram(code) {
   instagramWin.webContents.executeJavaScript(code, false).catch(() => {});
 }
 
-async function openInstagramWindow() {
+function syncElectronAudio(opts = {}) {
+  if (!instagramWin || instagramWin.isDestroyed()) return;
+  const hidden =
+    typeof opts.hidden === "boolean"
+      ? opts.hidden
+      : !instagramWin.isVisible() || instagramWin.isMinimized();
+  hiddenMuted = hidden;
+  const manualMute = Boolean(cachedSettings?.muteAppAudio);
+  const audioState = backend.computeElectronAudioState(manualMute, hidden);
+  instagramWin.webContents.setAudioMuted(audioState.muted);
+  evalInInstagram(
+    `if (window.__ignowSyncAudioState) window.__ignowSyncAudioState(${JSON.stringify({
+      manualMute: audioState.manualMute,
+      muted: audioState.muted,
+    })});`
+  );
+}
+
+async function openInstagramWindow(initialUrl = null) {
   if (!instagramWin || instagramWin.isDestroyed()) {
     try {
-      const created = await createInstagramWindow(false);
+      const created = await createInstagramWindow(false, initialUrl);
       return created && !created.isDestroyed() ? created : null;
     } catch (err) {
       console.error("[IG-Now] Failed to create Instagram window:", err.message);
@@ -217,9 +237,9 @@ async function openInstagramWindow() {
   }
   const wasHidden = !instagramWin.isVisible() || instagramWin.isMinimized();
   if (instagramWin.isMinimized()) instagramWin.restore();
-  hiddenMuted = false;
   instagramWin.show();
   instagramWin.focus();
+  syncElectronAudio({ hidden: false });
   if (wasHidden && instagramWin.__ignowApplyInitialFit) {
     instagramWin.__ignowApplyInitialFit();
   }
@@ -238,15 +258,15 @@ function toggleShowHide() {
   const needsRestore = wasHidden || !instagramWin.isFocused();
   if (needsRestore) {
     if (instagramWin.isMinimized()) instagramWin.restore();
-    hiddenMuted = false;
     instagramWin.show();
     instagramWin.focus();
+    syncElectronAudio({ hidden: false });
     if (wasHidden && instagramWin.__ignowApplyInitialFit) {
       instagramWin.__ignowApplyInitialFit();
     }
     evalInInstagram("if (window.__resumeIfNeeded) window.__resumeIfNeeded();");
   } else {
-    hiddenMuted = true;
+    syncElectronAudio({ hidden: true });
     evalInInstagram("if (window.__onWindowHidden) window.__onWindowHidden();");
     instagramWin.hide();
   }
@@ -334,6 +354,17 @@ function buildTrayMenu() {
         { label: "Notifications", click: () => navigateInstagram("/notifications/") },
         { label: "My profile", click: () => navigateInstagram("/accounts/edit/") },
         { type: "separator" },
+        {
+          label: "Open Instagram URL...",
+          click: async () => {
+            try {
+              const win = await openInstagramWindow();
+              if (win && !win.isDestroyed()) {
+                evalInInstagram("if (window.__ignowOpenUrlDialog) window.__ignowOpenUrlDialog();");
+              }
+            } catch {}
+          },
+        },
         {
           label: "Refresh page",
           click: async () => {
@@ -524,6 +555,10 @@ function buildTrayMenu() {
         { label: "Downloader: Sidebar or video bar for MP4, M4A & captions", enabled: false },
         { label: "Seek & Reels: Drag line, -5s/+5s, or arrow keys", enabled: false },
         { label: "Navigate back: Sidebar Back, Alt+Left, or Esc", enabled: false },
+        { label: "Open Instagram URL: Ctrl+L", enabled: false },
+        { label: "Refresh page: F5 or Ctrl+R", enabled: false },
+        { label: "Settings: Ctrl+,", enabled: false },
+        { label: "Quit IG-Now: Ctrl+Q", enabled: false },
         { label: "External links: Right-click link to open in browser", enabled: false },
         { label: "Instagram actions: Click, double-click, and swipe stay native", enabled: false },
       ],
@@ -683,7 +718,28 @@ function scheduleChromeFit(win, initFrame, defaultW, defaultH, minW, minH, isBor
   return applyOnce;
 }
 
-async function createInstagramWindow(startMinimized = false) {
+async function resolveDeepLinkFromArgv(argv) {
+  if (!Array.isArray(argv)) return null;
+  for (const raw of argv) {
+    if (typeof raw !== "string") continue;
+    const trimmed = raw.trim();
+    if (!trimmed || trimmed.startsWith("-")) continue;
+    if (!/^ignow:\/\//i.test(trimmed) && !/^https:\/\/(?:(?:www|m)\.)?instagram\.com(?:\/|\?|#|$)/i.test(trimmed)) {
+      continue;
+    }
+    try {
+      const res = await backend.rpc("parse_deep_link_url", { raw: trimmed }, 10000);
+      if (res && typeof res.url === "string" && backend.isAllowedInstagramNavUrl(res.url)) {
+        return res.url;
+      }
+    } catch {
+      // Ignore invalid or transient deep-link parse errors.
+    }
+  }
+  return null;
+}
+
+async function createInstagramWindow(startMinimized = false, initialUrl = null) {
   if (instagramWin && !instagramWin.isDestroyed()) {
     if (!startMinimized) await openInstagramWindow();
     return instagramWin;
@@ -750,10 +806,10 @@ async function createInstagramWindow(startMinimized = false) {
     }
     if (!instagramWin || instagramWin.isDestroyed()) return;
     if (!instagramWin.isVisible()) {
-      hiddenMuted = false;
       instagramWin.show();
       instagramWin.focus();
     }
+    syncElectronAudio({ hidden: false });
     applyInitialFit();
     evalInInstagram("if (window.__ignowEnsureForegroundAudio) window.__ignowEnsureForegroundAudio();");
   };
@@ -794,6 +850,7 @@ async function createInstagramWindow(startMinimized = false) {
   instagramWin.webContents.on("did-finish-load", () => {
     if (instagramWin && !instagramWin.isDestroyed()) {
       applySavedZoom();
+      syncElectronAudio();
       if (instagramWin.isVisible() && !instagramWin.isMinimized()) {
         evalInInstagram("if (window.__ignowEnsureForegroundAudio) window.__ignowEnsureForegroundAudio();");
       }
@@ -802,20 +859,29 @@ async function createInstagramWindow(startMinimized = false) {
 
   instagramWin.on("close", (event) => {
     if (!isQuitting) {
-      event.preventDefault();
-      hiddenMuted = true;
-      evalInInstagram("if (window.__onWindowHidden) window.__onWindowHidden();");
-      instagramWin.hide();
+      if (cachedSettings?.closeToTray !== false) {
+        event.preventDefault();
+        syncElectronAudio({ hidden: true });
+        evalInInstagram("if (window.__onWindowHidden) window.__onWindowHidden();");
+        instagramWin.hide();
+      } else {
+        event.preventDefault();
+        isQuitting = true;
+        syncElectronAudio({ hidden: true });
+        evalInInstagram("if (window.__onWindowHidden) window.__onWindowHidden();");
+        backend.shutdown();
+        app.exit(0);
+      }
     }
   });
 
   instagramWin.on("minimize", () => {
-    hiddenMuted = true;
+    syncElectronAudio({ hidden: true });
     evalInInstagram("if (window.__onWindowHidden) window.__onWindowHidden();");
   });
 
   instagramWin.on("restore", () => {
-    hiddenMuted = false;
+    syncElectronAudio({ hidden: false });
     evalInInstagram(
       "if (window.__resumeIfNeeded) window.__resumeIfNeeded(); if (window.__ignowEnsureForegroundAudio) window.__ignowEnsureForegroundAudio();"
     );
@@ -823,7 +889,7 @@ async function createInstagramWindow(startMinimized = false) {
 
   instagramWin.on("focus", () => {
     if (instagramWin && !instagramWin.isDestroyed() && instagramWin.isVisible() && !instagramWin.isMinimized()) {
-      hiddenMuted = false;
+      syncElectronAudio({ hidden: false });
       evalInInstagram(
         "if (window.__resumeIfNeeded) window.__resumeIfNeeded(); if (window.__ignowEnsureForegroundAudio) window.__ignowEnsureForegroundAudio();"
       );
@@ -842,7 +908,11 @@ async function createInstagramWindow(startMinimized = false) {
     instagramWin = null;
   });
 
-  instagramWin.loadURL("https://www.instagram.com/");
+  const loadTarget =
+    typeof initialUrl === "string" && backend.isAllowedInstagramNavUrl(initialUrl)
+      ? initialUrl
+      : "https://www.instagram.com/";
+  instagramWin.loadURL(loadTarget);
   return instagramWin;
 }
 
@@ -1327,8 +1397,8 @@ async function handleIpcCommand(event, command, rawArgs = {}) {
         patch: args.patch || {},
       });
       cachedSettings = next;
-      if (prev.muteAppAudio !== next.muteAppAudio && instagramWin && !instagramWin.isDestroyed()) {
-        instagramWin.webContents.setAudioMuted(next.muteAppAudio);
+      if (prev.muteAppAudio !== next.muteAppAudio) {
+        syncElectronAudio();
       }
       const requiresRestart = next.borderlessTitlebar !== launchBorderless;
       const live = backend.livePageSettings(next, launchBorderless);
@@ -1360,9 +1430,17 @@ async function handleIpcCommand(event, command, rawArgs = {}) {
         return { maximized: win.isMaximized() };
       } else if (act === "close") {
         if (fromIg) {
-          hiddenMuted = true;
-          evalInInstagram("if (window.__onWindowHidden) window.__onWindowHidden();");
-          win.hide();
+          if (cachedSettings?.closeToTray !== false) {
+            syncElectronAudio({ hidden: true });
+            evalInInstagram("if (window.__onWindowHidden) window.__onWindowHidden();");
+            win.hide();
+          } else {
+            isQuitting = true;
+            syncElectronAudio({ hidden: true });
+            evalInInstagram("if (window.__onWindowHidden) window.__onWindowHidden();");
+            backend.shutdown();
+            app.exit(0);
+          }
         } else {
           win.close();
         }
@@ -1414,6 +1492,12 @@ async function handleIpcCommand(event, command, rawArgs = {}) {
     case "restart_app":
       isQuitting = true;
       app.relaunch(backend.buildRelaunchOptions(process.env, process.argv));
+      backend.shutdown();
+      app.exit(0);
+      return null;
+    case "quit_app":
+      isQuitting = true;
+      syncElectronAudio({ hidden: true });
       backend.shutdown();
       app.exit(0);
       return null;
@@ -1497,7 +1581,21 @@ if (!app.requestSingleInstanceLock()) {
   app.setName("IG-Now");
 
   app.on("second-instance", (_event, argv) => {
-    if (!argv.includes("--minimized")) openInstagramWindow().catch(() => {});
+    resolveDeepLinkFromArgv(argv)
+      .then(async (deepUrl) => {
+        if (deepUrl) {
+          const existed = Boolean(instagramWin && !instagramWin.isDestroyed());
+          const win = await openInstagramWindow(deepUrl);
+          if (existed && win && !win.isDestroyed()) {
+            win.loadURL(deepUrl).catch(() => {});
+          }
+          return;
+        }
+        if (!argv.includes("--minimized")) {
+          await openInstagramWindow();
+        }
+      })
+      .catch(() => {});
   });
 
   app.on("before-quit", () => {
@@ -1548,6 +1646,9 @@ function scheduleAutoUpdateCheck() {
 
   app.whenReady().then(async () => {
     Menu.setApplicationMenu(null);
+    try {
+      app.setAsDefaultProtocolClient("ignow");
+    } catch {}
     const configDir = app.getPath("userData");
     try {
       const [zoom, settings] = await Promise.all([
@@ -1560,6 +1661,7 @@ function scheduleAutoUpdateCheck() {
       console.error("[IG-Now] Failed to load initial config from Rust backend:", err.message);
       cachedSettings = {
         borderlessTitlebar: true,
+        closeToTray: true,
         showImageDownloadButton: true,
         showSidebarFollowingButton: true,
         muteReelsByDefault: false,
@@ -1573,8 +1675,9 @@ function scheduleAutoUpdateCheck() {
     preconnectInstagramSession();
     registerIpcHandlers();
     setupTray();
-    const startMinimized = process.argv.includes("--minimized");
-    await createInstagramWindow(startMinimized);
+    const initialDeepUrl = await resolveDeepLinkFromArgv(process.argv.slice(1));
+    const startMinimized = !initialDeepUrl && process.argv.includes("--minimized");
+    await createInstagramWindow(startMinimized, initialDeepUrl);
     scheduleAutoUpdateCheck();
   });
 }

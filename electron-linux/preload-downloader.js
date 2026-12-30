@@ -11,6 +11,7 @@ const ALLOWED_COMMANDS = new Set([
   "open_external_url",
   "adjust_zoom",
   "window_control",
+  "quit_app",
 ]);
 
 async function invoke(command, args = {}) {

@@ -11,6 +11,7 @@ pub const SETTINGS_FILE_NAME: &str = "settings.json";
 #[serde(rename_all = "camelCase", default)]
 pub struct AppSettings {
     pub borderless_titlebar: bool,
+    pub close_to_tray: bool,
     pub show_image_download_button: bool,
     pub show_sidebar_following_button: bool,
     pub mute_reels_by_default: bool,
@@ -24,6 +25,7 @@ impl Default for AppSettings {
     fn default() -> Self {
         Self {
             borderless_titlebar: true,
+            close_to_tray: true,
             show_image_download_button: true,
             show_sidebar_following_button: true,
             mute_reels_by_default: false,
@@ -39,6 +41,7 @@ impl Default for AppSettings {
 #[serde(rename_all = "camelCase", default)]
 pub struct SettingsPatch {
     pub borderless_titlebar: Option<bool>,
+    pub close_to_tray: Option<bool>,
     pub show_image_download_button: Option<bool>,
     pub show_sidebar_following_button: Option<bool>,
     pub mute_reels_by_default: Option<bool>,
@@ -64,6 +67,9 @@ pub fn sanitize_settings(mut settings: AppSettings) -> AppSettings {
 pub fn apply_patch(mut current: AppSettings, patch: SettingsPatch) -> AppSettings {
     if let Some(v) = patch.borderless_titlebar {
         current.borderless_titlebar = v;
+    }
+    if let Some(v) = patch.close_to_tray {
+        current.close_to_tray = v;
     }
     if let Some(v) = patch.show_image_download_button {
         current.show_image_download_button = v;
@@ -159,6 +165,7 @@ mod tests {
     fn defaults_and_partial_patch_preserve_other_fields() {
         let base = AppSettings::default();
         assert!(base.borderless_titlebar);
+        assert!(base.close_to_tray);
         assert!(base.show_image_download_button);
         assert!(base.show_sidebar_following_button);
         assert!(!base.mute_reels_by_default);
@@ -195,6 +202,7 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
         let original = AppSettings {
             borderless_titlebar: true,
+            close_to_tray: false,
             show_image_download_button: false,
             show_sidebar_following_button: true,
             mute_reels_by_default: true,
@@ -207,6 +215,12 @@ mod tests {
         let loaded = load_settings(&dir);
         assert_eq!(loaded, original);
         assert!(settings_init_js(&loaded).contains("\"borderlessTitlebar\":true"));
+        assert!(settings_init_js(&loaded).contains("\"closeToTray\":false"));
+        // Legacy settings.json missing closeToTray must default to true.
+        fs::write(dir.join(SETTINGS_FILE_NAME), r#"{"appearance":"amoled"}"#).unwrap();
+        let legacy = load_settings(&dir);
+        assert!(legacy.close_to_tray);
+        assert_eq!(legacy.appearance, "amoled");
         let _ = fs::remove_dir_all(&dir);
     }
 

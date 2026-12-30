@@ -22,9 +22,11 @@
     "allow-adjust-zoom",
     "allow-update-settings",
     "allow-window-control",
+    "allow-get-settings",
     "allow-check-for-updates",
     "allow-download-update",
     "allow-restart-app",
+    "allow-quit-app",
     "allow-get-audio-status",
     "allow-inspect-instagram-post",
     "allow-download-post-selection"

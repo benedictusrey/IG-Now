@@ -6,9 +6,9 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: 'Release tag (e.g. v2.5.7)'
+        description: 'Release tag (e.g. v2.5.8)'
         required: true
-        default: 'v2.5.7'
+        default: 'v2.5.8'
         type: string
       platforms:
         description: 'Target platforms to build in CI'

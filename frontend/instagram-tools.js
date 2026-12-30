@@ -12,6 +12,7 @@
   const mediaCacheMap = new Map();
   const DEFAULT_SETTINGS = {
     borderlessTitlebar: true,
+    closeToTray: true,
     showImageDownloadButton: true,
     showSidebarFollowingButton: true,
     muteReelsByDefault: false,
@@ -29,17 +30,21 @@
     toast: null,
     viewer: null,
     settingsModal: null,
+    openUrlModal: null,
     noteClipModal: null,
     settings: initialSettings,
     userAudioPreference: initialSettings.muteReelsByDefault ? "muted" : "auto",
     activeVideo: null,
-    videoAudioUnlocked: false,
+    videoAudioUnlocked: !initialSettings.muteReelsByDefault,
     // True while IG-Now itself is assigning `video.muted` — the volumechange
     // guard must not fight our own assignments (they fire synchronously).
     volumeGuardSuppressed: false,
     // True while IG-Now itself is clicking Instagram's native mute toggle —
     // prevents neighbor video volumechange events from flipping global pref.
     autoNativeSyncActive: false,
+    // Driven by native AudioEngine (`window.__ignowSyncAudioState`): true when
+    // either manual app mute or hidden-window silence is active.
+    engineAudioMuted: Boolean(initialSettings.muteAppAudio),
     navHistory: [window.location.href],
     navIndex: 0,
     mediaCache: mediaCacheMap,
@@ -2068,12 +2073,10 @@
   }
 
   // Mute changes made by IG-Now itself must not be "corrected" by our own
-  // volumechange guard: the `muted` setter fires `volumechange` SYNCHRONOUSLY,
-  // so a direct `video.muted = ...` assignment inside a control action is
-  // observed by the guard BEFORE the surrounding bookkeeping runs — the guard
-  // then immediately reverted the user's mute click (observed in v2.1.0: the
-  // reel kept playing sound after pressing mute). Setting through this helper
-  // suppresses the guard for exactly that one assignment.
+  // volumechange guard. This flag only covers listeners that run during the
+  // assignment: browsers queue `volumechange` as a task, so it usually arrives
+  // after the flag is reset. The guard must therefore also check
+  // `shouldKeepVideoMuted` before it unmutes anything.
   function setVideoMuted(video, muted) {
     state.volumeGuardSuppressed = true;
     try {
@@ -2116,9 +2119,10 @@
     return Boolean(
       state.viewer
       || state.settingsModal
+      || state.openUrlModal
       || state.noteClipModal
       || isAboutOverlayOpen()
-      || elementFromTarget(target)?.closest?.(".ignow-media-viewer, .ignow-note-clip-modal, .ignow-settings-modal, #__ignow_about, #ignow-titlebar-overlay")
+      || elementFromTarget(target)?.closest?.(".ignow-media-viewer, .ignow-note-clip-modal, .ignow-settings-modal, .ignow-open-url-modal, #__ignow_about, #ignow-titlebar-overlay")
     );
   }
 
@@ -2631,11 +2635,32 @@
     return !document.hidden && (typeof document.hasFocus !== "function" || document.hasFocus());
   }
 
+  // Instagram localizes its mute button label, so a label match alone misses
+  // every non-English UI. A small icon-only button on top of a video counts as a
+  // candidate; it only matters if that same video's mute state then changes.
+  function videoUnderIconButton(button) {
+    if (button.matches("[class*='ignow-']") || button.closest(".ignow-video-controls, .ignow-media-viewer, .ignow-settings-modal, .ignow-open-url-modal, .ignow-note-clip-modal, #ignow-titlebar-overlay, #__ignow_about")) return null;
+    if (button.textContent.trim() && !button.querySelector("svg")) return null;
+    const r = button.getBoundingClientRect();
+    if (r.width <= 0 || r.height <= 0 || r.width > 72 || r.height > 72) return null;
+    const x = r.left + r.width / 2;
+    const y = r.top + r.height / 2;
+    return Array.from(document.querySelectorAll("video")).find(v => {
+      const vr = v.getBoundingClientRect();
+      return !v.paused && x >= vr.left && x <= vr.right && y >= vr.top && y <= vr.bottom;
+    }) || null;
+  }
+
   function markNativeAudioInteraction(event) {
     if (state.autoNativeSyncActive) return false;
     const targetEl = elementFromTarget(event.target);
     const nativeAudioBtn = targetEl?.closest?.("button, [role='button']");
-    if (!nativeAudioBtn || !isNativeAudioButton(nativeAudioBtn)) return false;
+    if (!nativeAudioBtn) return false;
+    if (!isNativeAudioButton(nativeAudioBtn)) {
+      const video = videoUnderIconButton(nativeAudioBtn);
+      if (video) video.dataset.ignowNativeToggleAt = String(Date.now());
+      return Boolean(video);
+    }
     const scope = nativeAudioBtn.closest("[data-ignow-media-stage], article, [role='dialog'], main") || document;
     const now = String(Date.now());
     scope.querySelectorAll("video").forEach(v => {
@@ -2704,6 +2729,7 @@
     if (video.dataset.ignowSourceUrl && video.dataset.ignowSourceUrl !== currentUrl) {
       video.dataset.ignowMutedByIgnow = "";
       video.dataset.ignowAudioUserActivated = "";
+      video.dataset.ignowAutoUnmuted = "";
       video.dataset.ignowAudioProfile = "";
     }
     video.dataset.ignowSourceUrl = currentUrl;
@@ -2797,7 +2823,11 @@
       if (userExplicit) {
         cancelPendingNativeMuteSync();
         markAudioUserControlled(video);
+        video.dataset.ignowAutoUnmuted = "";
         state.userAudioPreference = desiredMuted ? "muted" : "unmuted";
+        if (!isSearchCardVideo(video) && !state.settings?.muteAppAudio) {
+          persistDefaultMutePreference(desiredMuted);
+        }
       } else if (!desiredMuted && state.userAudioPreference !== "muted") {
         video.dataset.ignowAudioUserActivated = "";
       }
@@ -2822,7 +2852,7 @@
   }
 
   function shouldKeepVideoMuted(video) {
-    if (state.settings?.muteAppAudio) return true;
+    if (state.engineAudioMuted || state.settings?.muteAppAudio) return true;
     if (state.userAudioPreference === "muted") return true;
     if (state.settings?.muteReelsByDefault && state.userAudioPreference !== "unmuted") return true;
     if (video?.dataset?.ignowAudioUserActivated === "1" && video?.dataset?.ignowMutedByIgnow === "1") return true;
@@ -2838,6 +2868,9 @@
         return;
       }
       setMediaMuteSynced(video, false, false);
+      if (!isSearchCardVideo(video)) {
+        video.dataset.ignowAutoUnmuted = "1";
+      }
     } catch (error) {
       console.warn("IG-Now could not enable video audio after the user gesture:", error);
     }
@@ -5351,6 +5384,7 @@
     if (typeof closeMenu === "function") closeMenu(false);
     if (typeof closeViewer === "function") closeViewer();
     if (typeof closeSettingsModal === "function") closeSettingsModal();
+    if (typeof closeOpenUrlModal === "function") closeOpenUrlModal();
     if (typeof closeNoteClipModal === "function") closeNoteClipModal();
     const aboutEl = document.getElementById("__ignow_about");
     if (aboutEl) {
@@ -5823,14 +5857,23 @@
       };
       const maxBtn = makeBtn("toggle_maximize", "maximize", "Maximize window");
       maxBtn.dataset.maximized = "false";
+      const closeLabel = state.settings.closeToTray === false ? "Close IG-Now" : "Hide to tray";
       controls.append(
         makeBtn("minimize", "minimize", "Minimize"),
         maxBtn,
-        makeBtn("close", "close", "Hide to tray", "ignow-titlebar-btn--close")
+        makeBtn("close", "close", closeLabel, "ignow-titlebar-btn--close")
       );
       bar.append(drag, controls);
       document.body.appendChild(bar);
       queryTitlebarMaximizeState(bar);
+    }
+    if (bar) {
+      const closeBtn = bar.querySelector(".ignow-titlebar-btn--close");
+      if (closeBtn) {
+        const closeLabel = state.settings.closeToTray === false ? "Close IG-Now" : "Hide to tray";
+        closeBtn.setAttribute("aria-label", closeLabel);
+        closeBtn.title = closeLabel;
+      }
     }
     if (!titlebarResizeHooked) {
       titlebarResizeHooked = true;
@@ -5898,18 +5941,25 @@
       }
     }
     if (typeof patch.muteAppAudio === "boolean") {
+      state.engineAudioMuted = patch.muteAppAudio;
       if (patch.muteAppAudio) {
-        document.querySelectorAll("video").forEach(v => {
+        document.querySelectorAll("video, audio").forEach(v => {
           if (!v.muted) {
             mutedByThisPatch.push({ v, prevMutedByIgnow: v.dataset.ignowMutedByIgnow || "" });
+            v.dataset.ignowEngineMuted = "1";
             setVideoMuted(v, true);
           }
         });
-      } else if (!state.settings.muteReelsByDefault && state.userAudioPreference !== "muted") {
-        document.querySelectorAll("video").forEach(v => {
-          if (!v.paused && isWindowForeground() && v.muted && v.dataset.ignowMutedByIgnow !== "1") {
+      } else {
+        document.querySelectorAll("video, audio").forEach(v => {
+          const engineMuted = v.dataset.ignowEngineMuted === "1";
+          if (engineMuted) delete v.dataset.ignowEngineMuted;
+          if (!state.settings.muteReelsByDefault && state.userAudioPreference !== "muted"
+            && isWindowForeground() && v.muted && v.dataset.ignowMutedByIgnow !== "1"
+            && (!v.paused || engineMuted)) {
             unmutedByThisPatch.push({ v, prevMutedByIgnow: v.dataset.ignowMutedByIgnow || "" });
-            setMediaMuteSynced(v, false, false);
+            if (v instanceof HTMLVideoElement) setMediaMuteSynced(v, false, false);
+            else setVideoMuted(v, false);
           }
         });
       }
@@ -5947,6 +5997,9 @@
       if (typeof patch.muteReelsByDefault === "boolean") {
         state.userAudioPreference = prevAudioPref;
       }
+      if (typeof patch.muteAppAudio === "boolean") {
+        state.engineAudioMuted = Boolean(prevKeys.muteAppAudio);
+      }
       if (mutedByThisPatch.length || unmutedByThisPatch.length) {
         cancelPendingNativeMuteSync();
       }
@@ -5969,6 +6022,35 @@
       applySettingsClasses();
       throw err;
     }
+  }
+
+  let defaultMutePersistSeq = 0;
+
+  function persistDefaultMutePreference(desiredMuted) {
+    const nextMuted = Boolean(desiredMuted);
+    if (Boolean(state.settings.muteReelsByDefault) === nextMuted) return;
+    state.settings.muteReelsByDefault = nextMuted;
+    const seq = ++defaultMutePersistSeq;
+    const optEl = document.getElementById("ignow-opt-muteReelsByDefault");
+    if (optEl && "checked" in optEl) optEl.checked = nextMuted;
+    const invoke = getInvoke();
+    if (!invoke) return;
+    const run = async () => {
+      try {
+        const res = await invoke("update_settings", { patch: { muteReelsByDefault: nextMuted } });
+        if (seq === defaultMutePersistSeq && res?.settings && typeof res.settings === "object") {
+          state.settings = { ...DEFAULT_SETTINGS, ...res.settings };
+          const liveOpt = document.getElementById("ignow-opt-muteReelsByDefault");
+          if (liveOpt && "checked" in liveOpt) {
+            liveOpt.checked = Boolean(state.settings.muteReelsByDefault);
+          }
+        }
+      } catch {
+        // Non-fatal: keep in-memory preference without fighting playback.
+      }
+    };
+    const next = settingsSaveQueue.then(run, run);
+    settingsSaveQueue = next.catch(() => {});
   }
 
   function saveSettingsPatch(patch) {
@@ -6118,13 +6200,14 @@
 
     const generalSec = makeSection("general");
     addToggleRow(generalSec, "borderlessTitlebar", "Borderless title bar", "Hide OS title bar and overlay compact window controls.");
+    addToggleRow(generalSec, "closeToTray", "Keep running in background", "Minimize to the system tray on close (Alt+F4 / X). Turn off to quit IG-Now completely when closed.");
     addToggleRow(generalSec, "showImageDownloadButton", "Show corner download button", "Show the floating button on photos. Right-click stays available.");
     addToggleRow(generalSec, "showSidebarFollowingButton", "Show Following in sidebar", "Place a Following shortcut button right above Home.");
     generalSec.querySelector(".ignow-settings-row:last-of-type")?.classList.add("ignow-settings-row--last");
     generalSec.appendChild(restartRow);
 
     const audioSec = makeSection("audio");
-    addToggleRow(audioSec, "muteReelsByDefault", "Start videos muted", "Keep Reels and feed videos muted until you unmute them.");
+    addToggleRow(audioSec, "muteReelsByDefault", "Start videos muted", "Off by default so videos start unmuted. Automatically saved whenever you mute or unmute a video.");
     addToggleRow(audioSec, "muteAppAudio", "Mute IG-Now audio", "Mute IG-Now's own OS audio session so no video can leak sound.");
     audioSec.querySelector(".ignow-settings-row:last-of-type")?.classList.add("ignow-settings-row--before-card");
 
@@ -6497,8 +6580,11 @@
         activeBorderless = next.borderlessTitlebar;
       }
       if (state.settings.muteAppAudio) {
-        document.querySelectorAll("video").forEach(v => {
-          if (!v.muted) setVideoMuted(v, true);
+        document.querySelectorAll("video, audio").forEach(v => {
+          if (!v.muted) {
+            v.dataset.ignowEngineMuted = "1";
+            setVideoMuted(v, true);
+          }
         });
       }
       if (state.settings.muteReelsByDefault && state.userAudioPreference === "auto") {
@@ -6509,7 +6595,402 @@
       applySettingsClasses();
     }
   };
+
+  // Tauri injects the settings captured when the window was created, so every
+  // full page load starts from launch-time values. Fetch the current ones.
+  // (Electron already injects live settings.)
+  async function refreshSettingsFromHost() {
+    const invoke = getInvoke();
+    if (!invoke || window.__IGNOW_ELECTRON__) return;
+    try {
+      const live = await invoke("get_settings");
+      // A mute choice made while this was in flight is newer than the reply.
+      if (!live || typeof live !== "object" || defaultMutePersistSeq > 0) return;
+      window.__ignowApplySettings(live);
+      window.__ignowSyncTitlebar?.();
+      document.querySelectorAll("video").forEach(v => {
+        if (!v.muted && shouldKeepVideoMuted(v)) setVideoMuted(v, true);
+      });
+    } catch {
+      // Pages outside instagram.com have no IPC access; keep injected settings.
+    }
+  }
+
+  window.__ignowSyncAudioState = function (payload) {
+    if (!payload || typeof payload !== "object") return;
+    if (typeof payload.manualMute === "boolean") {
+      state.settings.muteAppAudio = payload.manualMute;
+    }
+    const shouldMute = Boolean(payload.muted || state.settings.muteAppAudio);
+    state.engineAudioMuted = shouldMute;
+    const prevSuppressed = state.volumeGuardSuppressed;
+    state.volumeGuardSuppressed = true;
+    try {
+      document.querySelectorAll("video, audio").forEach(el => {
+        if (shouldMute) {
+          if (!el.muted) {
+            el.dataset.ignowEngineMuted = "1";
+            el.muted = true;
+          }
+        } else if (el.dataset.ignowEngineMuted === "1") {
+          delete el.dataset.ignowEngineMuted;
+          if (!state.settings.muteAppAudio) {
+            el.muted = false;
+          }
+        }
+      });
+    } finally {
+      state.volumeGuardSuppressed = prevSuppressed;
+    }
+  };
+  const IG_SHORTHAND_HOSTS = new Set(["reel", "reels", "p", "tv", "stories", "explore", "direct"]);
+  const IG_ALLOWED_HOSTS = new Set(["instagram.com", "www.instagram.com", "m.instagram.com"]);
+
+  function isForbiddenInstagramPath(pathname) {
+    const p = String(pathname || "/");
+    if (p.startsWith("//")) return true;
+    const lower = p.toLowerCase();
+    return lower === "/linkshim"
+      || lower.startsWith("/linkshim/")
+      || lower === "/l.php"
+      || lower.startsWith("/l.php/");
+  }
+
+  function parseInstagramOpenUrl(raw) {
+    const trimmed = String(raw || "").trim();
+    if (!trimmed || trimmed.length > 2048) return null;
+    if (/[\s\u0000-\u001f\u007f\\]/.test(trimmed) || /%(?:5c|00|0a|0d)/i.test(trimmed)) return null;
+
+    const normalizeHttps = candidate => {
+      if (!candidate || candidate.length > 2048) return null;
+      if (/[\s\u0000-\u001f\u007f\\]/.test(candidate) || /%(?:5c|00|0a|0d)/i.test(candidate)) return null;
+      try {
+        const parsed = new URL(candidate);
+        if (parsed.protocol !== "https:") return null;
+        if (parsed.username || parsed.password || parsed.port) return null;
+        const host = parsed.hostname.toLowerCase();
+        if (!IG_ALLOWED_HOSTS.has(host)) return null;
+        const path = parsed.pathname && parsed.pathname.startsWith("/") ? parsed.pathname : "/";
+        if (path.includes("\\") || /%(?:5c|00|0a|0d)/i.test(path) || isForbiddenInstagramPath(path)) {
+          return null;
+        }
+        return `https://www.instagram.com${path}${parsed.search}${parsed.hash}`;
+      } catch {
+        return null;
+      }
+    };
+
+    if (/^ignow:\/\//i.test(trimmed)) {
+      try {
+        const parsed = new URL(trimmed);
+        if (parsed.username || parsed.password || parsed.port) return null;
+        const host = parsed.hostname.toLowerCase();
+        if (host === "open") {
+          const inner = parsed.searchParams.get("url") || "";
+          return inner && !/^ignow:\/\//i.test(inner.trim()) ? normalizeHttps(inner.trim()) : null;
+        }
+        if (IG_ALLOWED_HOSTS.has(host)) {
+          return normalizeHttps(`https://www.instagram.com${parsed.pathname || "/"}${parsed.search}${parsed.hash}`);
+        }
+        if (IG_SHORTHAND_HOSTS.has(host)) {
+          const tail = parsed.pathname && parsed.pathname !== "/" ? parsed.pathname : "/";
+          return normalizeHttps(`https://www.instagram.com/${host}${tail}${parsed.search}${parsed.hash}`);
+        }
+        return null;
+      } catch {
+        return null;
+      }
+    }
+
+    if (/^https:\/\//i.test(trimmed)) return normalizeHttps(trimmed);
+    if (/^(?:(?:www|m)\.)?instagram\.com(?:\/|\?|#|$)/i.test(trimmed)) {
+      return normalizeHttps(`https://${trimmed}`);
+    }
+    return null;
+  }
+
+  function navigateToInstagramUrl(url) {
+    if (typeof window.__ignowNavigateForTest === "function") {
+      window.__ignowNavigateForTest(url);
+      return;
+    }
+    window.location.assign(url);
+  }
+
+  function ensureOpenUrlStyle() {
+    if (document.getElementById("ignow-open-url-style")) return;
+    const style = document.createElement("style");
+    style.id = "ignow-open-url-style";
+    style.textContent = `
+      .ignow-open-url-modal {
+        position: fixed;
+        inset: 0;
+        z-index: 2147483646;
+        display: flex;
+        align-items: center;
+        justify-content: center;
+        padding: 20px;
+        background: rgba(10, 9, 12, 0.72);
+        backdrop-filter: blur(8px);
+        -webkit-backdrop-filter: blur(8px);
+        font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
+      }
+      .ignow-open-url-panel {
+        width: min(520px, 94vw);
+        background: var(--st-bg, #141216);
+        color: var(--st-text, #f4f1f2);
+        border: 1px solid var(--st-border, rgba(255, 255, 255, 0.12));
+        border-radius: 16px;
+        box-shadow: 0 24px 72px rgba(0, 0, 0, 0.62);
+        padding: 20px 22px 18px;
+      }
+      .ignow-open-url-head {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 12px;
+        margin-bottom: 12px;
+      }
+      .ignow-open-url-title {
+        margin: 0;
+        font-size: 16px;
+        font-weight: 700;
+        letter-spacing: -0.01em;
+      }
+      .ignow-open-url-close {
+        width: 30px;
+        height: 30px;
+        border: 0;
+        border-radius: 8px;
+        background: rgba(255, 255, 255, 0.08);
+        color: #f4f1f2;
+        font-size: 18px;
+        cursor: pointer;
+      }
+      .ignow-open-url-close:hover { background: rgba(255, 255, 255, 0.16); }
+      .ignow-open-url-close:focus-visible,
+      .ignow-open-url-input:focus-visible,
+      .ignow-open-url-submit:focus-visible,
+      .ignow-open-url-cancel:focus-visible {
+        outline: 2px solid #e1306c;
+        outline-offset: 2px;
+      }
+      .ignow-open-url-hint {
+        margin: 0 0 12px;
+        font-size: 12.5px;
+        color: #a69ea2;
+        line-height: 1.45;
+      }
+      .ignow-open-url-input {
+        width: 100%;
+        box-sizing: border-box;
+        height: 40px;
+        padding: 0 12px;
+        border-radius: 10px;
+        border: 1px solid rgba(255, 255, 255, 0.16);
+        background: #1c1920;
+        color: #f4f1f2;
+        font-size: 13.5px;
+      }
+      .ignow-open-url-error {
+        min-height: 18px;
+        margin: 8px 0 12px;
+        font-size: 12px;
+        color: #ff6b8b;
+      }
+      .ignow-open-url-actions {
+        display: flex;
+        justify-content: flex-end;
+        gap: 8px;
+      }
+      .ignow-open-url-cancel,
+      .ignow-open-url-submit {
+        height: 34px;
+        padding: 0 14px;
+        border-radius: 9px;
+        font-size: 13px;
+        font-weight: 600;
+        cursor: pointer;
+      }
+      .ignow-open-url-cancel {
+        border: 1px solid rgba(255, 255, 255, 0.14);
+        background: transparent;
+        color: #d6cfd2;
+      }
+      .ignow-open-url-cancel:hover { background: rgba(255, 255, 255, 0.08); }
+      .ignow-open-url-submit {
+        border: 0;
+        background: var(--st-accent, #c91f5c);
+        color: #fff;
+      }
+      .ignow-open-url-submit:hover { background: #b11a50; }
+      @media (prefers-reduced-motion: reduce) {
+        .ignow-open-url-modal,
+        .ignow-open-url-panel { transition: none !important; animation: none !important; }
+      }
+    `;
+    (document.head || document.documentElement).appendChild(style);
+  }
+
+  function closeOpenUrlModal() {
+    if (!state.openUrlModal) return;
+    const { overlay, onKeyDown, prevFocus } = state.openUrlModal;
+    state.openUrlModal = null;
+    if (onKeyDown) window.removeEventListener("keydown", onKeyDown, true);
+    if (overlay && overlay.isConnected) overlay.remove();
+    if (prevFocus && typeof prevFocus.focus === "function" && prevFocus.isConnected) {
+      try { prevFocus.focus({ preventScroll: true }); } catch {}
+    }
+  }
+
+  function openUrlModal() {
+    if (state.openUrlModal) {
+      const existingInput = state.openUrlModal.overlay?.querySelector(".ignow-open-url-input");
+      if (existingInput) {
+        existingInput.focus();
+        existingInput.select();
+      }
+      return;
+    }
+    closeMenu(false);
+    closeViewer();
+    closeNoteClipModal();
+    closeSettingsModal();
+    const aboutEl = document.getElementById("__ignow_about");
+    if (aboutEl) {
+      if (typeof aboutEl.__ignowClose === "function") aboutEl.__ignowClose();
+      else aboutEl.remove();
+    }
+    ensureOpenUrlStyle();
+
+    const prevFocus = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+    const overlay = document.createElement("div");
+    overlay.className = "ignow-open-url-modal";
+    overlay.setAttribute("role", "dialog");
+    overlay.setAttribute("aria-modal", "true");
+    overlay.setAttribute("aria-labelledby", "ignow-open-url-title");
+
+    const panel = document.createElement("div");
+    panel.className = "ignow-open-url-panel";
+
+    const head = document.createElement("div");
+    head.className = "ignow-open-url-head";
+    const title = document.createElement("h2");
+    title.id = "ignow-open-url-title";
+    title.className = "ignow-open-url-title";
+    title.textContent = "Open Instagram URL";
+    const closeBtn = document.createElement("button");
+    closeBtn.type = "button";
+    closeBtn.className = "ignow-open-url-close";
+    closeBtn.setAttribute("aria-label", "Close Open Instagram URL dialog");
+    closeBtn.textContent = "×";
+    closeBtn.addEventListener("click", closeOpenUrlModal);
+    head.append(title, closeBtn);
+
+    const hint = document.createElement("p");
+    hint.className = "ignow-open-url-hint";
+    hint.textContent = `Paste an instagram.com or ignow:// link (${modKeyLabel()}+L).`;
+
+    const form = document.createElement("form");
+    form.noValidate = true;
+    const input = document.createElement("input");
+    input.type = "url";
+    input.className = "ignow-open-url-input";
+    input.placeholder = "https://www.instagram.com/reel/...";
+    input.autocomplete = "off";
+    input.spellcheck = false;
+    input.setAttribute("aria-label", "Instagram URL");
+
+    const errEl = document.createElement("div");
+    errEl.id = "ignow-open-url-error";
+    errEl.className = "ignow-open-url-error";
+    errEl.setAttribute("role", "alert");
+    input.setAttribute("aria-describedby", errEl.id);
+
+    const actions = document.createElement("div");
+    actions.className = "ignow-open-url-actions";
+    const cancelBtn = document.createElement("button");
+    cancelBtn.type = "button";
+    cancelBtn.className = "ignow-open-url-cancel";
+    cancelBtn.textContent = "Cancel";
+    cancelBtn.addEventListener("click", closeOpenUrlModal);
+    const submitBtn = document.createElement("button");
+    submitBtn.type = "submit";
+    submitBtn.className = "ignow-open-url-submit";
+    submitBtn.textContent = "Open";
+    actions.append(cancelBtn, submitBtn);
+
+    form.append(input, errEl, actions);
+    form.addEventListener("submit", event => {
+      event.preventDefault();
+      const canonical = parseInstagramOpenUrl(input.value);
+      if (!canonical) {
+        errEl.textContent = "Enter a valid instagram.com or ignow:// link.";
+        input.setAttribute("aria-invalid", "true");
+        input.focus();
+        return;
+      }
+      input.removeAttribute("aria-invalid");
+      closeOpenUrlModal();
+      navigateToInstagramUrl(canonical);
+    });
+    input.addEventListener("input", () => {
+      if (errEl.textContent) errEl.textContent = "";
+      if (input.hasAttribute("aria-invalid")) input.removeAttribute("aria-invalid");
+    });
+
+    panel.append(head, hint, form);
+    overlay.appendChild(panel);
+    overlay.addEventListener("click", event => {
+      if (event.target === overlay) closeOpenUrlModal();
+    });
+    overlay.addEventListener("wheel", event => {
+      event.preventDefault();
+      event.stopImmediatePropagation();
+    }, { passive: false });
+    overlay.addEventListener("contextmenu", event => {
+      event.preventDefault();
+      event.stopImmediatePropagation();
+    });
+
+    const onKeyDown = event => {
+      if (event.key === "Escape") {
+        event.preventDefault();
+        event.stopImmediatePropagation();
+        closeOpenUrlModal();
+        return;
+      }
+      if (event.key === "Tab") {
+        const focusables = [closeBtn, input, cancelBtn, submitBtn];
+        const idx = focusables.indexOf(document.activeElement);
+        event.preventDefault();
+        const nextIdx = event.shiftKey
+          ? (idx <= 0 ? focusables.length - 1 : idx - 1)
+          : (idx === -1 || idx >= focusables.length - 1 ? 0 : idx + 1);
+        focusables[nextIdx].focus();
+      }
+    };
+    window.addEventListener("keydown", onKeyDown, true);
+    state.openUrlModal = { overlay, onKeyDown, prevFocus };
+    (document.body || document.documentElement).appendChild(overlay);
+    input.focus();
+
+    if (navigator.clipboard?.readText) {
+      Promise.resolve(navigator.clipboard.readText())
+        .then(clip => {
+          if (!state.openUrlModal || !input.isConnected || input.value.trim()) return;
+          const canonical = parseInstagramOpenUrl(clip);
+          if (canonical) {
+            input.value = canonical;
+            input.select();
+          }
+        })
+        .catch(() => {});
+    }
+  }
+
   window.__ignowOpenSettings = openSettingsModal;
+  window.__ignowOpenUrlDialog = openUrlModal;
   window.__ignowSyncTitlebar = syncTitlebarOverlay;
   window.__ignowActiveOnScreenVideo = findActiveOnScreenVideo;
 
@@ -6548,7 +7029,7 @@
 
   document.addEventListener("click", event => {
     const targetEl = elementFromTarget(event.target);
-    if (targetEl?.closest?.(".ignow-media-viewer, .ignow-media-menu, .ignow-video-controls, .ignow-settings-modal, .ignow-note-clip-modal, #__ignow_about, #ignow-titlebar-overlay")) return;
+    if (targetEl?.closest?.(".ignow-media-viewer, .ignow-media-menu, .ignow-video-controls, .ignow-settings-modal, .ignow-open-url-modal, .ignow-note-clip-modal, #__ignow_about, #ignow-titlebar-overlay")) return;
     if (isModalOverlayBlocking(event.target)) return;
 
     if (!event.ctrlKey && !event.metaKey) {
@@ -6567,7 +7048,7 @@
   }, true);
 
   document.addEventListener("contextmenu", event => {
-    if (elementFromTarget(event.target)?.closest?.(".ignow-video-controls, .ignow-media-viewer, .ignow-media-menu, .ignow-note-clip-modal, .ignow-settings-modal, #__ignow_about, #ignow-titlebar-overlay")
+    if (elementFromTarget(event.target)?.closest?.(".ignow-video-controls, .ignow-media-viewer, .ignow-media-menu, .ignow-note-clip-modal, .ignow-settings-modal, .ignow-open-url-modal, #__ignow_about, #ignow-titlebar-overlay")
       || isModalOverlayBlocking(event.target)) {
       event.preventDefault();
       event.stopImmediatePropagation();
@@ -6649,6 +7130,16 @@
     return "";
   }
 
+  // Match the typed letter, not the physical key: `code === "KeyQ"` is the A key
+  // on AZERTY. The physical key is used only for non-Latin layouts (Cyrillic,
+  // Greek, ...), whose keys never produce a Latin letter.
+  function matchesLetterShortcut(event, letter) {
+    const key = String(event.key || "").toLowerCase();
+    if (key === letter) return true;
+    const noLatinKey = !key || key === "unidentified" || (key.length === 1 && key > "\u024f");
+    return noLatinKey && event.code === `Key${letter.toUpperCase()}`;
+  }
+
   window.addEventListener("keydown", event => {
     const target = elementFromTarget(event.target);
     if ((event.ctrlKey || event.metaKey) && !event.altKey && !event.shiftKey && event.key === ",") {
@@ -6657,10 +7148,24 @@
       openSettingsModal();
       return;
     }
+    if (!event.isComposing && !event.altKey && !event.shiftKey && (event.ctrlKey || event.metaKey)
+      && matchesLetterShortcut(event, "l")) {
+      event.preventDefault();
+      event.stopImmediatePropagation();
+      if (!event.repeat) openUrlModal();
+      return;
+    }
+    if (!event.isComposing && !event.altKey && !event.shiftKey && (event.ctrlKey || event.metaKey)
+      && matchesLetterShortcut(event, "q")) {
+      event.preventDefault();
+      event.stopImmediatePropagation();
+      if (!event.repeat) getInvoke()?.("quit_app").catch(() => {});
+      return;
+    }
     if (!event.isComposing && !event.altKey) {
       const isF5 = event.key === "F5";
       const isModR = (event.ctrlKey || event.metaKey)
-        && (event.key === "r" || event.key === "R" || event.code === "KeyR");
+        && matchesLetterShortcut(event, "r");
       if (isF5 || isModR) {
         if (isTextEditableTarget(target) && event.shiftKey) return;
         event.preventDefault();
@@ -6674,6 +7179,7 @@
       }
     }
     if (state.settingsModal) return;
+    if (state.openUrlModal) return;
     if (isAboutOverlayOpen()) return;
     if (state.viewer) {
       const viewerAction = zoomShortcutAction(event, !isTextEditableTarget(target));
@@ -7295,7 +7801,7 @@
     video.addEventListener("volumechange", () => {
       try {
         if (!state.volumeGuardSuppressed && !isSearchCardVideo(video)) {
-          if (state.settings?.muteAppAudio) {
+          if (state.engineAudioMuted || state.settings?.muteAppAudio) {
             if (!video.muted) setVideoMuted(video, true);
           } else {
             const now = Date.now();
@@ -7303,14 +7809,24 @@
             const fromNativeBtn = !fromAutoSync && now - Number(video.dataset.ignowNativeToggleAt || 0) < 500;
             if (fromNativeBtn) {
               video.dataset.ignowMutedByIgnow = video.muted ? "1" : "";
+              video.dataset.ignowAutoUnmuted = "";
               state.userAudioPreference = video.muted ? "muted" : "unmuted";
               markAudioUserControlled(video);
+              if (!isSearchCardVideo(video) && !state.settings?.muteAppAudio) {
+                persistDefaultMutePreference(Boolean(video.muted));
+              }
             } else if (!fromAutoSync && video.dataset.ignowAudioUserActivated === "1") {
               if (video.muted && video.dataset.ignowMutedByIgnow !== "1") {
-                video.muted = false;
+                // A later mute on another video still applies to this one.
+                if (!shouldKeepVideoMuted(video)) video.muted = false;
               } else if (!video.muted && video.dataset.ignowMutedByIgnow === "1") {
                 video.muted = true;
               }
+            } else if (!fromAutoSync && video.dataset.ignowAutoUnmuted === "1"
+              && video.dataset.ignowMutedByIgnow !== "1"
+              && video.muted && !shouldKeepVideoMuted(video) && isVideoActivelyOnScreen(video)) {
+              setVideoMuted(video, false);
+              if (!video.paused) scheduleNativeMuteSync(video, false);
             }
           }
         }
@@ -7768,10 +8284,17 @@
       installNativeVideoControls(videos[i], false);
     }
     capOffscreenVideos(state.activeVideo, videos);
-    if (isWindowForeground() && !state.settings?.muteAppAudio && !state.settings?.muteReelsByDefault && state.userAudioPreference === "auto") {
+    if (isWindowForeground() && !state.settings?.muteAppAudio && !state.settings?.muteReelsByDefault && state.userAudioPreference !== "muted") {
       const onScreenPlaying = findActiveOnScreenVideo(videos);
-      if (onScreenPlaying && onScreenPlaying.muted && onScreenPlaying.dataset.ignowMutedByIgnow !== "1" && !shouldKeepVideoMuted(onScreenPlaying)) {
-        activateVideoAudio(onScreenPlaying);
+      if (onScreenPlaying && !shouldKeepVideoMuted(onScreenPlaying)) {
+        if (onScreenPlaying.muted && onScreenPlaying.dataset.ignowMutedByIgnow !== "1") {
+          activateVideoAudio(onScreenPlaying);
+        } else if (!onScreenPlaying.muted) {
+          const cornerBtn = findNativeMuteButton(onScreenPlaying);
+          if (cornerBtn && readNativeButtonMuted(cornerBtn) === true) {
+            scheduleNativeMuteSync(onScreenPlaying, false);
+          }
+        }
       }
     }
     const checkedStages = new Set();
@@ -9119,6 +9642,23 @@
       if (!immediate && !isVideoNearViewport(target)) return;
       installNativeVideoControls(target, true, event.type === "play");
     };
+    const enforceEngineAudioMute = event => {
+      if (state.volumeGuardSuppressed || !(state.engineAudioMuted || state.settings?.muteAppAudio)) return;
+      const target = event.target;
+      if (!(target instanceof HTMLMediaElement)) return;
+      if (!target.muted) {
+        const prev = state.volumeGuardSuppressed;
+        state.volumeGuardSuppressed = true;
+        try {
+          target.dataset.ignowEngineMuted = "1";
+          target.muted = true;
+        } finally {
+          state.volumeGuardSuppressed = prev;
+        }
+      }
+    };
+    document.addEventListener("volumechange", enforceEngineAudioMute, true);
+    document.addEventListener("play", enforceEngineAudioMute, true);
     document.addEventListener("play", ensureLazyControlsOnPlayback, true);
     document.addEventListener("playing", ensureLazyControlsOnPlayback, true);
     document.addEventListener("canplay", ensureLazyControlsOnPlayback, true);
@@ -9155,6 +9695,8 @@
       }
     }, true);
   }
+
+  refreshSettingsFromHost();
 
   window.__ignowTools = {
     saveMedia,
@@ -9213,7 +9755,10 @@
       // never to a paused element (a stale mute would silence a later
       // autoplay after restore). The OS session mute covers everything else.
       if (_ignowPlayingVideo && !_ignowMutedVideo) {
-        _ignowMutedByHide = _ignowPlayingVideo.muted;
+        // The host may have engine-muted the page first (Electron does); that is
+        // not the user's mute and must not be restored as one.
+        _ignowMutedByHide = _ignowPlayingVideo.muted
+          && _ignowPlayingVideo.dataset.ignowEngineMuted !== "1";
         _ignowMutedVideo = _ignowPlayingVideo;
         setVideoMuted(_ignowPlayingVideo, true); // instant silence; the OS session mute is the guarantee
       }
@@ -9228,6 +9773,24 @@
 
   window.__resumeIfNeeded = function () {
     try {
+      // Clear hidden-window engine mute immediately so restore never sees a
+      // stale `engineAudioMuted = true` when JS visibilitychange fires before
+      // the native unmute eval arrives.
+      state.engineAudioMuted = Boolean(state.settings?.muteAppAudio);
+      if (!state.engineAudioMuted) {
+        const prevSuppressed = state.volumeGuardSuppressed;
+        state.volumeGuardSuppressed = true;
+        try {
+          document.querySelectorAll("video, audio").forEach(el => {
+            if (el.dataset.ignowEngineMuted === "1") {
+              delete el.dataset.ignowEngineMuted;
+              el.muted = false;
+            }
+          });
+        } finally {
+          state.volumeGuardSuppressed = prevSuppressed;
+        }
+      }
       // 1. Always restore our own mute-backup on the exact element we muted —
       // independent of any resume decision below. Restores the ORIGINAL mute
       // state (we forced it to true at hide; undo that even if it was false).

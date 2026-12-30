@@ -1,27 +1,42 @@
-# IG-Now v2.5.7
+# IG-Now v2.5.8
 
-**Released 2026-12-25**, featuring the Sunset Darkroom Studio redesign across the Downloader workbench, Settings modal, and About dialog (with the borderless title bar now enabled by default), a native left-sidebar Refresh button backed by unified route-aware smart refresh, full Rust single-source-of-truth consolidation in the concurrent Tokio `ig-now-backend` RPC engine, and targeted cross-platform fixes across Windows, macOS 11+, and Linux.
+**Released 2026-12-29**, introducing the dedicated IG-Now Audio Engine across both Tauri (Windows, macOS, Linux) and Electron-for-Linux so Windows Volume Mixer routes WebView2 audio cleanly under `IG-Now` instead of `Microsoft Edge WebView2`, adding OS-level `ignow://` link handling and a `Ctrl+L` / `Cmd+L` **Open Instagram URL** dialog with authenticated single-instance handoff, adding a `Ctrl+Q` / `Cmd+Q` quit hotkey with expanded shortcut hints in **How to IG-Now**, and adding a persisted **Keep running in background** (`closeToTray`) toggle in Settings.
 
 ---
 
-## What's New & Fixed in v2.5.7
+## Community Contributors & Issue Appreciation
 
-### Sunset Darkroom Studio Redesign
-- **Downloader Workbench (`frontend/downloader.html`, `frontend/downloader.js`):** Rebuilt in a `1040 × 720` borderless editorial darkroom frame with custom minimize, maximize/restore, and close controls, auto-inspect on launch, smooth clamped pan/zoom preview controls, dynamic `PNG` / `WEBP` / `GIF` / `JPEG` / `MP4` format labels, and a built-in keyboard shortcuts overlay.
-- **Settings Modal & About Dialog:** Aligned Settings and About with the Sunset Darkroom visual language and enabled the borderless title bar by default for a cleaner desktop frame out of the box.
+Thank you to the community members who reported bugs and suggested improvements for v2.5.8:
 
-### Left Sidebar Refresh Button & Unified Smart Refresh
-- **Left Rail Refresh Control (`frontend/instagram-tools.js`, `src-tauri/src/tray.rs`, `electron-linux/main.js`):** Mounted a native-styled **Refresh** button directly above **Downloader** on the left sidebar across expanded, compact, dark, light, and floating fallback layouts.
-- **Unified Route-Aware Refresh (`window.__ignowRefresh`):** Connected Sidebar **Refresh**, `F5` / `Ctrl+R` / `Cmd+R`, and Tray **Refresh page** through one path: in-place refresh on For You (`/`), `/explore/`, and `/reels/`; clean hard reload preserving navigation history and audio preferences on `/reel/<id>/`, profiles, Following, and DMs; plus an unsent-draft warning guard so typed replies and captions are not lost accidentally.
+<p>
+  <a href="https://github.com/l6889l"><img alt="l6889l" src="https://img.shields.io/badge/%40l6889l-Issues%20%2316%20%26%20%2317-e1306c?style=flat-square&logo=github"/></a>
+  <a href="https://github.com/khewweifeng"><img alt="khewweifeng" src="https://img.shields.io/badge/%40khewweifeng-Issues%20%2319%20%26%20%2320-4285f4?style=flat-square&logo=github"/></a>
+</p>
 
-### Rust Single-Source-of-Truth Consolidation & Performance
-- **Concurrent Tokio `ig-now-backend` Engine (`src-tauri/`, `electron-linux/`):** Consolidated About modal generation, zoom persistence, DM unread tracking, settings management, media probe parsing, media/caption saving, and post bundle downloads into the shared Rust RPC engine.
-- **Faster Pipelines & Leaner Bundle:** Added cooperative HTTP cascade cancellation, concurrent DASH video+audio downloads, single-pass UTF-8-safe URL unescaping, and removed ~491 KB from the embedded Tauri bundle by moving tests and unused assets out of `frontend/`.
+---
 
-### Cross-Platform Fixes (Windows, macOS 11+, Linux)
-- **macOS 11+:** Fixed WKWebView `.instagram.com` auth cookie filtering, preserved `Option+Arrow` word editing inside text inputs, set `minimumSystemVersion` to macOS 11+ (matching `WKWebView.setPageZoom:`), improved runtime borderless restart handling, and fixed Apple Silicon CI asset selection.
-- **Windows:** Fixed `--minimized` Core Audio state locking and added a concurrent update download guard. The built-in updater verifies downloads with pure-Rust SHA-256 against release digests and `checksums.txt` over HTTPS-only GitHub hosts (`github.com` and `release-assets.githubusercontent.com`).
-- **Linux (Electron-for-Linux) & UI Polish:** Fixed live Settings propagation and AppImage `restart_app` relaunching, corrected modal `z-index` stacking below borderless window controls, restored DM unread observer reconnection across SPA transitions, and improved Note Clip `fetch`/XHR commit reliability.
+## What's New & Fixed in v2.5.8
+
+### Dedicated IG-Now Audio Engine for Tauri & Electron-for-Linux ([#16](https://github.com/benedictusrey/IG-Now/issues/16))
+- **Windows Core Audio & WebView2 Integration (`src-tauri/src/audio/`):** Rebuilt the audio layer around a WebView-first state machine (`AudioDesiredState`, `AudioStateMachine`, `AudioEngine`) paired with `ICoreWebView2_8::add_IsDocumentPlayingAudioChanged`, `SetIsMuted`, and `ICoreWebView2Environment8::GetProcessInfos()`. Windows Volume Mixer now shows a single real `IG-Now` session bound directly to IG-Now's WebView2 audio process with no separate `Microsoft Edge WebView2` entry and no dummy `IG-Now.exe` session. Hiding or minimizing silences playback without flipping your Windows Volume Mixer mute state, while a mute you set yourself in Volume Mixer or EarTrumpet stays in place, including after a relaunch. On the first launch after updating, IG-Now clears a leftover mute once, because v2.5.7 could leave one behind; set your mixer mute again if you had one.
+- **macOS, Linux & Electron-for-Linux Parity (`electron-linux/main.js`, `electron-linux/backend.js`, `frontend/instagram-tools.js`):** Unified mute and hidden-window silencing through `computeElectronAudioState` and `syncElectronAudio` (`webContents.setAudioMuted`), backed by `window.__ignowSyncAudioState` and capture-phase media guards so only IG-Now-silenced elements restore when unmuted.
+- **Unmuted Audio by Default with Persistent Preference:** Fresh installs now start Reels and feed videos unmuted automatically across Windows, macOS, and Linux (enabling unmuted autoplay on Linux Electron and WebKitGTK and defending active videos against Instagram hydration re-mutes). Whenever you mute or unmute a video (or toggle **Settings -> Audio -> Start videos muted**), IG-Now saves that choice in `settings.json` so every future launch keeps your preference.
+- **Mute Reliability:** Instagram's own mute button now works in every interface language, a Reel you unmuted earlier respects a later mute, hiding to the tray on Linux no longer turns an unmuted Reel into a muted one, and settings changed during a session survive a full page load on Windows and macOS.
+
+### Open Instagram Links in IG-Now (`ignow://`, Single-Instance Handoff & `Ctrl+L` / `Cmd+L`) ([#17](https://github.com/benedictusrey/IG-Now/issues/17))
+- **OS Custom Protocol & Authenticated Single-Instance Handoff (`src-tauri/src/deep_link.rs`, `src-tauri/src/single_instance.rs`, `src-tauri/Info.plist`, `electron-linux/main.js`):** Registered `ignow://` on Windows (`HKCU\Software\Classes\ignow`, no admin privileges needed, with verbatim path normalization), macOS (`Info.plist` + `RunEvent::Opened`), and Linux (`setAsDefaultProtocolClient` + desktop protocol handler in the `.deb` and `.rpm`). A plain AppImage has no installed desktop entry, so `ignow://` links need the `.deb`, the `.rpm`, or an AppImage integration tool; `Ctrl+L` works everywhere. Opening `ignow://open?url=https://www.instagram.com/reel/...`, `https://m.instagram.com/...`, `ignow://reel/...`, or `ignow://p/...` strictly validates that the destination belongs to `instagram.com` (blocking open-redirect shims like `/linkshim` and `/l.php`, double-slash paths, encoded CRLF/backslashes, credentials, and oversized inputs) and forwards it to the already-running IG-Now window on the UI thread over a token-authenticated loopback handoff without spawning a duplicate window.
+- **Tray & Keyboard Shortcut Dialog:** Added **Places -> Open Instagram URL...** and `Ctrl+L` / `Cmd+L` to open an accessible, wheel-isolated URL prompt that opportunistically prefills an Instagram link from your clipboard, validates it with the same strict rules, and navigates directly.
+- **Optional Browser Redirector & Bookmarklet:** Added an optional companion userscript at `docs/open-in-ignow.user.js` (`Alt+Shift+O` or optional auto-redirect, guarding Tauri, Electron, login, and link-shim routes) for Tampermonkey or Violentmonkey, plus a one-line browser bookmarklet you can save in any browser bookmarks bar:
+  ```javascript
+  javascript:location.href='ignow://open?url='+encodeURIComponent(location.href)
+  ```
+
+### Quit Hotkey (`Ctrl+Q` / `Cmd+Q`) & Expanded Shortcuts Guide ([#19](https://github.com/benedictusrey/IG-Now/issues/19))
+- **Global Quit Shortcut (`frontend/instagram-tools.js`, `frontend/downloader.js`, `src-tauri/src/lib.rs`, `electron-linux/main.js`):** Press `Ctrl+Q` (Windows/Linux) or `Cmd+Q` (macOS) from either the main window or the Downloader window to pause media and quit IG-Now immediately.
+- **Expanded `How to IG-Now` Tray Submenu (`src-tauri/src/tray.rs`, `electron-linux/main.js`):** Added quick hints for **Open URL (`Ctrl+L` / `Cmd+L`)**, **Refresh page (`F5` / `Ctrl+R` / `Cmd+R`)**, **Settings (`Ctrl+,` / `Cmd+,`)**, and **Quit IG-Now (`Ctrl+Q` / `Cmd+Q`)**.
+
+### Keep Running in Background Toggle (`closeToTray`) ([#20](https://github.com/benedictusrey/IG-Now/issues/20))
+- **Settings -> General -> Keep running in background (`src-tauri/src/settings.rs`, `src-tauri/src/lib.rs`, `electron-linux/main.js`, `frontend/instagram-tools.js`):** Enabled by default (`closeToTray: true`) so closing hides IG-Now to the system tray. Turning it off makes `Alt+F4`, OS window close, and the borderless `X` button quit IG-Now completely with no background process left running, and updates the borderless close button tooltip dynamically between `Hide to tray` and `Close IG-Now`.
 
 ---
 
@@ -29,10 +44,10 @@
 
 | Platform | Package / Installer | Runtime & Notes |
 | --- | --- | --- |
-| **Windows 10 / 11** | `IG-Now_2.5.7_x64-setup.exe` (NSIS)<br>`IG-Now_2.5.7_x64_en-US.msi` (WiX) | Tauri v2 + Edge WebView2 (`downloadBootstrapper`; preinstalled on Windows 11) |
-| **macOS 11+** | `IG-Now_2.5.7_universal.dmg`<br>`IG-Now_universal.app.tar.gz` | Tauri v2 Universal binary (`arm64` Apple Silicon + `x86_64` Intel); first run: right-click, then **Open** |
-| **Linux (Universal)** | `IG-Now_2.5.7_amd64.AppImage` | Electron-for-Linux + Rust `ig-now-backend` portable x64 |
-| **Linux (Packages)** | `IG-Now_2.5.7_amd64.deb`<br>`IG-Now-2.5.7-1.x86_64.rpm` | Native packages (`sudo apt install ./IG-Now_2.5.7_amd64.deb` / `sudo dnf install ./IG-Now-2.5.7-1.x86_64.rpm`) |
+| **Windows 10 / 11** | `IG-Now_2.5.8_x64-setup.exe` (NSIS)<br>`IG-Now_2.5.8_x64_en-US.msi` (WiX) | Tauri v2 + Edge WebView2 (`downloadBootstrapper`; preinstalled on Windows 11) |
+| **macOS 11+** | `IG-Now_2.5.8_universal.dmg`<br>`IG-Now_universal.app.tar.gz` | Tauri v2 Universal binary (`arm64` Apple Silicon + `x86_64` Intel); first run: right-click, then **Open** |
+| **Linux (Universal)** | `IG-Now_2.5.8_amd64.AppImage` | Electron-for-Linux + Rust `ig-now-backend` portable x64 |
+| **Linux (Packages)** | `IG-Now_2.5.8_amd64.deb`<br>`IG-Now-2.5.8-1.x86_64.rpm` | Native packages (`sudo apt install ./IG-Now_2.5.8_amd64.deb` / `sudo dnf install ./IG-Now-2.5.8-1.x86_64.rpm`) |
 
 - **Verify Checksums:** Both `checksums.txt` and `SHA256SUMS.txt` are published with every release (`sha256sum -c checksums.txt` on macOS/Linux, or `Get-FileHash` in PowerShell on Windows).
 - **Optional FFmpeg:** Having `ffmpeg` on `PATH` unlocks DASH H.264+AAC `.mp4` muxing, incompatible codec transcoding, WebP/AVIF/HEIC conversion, and `.m4a` extraction.

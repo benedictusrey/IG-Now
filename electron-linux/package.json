@@ -1,6 +1,6 @@
 {
   "name": "ig-now-electron-linux",
-  "version": "2.5.7",
+  "version": "2.5.8",
   "description": "IG-Now Electron-for-Linux desktop client reusing ../frontend/",
   "private": true,
   "main": "main.js",
@@ -12,7 +12,7 @@
     "build:backend": "node scripts/build-backend.js",
     "start": "node scripts/build-backend.js && electron .",
     "test": "node scripts/build-backend.js && node --test test.cjs",
-    "dist": "node scripts/build-backend.js && electron-builder --linux"
+    "dist": "node scripts/build-backend.js && node scripts/dist.js"
   },
   "devDependencies": {
     "electron": "^45.5.0",
@@ -21,7 +21,16 @@
   "build": {
     "appId": "com.ignow.desktop",
     "productName": "IG-Now",
+    "afterPack": "scripts/after-pack.js",
     "executableName": "ig-now",
+    "protocols": [
+      {
+        "name": "IG-Now",
+        "schemes": [
+          "ignow"
+        ]
+      }
+    ],
     "directories": {
       "output": "dist"
     },

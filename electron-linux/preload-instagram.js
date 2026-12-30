@@ -17,6 +17,7 @@ const ALLOWED_COMMANDS = new Set([
   "check_for_updates",
   "download_update",
   "restart_app",
+  "quit_app",
   "get_audio_status",
   "inspect_instagram_post",
   "download_post_selection",
@@ -38,6 +39,9 @@ try {
   const proto = window.location?.protocol || "";
   const host = (window.location?.hostname || "").toLowerCase();
   const isIg = proto === "https:" && (host === "www.instagram.com" || host === "instagram.com");
+  if (isTop) {
+    contextBridge.exposeInMainWorld("__IGNOW_ELECTRON__", true);
+  }
   if (isTop && isIg) {
     contextBridge.exposeInMainWorld("__TAURI__", {
       core: { invoke },

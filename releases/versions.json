@@ -1,13 +1,31 @@
 {
   "product": "IG-Now",
   "repository": "https://github.com/benedictusrey/IG-Now",
-  "latest": "2.5.7",
+  "latest": "2.5.8",
   "versions": [
+    {
+      "version": "2.5.8",
+      "tag": "v2.5.8",
+      "date": "2026-12-29",
+      "status": "current",
+      "releaseUrl": "https://github.com/benedictusrey/IG-Now/releases/tag/v2.5.8",
+      "highlights": [
+        "Dedicated IG-Now Audio Engine for Tauri and Electron-for-Linux (issue #16): binds real WebView2 audio directly to a single IG-Now Windows Volume Mixer entry with no separate Microsoft Edge WebView2 entry, unified Electron/JS mute sync, unmuted audio by default on fresh installs, and persisted mute preference across launches",
+        "Hardened opening of instagram.com links in IG-Now (issue #17): OS ignow:// protocol across Windows, macOS, and Linux with main-thread token-authenticated single-instance forwarding, strict open-redirect/linkshim validation parity (including m.instagram.com), wheel-isolated Tray Places Open Instagram URL... + Ctrl+L / Cmd+L dialog, and optional companion userscript",
+        "Global Ctrl+Q / Cmd+Q quit hotkey in both main and Downloader windows plus expanded How to IG-Now shortcut hints (issue #19)",
+        "Persisted Keep running in background (closeToTray) setting in Settings > General so Alt+F4, OS Close, and borderless X can quit cleanly without staying in the tray (issue #20)"
+      ],
+      "documents": {
+        "releaseNotes": "RELEASE_NOTES.md",
+        "changelog": "CHANGELOG.md"
+      },
+      "localBinaries": "releases/versions/v2.5.8/binaries/"
+    },
     {
       "version": "2.5.7",
       "tag": "v2.5.7",
       "date": "2026-12-25",
-      "status": "current",
+      "status": "published",
       "releaseUrl": "https://github.com/benedictusrey/IG-Now/releases/tag/v2.5.7",
       "highlights": [
         "Sunset Darkroom Studio redesign across the 1040 x 720 borderless Downloader workbench, Settings modal, and About dialog, with borderless title bar enabled by default",

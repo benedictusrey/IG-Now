@@ -423,6 +423,12 @@
           "markdownDescription": "Enables the get_audio_status command without any pre-configured scope."
         },
         {
+          "description": "Enables the get_settings command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-get-settings",
+          "markdownDescription": "Enables the get_settings command without any pre-configured scope."
+        },
+        {
           "description": "Enables the inspect_instagram_post command without any pre-configured scope.",
           "type": "string",
           "const": "allow-inspect-instagram-post",
@@ -445,6 +451,12 @@
           "type": "string",
           "const": "allow-open-external-url",
           "markdownDescription": "Enables the open_external_url command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the quit_app command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-quit-app",
+          "markdownDescription": "Enables the quit_app command without any pre-configured scope."
         },
         {
           "description": "Enables the report_dm_unread command without any pre-configured scope.",
@@ -531,6 +543,12 @@
           "markdownDescription": "Denies the get_audio_status command without any pre-configured scope."
         },
         {
+          "description": "Denies the get_settings command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-get-settings",
+          "markdownDescription": "Denies the get_settings command without any pre-configured scope."
+        },
+        {
           "description": "Denies the inspect_instagram_post command without any pre-configured scope.",
           "type": "string",
           "const": "deny-inspect-instagram-post",
@@ -553,6 +571,12 @@
           "type": "string",
           "const": "deny-open-external-url",
           "markdownDescription": "Denies the open_external_url command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the quit_app command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-quit-app",
+          "markdownDescription": "Denies the quit_app command without any pre-configured scope."
         },
         {
           "description": "Denies the report_dm_unread command without any pre-configured scope.",

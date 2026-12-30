@@ -1260,3 +1260,41 @@ test("failed post switch clears stale slide/format options and resets postSummar
     win.close();
   }
 });
+
+test("Ctrl+Q / Cmd+Q in Downloader invokes quit_app cleanly", async () => {
+  const html = fs.readFileSync(htmlPath, "utf8");
+  const script = fs.readFileSync(scriptPath, "utf8");
+  const dom = new JSDOM(html, {
+    url: "https://tauri.localhost/downloader.html",
+    runScripts: "outside-only"
+  });
+  const win = dom.window;
+  const invoked = [];
+  win.__TAURI__ = {
+    core: {
+      invoke: async (cmd) => {
+        invoked.push(cmd);
+        return null;
+      }
+    }
+  };
+  try {
+    win.eval(script);
+    await new Promise(r => setTimeout(r, 20));
+    const ev = new win.KeyboardEvent("keydown", { key: "q", ctrlKey: true, bubbles: true, cancelable: true });
+    win.dispatchEvent(ev);
+    assert.equal(ev.defaultPrevented, true, "Ctrl+Q in Downloader must preventDefault");
+    assert.equal(invoked.filter(c => c === "quit_app").length, 1, "Ctrl+Q in Downloader must invoke quit_app");
+
+    const evMac = new win.KeyboardEvent("keydown", { key: "Q", metaKey: true, bubbles: true, cancelable: true });
+    win.dispatchEvent(evMac);
+    assert.equal(invoked.filter(c => c === "quit_app").length, 2, "Cmd+Q in Downloader must invoke quit_app");
+
+    const azertySelectAll = new win.KeyboardEvent("keydown", { key: "a", code: "KeyQ", ctrlKey: true, bubbles: true, cancelable: true });
+    win.dispatchEvent(azertySelectAll);
+    assert.equal(azertySelectAll.defaultPrevented, false, "AZERTY Ctrl+A must stay Select All");
+    assert.equal(invoked.filter(c => c === "quit_app").length, 2, "AZERTY Ctrl+A must not quit");
+  } finally {
+    win.close();
+  }
+});

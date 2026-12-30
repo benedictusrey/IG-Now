@@ -446,9 +446,18 @@ function isWaylandOzoneSession(platform = process.platform, argv = process.argv,
   return Boolean(env?.WAYLAND_DISPLAY) || String(env?.XDG_SESSION_TYPE || "").toLowerCase() === "wayland";
 }
 
+function computeElectronAudioState(manualMute, hidden) {
+  const m = Boolean(manualMute);
+  const h = Boolean(hidden);
+  return { manualMute: m, hidden: h, muted: m || h };
+}
+
 function getLinuxStartupSwitches(platform = process.platform, argv = process.argv, env = process.env, osRelease = null, execPath = process.execPath) {
   if (platform !== "linux") return [];
   const switches = [];
+  if (!hasCliSwitch(argv, "autoplay-policy")) {
+    switches.push(["autoplay-policy", "no-user-gesture-required"]);
+  }
   if (shouldDisableChromiumSandbox(platform, argv, env, osRelease, execPath)) {
     switches.push(["no-sandbox"]);
   }
@@ -487,6 +496,7 @@ module.exports = {
   resolveAssetDirs,
   buildAutostartExecCommand,
   buildRelaunchOptions,
+  computeElectronAudioState,
   resolveDownloadsBaseDir,
   isWslEnvironment,
   shouldDisableGpuCompositing,

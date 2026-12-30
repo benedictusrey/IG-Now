@@ -536,7 +536,158 @@ test("extraResources packages only Linux ig-now-backend binary (never .exe) and 
     "downloaderWin closed handler must reset downloaderZoomFactor = 1"
   );
   assert.ok(
-    mainSrc.includes('pkg.version || "2.5.7"'),
-    "APP_VERSION fallback must be 2.5.7"
+    mainSrc.includes('pkg.version || "2.5.8"'),
+    "APP_VERSION fallback must be 2.5.8"
   );
+});
+
+test("computeElectronAudioState enforces webViewMuted = manualMute || hidden and main.js routes hide/show/settings through syncElectronAudio", () => {
+  assert.equal(typeof backend.computeElectronAudioState, "function", "backend must export computeElectronAudioState");
+  assert.deepEqual(backend.computeElectronAudioState(false, false), { manualMute: false, hidden: false, muted: false });
+  assert.deepEqual(backend.computeElectronAudioState(false, true), { manualMute: false, hidden: true, muted: true });
+  assert.deepEqual(backend.computeElectronAudioState(true, false), { manualMute: true, hidden: false, muted: true });
+  assert.deepEqual(backend.computeElectronAudioState(true, true), { manualMute: true, hidden: true, muted: true });
+
+  const mainSrc = fs.readFileSync(path.join(__dirname, "main.js"), "utf8");
+  assert.ok(mainSrc.includes("function syncElectronAudio("), "main.js must define syncElectronAudio");
+  assert.ok(mainSrc.includes("window.__ignowSyncAudioState"), "syncElectronAudio must sync page audio state");
+  assert.ok(mainSrc.includes("setAudioMuted(audioState.muted)"), "syncElectronAudio must call setAudioMuted");
+  assert.ok(
+    mainSrc.includes("syncElectronAudio({ hidden: true })"),
+    "hide/minimize/close-to-tray paths must call syncElectronAudio({ hidden: true })"
+  );
+  assert.ok(
+    mainSrc.includes("syncElectronAudio({ hidden: false })"),
+    "show/restore/focus paths must call syncElectronAudio({ hidden: false })"
+  );
+});
+
+test("update_settings persists closeToTray: false via Rust backend and quit_app/closeToTray are wired in Electron", async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "ignow-close-to-tray-"));
+  const client = new backend.RustBackendClient();
+  try {
+    const initial = await client.call("get_settings", { configDir: dir });
+    assert.equal(initial.closeToTray, true, "closeToTray must default to true");
+    const updated = await client.call("update_settings", {
+      configDir: dir,
+      patch: { closeToTray: false },
+    });
+    assert.equal(updated.closeToTray, false, "update_settings must persist closeToTray: false");
+    const reloaded = await client.call("get_settings", { configDir: dir });
+    assert.equal(reloaded.closeToTray, false, "closeToTray: false must survive reload");
+  } finally {
+    client.shutdown();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+
+  const mainSrc = fs.readFileSync(path.join(__dirname, "main.js"), "utf8");
+  const preloadIg = fs.readFileSync(path.join(__dirname, "preload-instagram.js"), "utf8");
+  const preloadDl = fs.readFileSync(path.join(__dirname, "preload-downloader.js"), "utf8");
+  assert.ok(preloadIg.includes('"quit_app"'), "preload-instagram.js must allowlist quit_app");
+  assert.ok(preloadDl.includes('"quit_app"'), "preload-downloader.js must allowlist quit_app");
+  assert.ok(mainSrc.includes('case "quit_app":'), "main.js must handle quit_app IPC command");
+  assert.ok(
+    mainSrc.includes("cachedSettings?.closeToTray !== false"),
+    "main.js close paths must honor cachedSettings.closeToTray"
+  );
+});
+
+test("parse_deep_link_url RPC validates ignow:// links and Electron registers ignow protocol + second-instance forwarding", async () => {
+  const client = new backend.RustBackendClient();
+  try {
+    const ok = await client.call("parse_deep_link_url", {
+      raw: "ignow://open?url=https%3A%2F%2Fwww.instagram.com%2Freel%2FTest99%2F",
+    });
+    assert.equal(ok.url, "https://www.instagram.com/reel/Test99/");
+    const mob = await client.call("parse_deep_link_url", {
+      raw: "https://m.instagram.com/p/Mobile99/",
+    });
+    assert.equal(mob.url, "https://www.instagram.com/p/Mobile99/");
+    for (const unsafeRaw of [
+      "ignow://open?url=https://evil.com/@instagram.com",
+      "https://www.instagram.com/linkshim/?u=https://evil.com",
+      "ignow://www.instagram.com//evil.com/phish",
+      "https://www.instagram.com/reel/A%5CB/",
+    ]) {
+      const bad = await client.call("parse_deep_link_url", { raw: unsafeRaw });
+      assert.equal(bad.url, null, `RPC must reject unsafe URL: ${unsafeRaw}`);
+    }
+  } finally {
+    client.shutdown();
+  }
+
+  const pkg = JSON.parse(fs.readFileSync(path.join(__dirname, "package.json"), "utf8"));
+  const protocols = pkg.build?.protocols || [];
+  assert.ok(
+    protocols.some((p) => Array.isArray(p.schemes) && p.schemes.includes("ignow")),
+    "electron-linux/package.json must register ignow protocol scheme"
+  );
+
+  const mainSrc = fs.readFileSync(path.join(__dirname, "main.js"), "utf8");
+  assert.ok(mainSrc.includes('setAsDefaultProtocolClient("ignow")'), "main.js must register ignow protocol client");
+  assert.ok(mainSrc.includes("Open Instagram URL..."), "tray Places menu must include Open Instagram URL...");
+  assert.ok(mainSrc.includes("parse_deep_link_url"), "main.js must parse deep links via Rust backend");
+});
+
+test("getLinuxStartupSwitches enables no-user-gesture-required autoplay unless explicitly overridden", () => {
+  const hasAutoplay = (switches) =>
+    switches.some(([k, v]) => k === "autoplay-policy" && v === "no-user-gesture-required");
+
+  const bareMetal = backend.getLinuxStartupSwitches(
+    "linux",
+    ["ig-now"],
+    { DISPLAY: ":0" },
+    "Linux 6.12",
+    "/usr/bin/ig-now"
+  );
+  assert.ok(hasAutoplay(bareMetal), "bare-metal Linux must enable no-user-gesture-required autoplay");
+
+  const wsl = backend.getLinuxStartupSwitches(
+    "linux",
+    ["ig-now"],
+    { WSL_DISTRO_NAME: "archlinux" },
+    "microsoft-standard-WSL2",
+    "/usr/bin/ig-now"
+  );
+  assert.ok(hasAutoplay(wsl), "WSL Linux must enable no-user-gesture-required autoplay");
+
+  const overridden = backend.getLinuxStartupSwitches(
+    "linux",
+    ["ig-now", "--autoplay-policy=user-gesture-required"],
+    { DISPLAY: ":0" },
+    "Linux 6.12",
+    "/usr/bin/ig-now"
+  );
+  assert.equal(
+    overridden.some(([k]) => k === "autoplay-policy"),
+    false,
+    "explicit --autoplay-policy CLI flag must not be duplicated or overridden"
+  );
+
+  assert.deepEqual(backend.getLinuxStartupSwitches("win32", ["ig-now"], {}), []);
+});
+
+test("after-pack gives packaged files safe modes and refuses filesystems that ignore chmod", { skip: process.platform === "win32" }, () => {
+  const { normalizeModes } = require("./scripts/after-pack");
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "ignow-modes-"));
+  try {
+    fs.mkdirSync(path.join(dir, "bin"));
+    fs.writeFileSync(path.join(dir, "bin", "program"), Buffer.from([0x7f, 0x45, 0x4c, 0x46, 0]));
+    fs.writeFileSync(path.join(dir, "data.js"), "x");
+    for (const p of ["bin/program", "data.js", "bin", "."]) fs.chmodSync(path.join(dir, p), 0o777);
+    normalizeModes(dir);
+    const mode = p => fs.statSync(path.join(dir, p)).mode & 0o777;
+    assert.equal(mode("."), 0o755);
+    assert.equal(mode("bin"), 0o755);
+    assert.equal(mode("bin/program"), 0o755);
+    assert.equal(mode("data.js"), 0o644);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("release packaging goes through the mode-safe scripts", () => {
+  const pkg = require("./package.json");
+  assert.equal(pkg.build.afterPack, "scripts/after-pack.js");
+  assert.match(pkg.scripts.dist, /scripts\/dist\.js/);
 });

@@ -10,8 +10,8 @@
 </p>
 
 <p align="center">
-  <strong>🎉 v2.5.7 IS NOW LIVE! 🎉</strong><br/>
-  <em>Sunset Darkroom Studio UI · Borderless title bar by default · Left-sidebar Refresh &amp; smart refresh · Shared Rust <code>ig-now-backend</code> engine · Built-in SHA-256 updater · Smart active audio &amp; Appearance themes</em>
+  <strong>🎉 v2.5.8 IS NOW LIVE! 🎉</strong><br/>
+  <em>Dedicated IG-Now Audio Engine (Windows Volume Mixer + Electron parity) · <code>ignow://</code> deep links &amp; <code>Ctrl/Cmd+L</code> URL dialog · <code>Ctrl/Cmd+Q</code> quit hotkey · Configurable Keep running in background toggle</em>
 </p>
 
 <p align="center">
@@ -20,7 +20,7 @@
   <img alt="Linux" src="https://img.shields.io/badge/platform-Linux%20(Electron)-FCC624?style=flat-square&logo=linux&logoColor=black">
   <img alt="Rust and Tauri 2" src="https://img.shields.io/badge/Windows%20%26%20macOS-Rust%20%2B%20Tauri%202-24C8DB?style=flat-square&logo=tauri&logoColor=white">
   <img alt="Electron Linux" src="https://img.shields.io/badge/Linux-Electron-47848F?style=flat-square&logo=electron&logoColor=white">
-  <img alt="Version 2.5.7" src="https://img.shields.io/badge/version-2.5.7-e1306c?style=flat-square">
+  <img alt="Version 2.5.8" src="https://img.shields.io/badge/version-2.5.8-e1306c?style=flat-square">
   <a href="https://github.com/benedictusrey"><img alt="Author" src="https://img.shields.io/badge/author-%40benedictusrey-black?style=flat-square&logo=github"/></a>
 </p>
 
@@ -40,15 +40,15 @@ Powered by **Tauri v2 + Rust** (~7 MB binary on Windows &amp; macOS) and **Elect
 ### 2. Immersive Reels, Seeking & Synced Audio Controls
 Every video across Reels, the home feed, and Search hover previews gets native playback controls handled cleanly above page overlays:
 - **Interactive Seek Bar & Skip:** Click or drag anywhere along the seek line, jump `-5s` / `+5s`, or step Reels with `⏮` / `⏭`.
-- **Two-Way Volume Sync & Foreground Guard:** Hover volume slider and mute toggle stay synchronized with Instagram's corner mute button, while protecting user mute choices across transitions.
+- **Two-Way Volume Sync, Unmuted by Default & Persistent Preference:** Videos and posts start unmuted out of the box on fresh installs across Windows, macOS, and Linux; hovering reveals the volume slider synced with Instagram's corner mute button, and muting or unmuting saves your preference across launches automatically.
 
 <p align="center">
   <img src="docs/assets/IG-Now%20features.png" alt="IG-Now In-Depth Features and Media Overlay" width="100%"/>
 </p>
 
-### 3. System Tray, OS Audio Session & Smart Background Control
-- **Tray Navigation & Close-to-Tray:** Jump straight to Home, **Following** (`/?variant=following`), Explore, Reels, Messages, Notifications, or Profile from **Places**, adjust zoom from **View → Zoom in / Zoom out / Reset zoom** (`D`/`+`, `A`/`-`, `Ctrl/Cmd + =/+/-/0`), free caches via **Compact memory and cache**, or launch minimized on startup (`--minimized`). Closing `✕` tucks cleanly into the system tray.
-- **Minimize Pause & Grouped `"IG-Now"` Mixer:** Hiding or minimizing pauses all active video and mutes OS audio immediately; on Windows, Core Audio registers a grouped **`IG-Now`** session visible in **Volume mixer** and auto-unmutes foreground playback.
+### 3. System Tray, IG-Now Audio Engine, Link Opening & Background Control
+- **Tray Navigation, `ignow://` Links & Background Toggle:** Jump straight to Home, **Following** (`/?variant=following`), Explore, Reels, Messages, Notifications, Profile, or **Open Instagram URL...** (`Ctrl+L` / `Cmd+L`) from **Places**, open `ignow://` links directly into the running IG-Now window (plus optional browser userscript `docs/open-in-ignow.user.js`), adjust zoom from **View → Zoom in / Zoom out / Reset zoom** (`D`/`+`, `A`/`-`, `Ctrl/Cmd + =/+/-/0`), quit anytime with `Ctrl+Q` / `Cmd+Q`, or toggle **Keep running in background** in Settings (`Ctrl+,` / `Cmd+,`) to choose between hiding to tray or exiting completely on close.
+- **Minimize Pause & Dedicated `"IG-Now"` Audio Engine:** Hiding or minimizing pauses active video and silences audio immediately without altering your Windows Volume Mixer state; on Windows, the Audio Engine binds IG-Now's WebView2 audio processes directly to a single **`IG-Now`** Volume Mixer entry (with no separate `Microsoft Edge WebView2` entry), while macOS and Electron-for-Linux mirror the same WebView-first silencing model.
 
 <p align="center">
   <img src="docs/assets/IG-Now%20tray.png" alt="IG-Now System Tray Menu and OS Shortcuts" width="100%"/>
@@ -64,12 +64,12 @@ Every video across Reels, the home feed, and Search hover previews gets native p
 
 ---
 
-## ⚔️ IG-Now v2.5.7 vs Instagram Web
+## ⚔️ IG-Now v2.5.8 vs Instagram Web
 
-| Capability | 🟣 IG-Now v2.5.7 | 🌐 Instagram Web |
+| Capability | 🟣 IG-Now v2.5.8 | 🌐 Instagram Web |
 |---|---|---|
-| **Tray & Window Lifecycle** | Dedicated centered `1588 × 1025` borderless window, **Following** shortcut in **Places**, closes to tray with low-memory idle mode (live DM alerts), pauses/mutes on minimize | Lost in browser tabs; plays audio in background |
-| **OS Audio Mixer & Mute Sync** | Grouped `"IG-Now"` Windows session + two-way mute icon sync | Generic browser tab audio |
+| **Tray & Window Lifecycle** | Dedicated centered `1588 × 1025` borderless window, `ignow://` deep links & `Ctrl/Cmd+L` URL prompt, `Ctrl/Cmd+Q` quit hotkey, configurable **Keep running in background** toggle with low-memory idle mode (live DM alerts) | Lost in browser tabs; plays audio in background |
+| **OS Audio Mixer & Mute Sync** | Dedicated IG-Now Audio Engine (single `"IG-Now"` Windows Volume Mixer entry bound to WebView2 audio + Electron/macOS parity) | Generic browser tab audio |
 | **Video Controls** | Click/drag seek bar on **all** videos + `-5s`/`+5s` + `⏮`/`⏭` + hover volume slider | Limited controls; locked on many feeds |
 | **Media & Carousel Saving** | `1040 × 720` Sunset Darkroom Downloader with smart Rust video/image detection (H.264+AAC `.mp4`, `.m4a`, `.png`/`.jpg`/`.gif`, up-to-20 carousels, captions) + right-click **View Image** / `Ctrl/Cmd+Click` popup viewer | Unavailable natively |
 | **Navigation & Comments** | Sidebar **Refresh**, **Downloader**, **Forward**, **Back** + `Esc` pre-click return; native layout-safe zoom (`D`/`+` in, `A`/`-` out, `Ctrl/Cmd + =/+/-/0` reset); Notes music clip waveform selector; original IG comments | Relies on full browser bar; fixed music clip start |
@@ -83,10 +83,10 @@ Pre-built universal packages and SHA-256 manifests (`checksums.txt`, `SHA256SUMS
 
 | Platform | Package / Installer | Architecture & Runtime Notes |
 |---|---|---|
-| **Windows 10 / 11** | `IG-Now_2.5.7_x64-setup.exe` / `IG-Now_2.5.7_x64_en-US.msi` | x64 Tauri v2; auto-offers [Edge WebView2 Runtime](https://developer.microsoft.com/en-us/microsoft-edge/webview2/) if missing |
-| **macOS 11+** | `IG-Now_2.5.7_universal.dmg` / `IG-Now_universal.app.tar.gz` | Universal Tauri v2 (`arm64` Apple Silicon + `x86_64` Intel); first run: right-click → **Open** |
-| **Linux (Universal)** | `IG-Now_2.5.7_amd64.AppImage` | Portable Electron-for-Linux + Rust `ig-now-backend` x64 binary (`chmod +x` then run) |
-| **Linux (Packages)** | `IG-Now_2.5.7_amd64.deb` / `IG-Now-2.5.7-1.x86_64.rpm` | `sudo apt install ./IG-Now_2.5.7_amd64.deb` or `sudo dnf install ./IG-Now-2.5.7-1.x86_64.rpm` |
+| **Windows 10 / 11** | `IG-Now_2.5.8_x64-setup.exe` / `IG-Now_2.5.8_x64_en-US.msi` | x64 Tauri v2; auto-offers [Edge WebView2 Runtime](https://developer.microsoft.com/en-us/microsoft-edge/webview2/) if missing |
+| **macOS 11+** | `IG-Now_2.5.8_universal.dmg` / `IG-Now_universal.app.tar.gz` | Universal Tauri v2 (`arm64` Apple Silicon + `x86_64` Intel); first run: right-click → **Open** |
+| **Linux (Universal)** | `IG-Now_2.5.8_amd64.AppImage` | Portable Electron-for-Linux + Rust `ig-now-backend` x64 binary (`chmod +x` then run) |
+| **Linux (Packages)** | `IG-Now_2.5.8_amd64.deb` / `IG-Now-2.5.8-1.x86_64.rpm` | `sudo apt install ./IG-Now_2.5.8_amd64.deb` or `sudo dnf install ./IG-Now-2.5.8-1.x86_64.rpm` |
 
 *Downloads save to `Downloads/IG-Now`. Optional `ffmpeg` on `PATH` unlocks DASH H.264+AAC `.mp4` muxing, incompatible video/audio transcoding, WebP/AVIF/HEIC conversion, and `.m4a` extraction (compatible `.mp4` and JPEG/PNG/GIF images work without it).*
 

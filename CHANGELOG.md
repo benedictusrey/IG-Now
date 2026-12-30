@@ -4,6 +4,23 @@ All notable changes to **IG-Now** are documented here. The format follows [Keep 
 
 ---
 
+## [2.5.8] - 2026-12-29
+
+### Added
+- **Dedicated IG-Now Audio Engine for Tauri & Electron-for-Linux ([issue #16](https://github.com/benedictusrey/IG-Now/issues/16), `src-tauri/src/audio/`, `electron-linux/main.js`, `electron-linux/backend.js`, `frontend/instagram-tools.js`):** Replaced the legacy dummy-session Core Audio code with a WebView-first `AudioEngine` (`AudioDesiredState`, `AudioStateMachine`, `ICoreWebView2_8::add_IsDocumentPlayingAudioChanged`, `SetIsMuted`, `ICoreWebView2Environment8::GetProcessInfos`) so Windows Volume Mixer binds real WebView2 audio directly to a single `IG-Now` entry (with no separate `Microsoft Edge WebView2` session), while unifying macOS/Linux/Electron audio silencing through `syncElectronAudio` and `window.__ignowSyncAudioState`.
+- **Unmuted Audio by Default & Persistent Mute Preference (`electron-linux/backend.js`, `src-tauri/src/lib.rs`, `frontend/instagram-tools.js`):** Enabled unmuted autoplay on Linux Electron and WebKitGTK, defended cold-start active videos against Instagram React hydration re-mutes, and persisted explicit video mute/unmute choices to `settings.json::muteReelsByDefault` across launches (while keeping search cards, hide-to-tray, and `muteAppAudio` isolated).
+- **Open Instagram Links in IG-Now ([issue #17](https://github.com/benedictusrey/IG-Now/issues/17), `src-tauri/src/deep_link.rs`, `src-tauri/src/single_instance.rs`, `src-tauri/Info.plist`, `electron-linux/main.js`, `frontend/instagram-tools.js`, `docs/open-in-ignow.user.js`):** Added hardened `ignow://` protocol registration across Windows (`HKCU\Software\Classes\ignow` with verbatim-prefix stripping), macOS (`CFBundleURLTypes` + `RunEvent::Opened`), and Linux (`setAsDefaultProtocolClient` + `.desktop` schemes), zero-dependency token-authenticated loopback single-instance forwarding dispatched on the UI thread, strict URL validation parity (`m.instagram.com` normalization, `/linkshim` & `/l.php` open-redirect blocking, double-slash & encoded CRLF/backslash rejection, 2048-byte cap), accessible wheel-isolated **Places -> Open Instagram URL...** + `Ctrl+L` / `Cmd+L` modal dialog, and an optional Electron-safe companion userscript.
+- **Quit Hotkey & Expanded Shortcuts Menu ([issue #19](https://github.com/benedictusrey/IG-Now/issues/19), `src-tauri/src/lib.rs`, `src-tauri/src/tray.rs`, `electron-linux/main.js`, `frontend/instagram-tools.js`, `frontend/downloader.js`):** Added `Ctrl+Q` / `Cmd+Q` (`quit_app`) in both the Instagram and Downloader windows and expanded Tray **How to IG-Now** with shortcuts for Open URL, Refresh, Settings, and Quit.
+- **Keep Running in Background Toggle ([issue #20](https://github.com/benedictusrey/IG-Now/issues/20), `src-tauri/src/settings.rs`, `src-tauri/src/lib.rs`, `electron-linux/main.js`, `frontend/instagram-tools.js`):** Added persisted `closeToTray` (`true` by default) in Settings -> General so users can disable background tray persistence and quit cleanly on `Alt+F4`, OS Close, or borderless `X`.
+
+### Fixed
+- **Windows Volume Mixer mutes are respected across launches (`src-tauri/src/audio/mixer.rs`):** IG-Now only clears a mixer mute that it wrote itself.
+- **Instagram's mute button in non-English interfaces, and earlier-unmuted Reels ignoring a later mute (`frontend/instagram-tools.js`).**
+- **Unmuted Reels no longer return muted after hide and restore on Linux (`frontend/instagram-tools.js`).**
+- **Settings stay current after full page loads on Windows and macOS (`get_settings`, `src-tauri/src/lib.rs`).**
+- **Keyboard shortcuts follow the typed letter, so `Ctrl+A` on AZERTY selects text instead of matching `Ctrl+Q` (`frontend/instagram-tools.js`, `frontend/downloader.js`).**
+- **Linux packages no longer ship world-writable files when built from a Windows drive in WSL (`electron-linux/scripts/dist.js`, `electron-linux/scripts/after-pack.js`).**
+
 ## [2.5.7] - 2026-12-25
 
 ### Added
