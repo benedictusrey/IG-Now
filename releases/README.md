@@ -28,7 +28,7 @@ releases/
 
 | Version | Date | Status | Highlights |
 | --- | --- | --- | --- |
-| [v2.5.8](https://github.com/benedictusrey/IG-Now/releases/tag/v2.5.8) | 2026-12-30 | Current | Independent IG-Now audio engine (issue #16), `ignow://` links and Open Instagram URL dialog (issue #17), `Ctrl/Cmd+Q` (issue #19), Keep running in background setting (issue #20) |
+| [v2.5.8](https://github.com/benedictusrey/IG-Now/releases/tag/v2.5.8) | 2026-12-30 | Current | Own audio engine (issue #16), Instagram links (issue #17), `Ctrl/Cmd+Q` (issue #19), Keep running in background (issue #20) |
 | [v2.5.7](https://github.com/benedictusrey/IG-Now/releases/tag/v2.5.7) | 2026-12-25 | Published | Sidebar Refresh, Rust consolidation, cross-platform fixes |
 | [v2.5.6](https://github.com/benedictusrey/IG-Now/releases/tag/v2.5.6) | 2026-12-24 | Published | Settings modal & main tray menu, borderless title bar with SVG window controls (issue #15), built-in SHA-256 updater (issue #12), hide corner download button (issue #13), sidebar Following button (issue #10), smart active audio detection + EarTrumpet-friendly Core Audio controller + live monitor + appearance modes (issue #14) |
 | [v2.5.5](https://github.com/benedictusrey/IG-Now/releases/tag/v2.5.5) | 2026-12-20 | Published | Native layout-safe zoom + `Ctrl/Cmd + / - / 0` shortcuts (issue #11), tray `Following` shortcut (issue #10), smart Rust media detection (`media_detect.rs`), Windows WebView2 low-memory tray mode (`memory.rs`), leaner renderer caches/observers, and shared Rust `ig-now-backend` RPC engine for Electron-for-Linux |
@@ -48,11 +48,9 @@ See [`versions.json`](versions.json) for the same data in structured form, and
 
 1. Bump the version (`package.json`, `src-tauri/Cargo.toml`, `src-tauri/tauri.conf.json`, `electron-linux/package.json`) and
    update `CHANGELOG.md` / `RELEASE_NOTES.md` / `README.md`.
-2. Tag and push (`git tag vX.Y.Z && git push origin vX.Y.Z`) so
-   `.github/workflows/release.yml` builds all platform targets.
-3. Locally: `mkdir releases/versions/vX.Y.Z/binaries`, copy the CI-produced
-   assets (plus their `checksums.txt` / `SHA256SUMS.txt`) into it, and drop a short
-   `README.md` beside them noting provenance.
+2. Build Windows and Linux locally, then create a draft release for the tag with those files.
+3. Run the **Release** workflow by hand (`macos-only`) to add the macOS files, then upload
+   `checksums.txt` / `SHA256SUMS.txt` covering every file and publish the draft.
 4. Add an entry to `versions.json` and a row to the table above.
 
 ## 🔐 Checksums

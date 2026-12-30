@@ -7,30 +7,25 @@ All notable changes to **IG-Now** are documented here. The format follows [Keep 
 ## [2.5.8] - 2026-12-30
 
 ### Added
-- **Dedicated IG-Now Audio Engine for Tauri & Electron-for-Linux ([issue #16](https://github.com/benedictusrey/IG-Now/issues/16), `src-tauri/src/audio/`, `electron-linux/main.js`, `electron-linux/backend.js`, `frontend/instagram-tools.js`):** Replaced the legacy dummy-session Core Audio code with a WebView-first `AudioEngine` (`AudioDesiredState`, `AudioStateMachine`, `ICoreWebView2_8::add_IsDocumentPlayingAudioChanged`, `SetIsMuted`, `ICoreWebView2Environment8::GetProcessInfos`) so Windows Volume Mixer binds real WebView2 audio directly to a single `IG-Now` entry (with no separate `Microsoft Edge WebView2` session), while unifying macOS/Linux/Electron audio silencing through `syncElectronAudio` and `window.__ignowSyncAudioState`.
-- **Unmuted Audio by Default & Persistent Mute Preference (`electron-linux/backend.js`, `src-tauri/src/lib.rs`, `frontend/instagram-tools.js`):** Enabled unmuted autoplay on Linux Electron and WebKitGTK, defended cold-start active videos against Instagram React hydration re-mutes, and persisted explicit video mute/unmute choices to `settings.json::muteReelsByDefault` across launches (while keeping search cards, hide-to-tray, and `muteAppAudio` isolated).
-- **Open Instagram Links in IG-Now ([issue #17](https://github.com/benedictusrey/IG-Now/issues/17), `src-tauri/src/deep_link.rs`, `src-tauri/src/single_instance.rs`, `src-tauri/Info.plist`, `electron-linux/main.js`, `frontend/instagram-tools.js`, `docs/open-in-ignow.user.js`):** Added hardened `ignow://` protocol registration across Windows (`HKCU\Software\Classes\ignow` with verbatim-prefix stripping), macOS (`CFBundleURLTypes` + `RunEvent::Opened`), and Linux (`setAsDefaultProtocolClient` + `.desktop` schemes), zero-dependency token-authenticated loopback single-instance forwarding dispatched on the UI thread, strict URL validation parity (`m.instagram.com` normalization, `/linkshim` & `/l.php` open-redirect blocking, double-slash & encoded CRLF/backslash rejection, 2048-byte cap), accessible wheel-isolated **Places -> Open Instagram URL...** + `Ctrl+L` / `Cmd+L` modal dialog, and an optional Electron-safe companion userscript.
-- **Quit Hotkey & Expanded Shortcuts Menu ([issue #19](https://github.com/benedictusrey/IG-Now/issues/19), `src-tauri/src/lib.rs`, `src-tauri/src/tray.rs`, `electron-linux/main.js`, `frontend/instagram-tools.js`, `frontend/downloader.js`):** Added `Ctrl+Q` / `Cmd+Q` (`quit_app`) in both the Instagram and Downloader windows and expanded Tray **How to IG-Now** with shortcuts for Open URL, Refresh, Settings, and Quit.
-- **Keep Running in Background Toggle ([issue #20](https://github.com/benedictusrey/IG-Now/issues/20), `src-tauri/src/settings.rs`, `src-tauri/src/lib.rs`, `electron-linux/main.js`, `frontend/instagram-tools.js`):** Added persisted `closeToTray` (`true` by default) in Settings -> General so users can disable background tray persistence and quit cleanly on `Alt+F4`, OS Close, or borderless `X`.
+- Own audio engine: one IG-Now entry in Windows Volume Mixer, with its own saved level per output device ([#16](https://github.com/benedictusrey/IG-Now/issues/16)).
+- Instagram links open in IG-Now through `ignow://`, `Ctrl/Cmd+L` and an optional userscript ([#17](https://github.com/benedictusrey/IG-Now/issues/17)).
+- `Ctrl/Cmd+Q` quits, and the tray lists more shortcuts ([#19](https://github.com/benedictusrey/IG-Now/issues/19)).
+- **Keep running in background** setting ([#20](https://github.com/benedictusrey/IG-Now/issues/20)).
+- Videos start with sound on new installs, and the mute choice is saved.
 
 ### Fixed
-- **IG-Now's mixer level is independent of other WebView2 apps (`src-tauri/src/audio/levels.rs`, `src-tauri/src/audio/mixer.rs`):** Windows saves one level for everything played through `msedgewebview2.exe`, so IG-Now could start at TubeNow's volume or mute. IG-Now now keeps its own level per output device, saves mixer changes as they happen, follows output device changes at once, and gives the shared level back when it exits (or on the next run if it was closed by force).
-- **Instagram's mute icon on Reels matches the sound again (`frontend/instagram-tools.js`):** Instagram moved the button outside the video's container, so IG-Now no longer found it and the first click could seem to do nothing.
-- **The Following button is back in the sidebar (`frontend/instagram-tools.js`):** Instagram's sidebar no longer uses a `nav` element, so IG-Now could not find where to put it.
-- **"Show corner download button" applies at once when turned on (`frontend/instagram-tools.js`),** without a reload.
-- **The mixer icon is set before the name (`src-tauri/src/audio/mixer.rs`),** because Windows Settings reads both only once.
-- **`Ctrl+Q` works on every page in the main window (`src-tauri/src/lib.rs`, `electron-linux/main.js`),** and tray Quit and Restart use the same clean exit.
-- **`ignow://` stays with the installed app and is removed by the setup uninstaller (`src-tauri/src/deep_link.rs`, `src-tauri/windows/hooks.nsh`).**
-- **Simultaneous launches open one IG-Now (`src-tauri/src/single_instance.rs`).**
-- **Linux updates match the installed package type (`src-tauri/src/updater.rs`).**
-- **Instagram's mute button in non-English interfaces, and earlier-unmuted Reels ignoring a later mute (`frontend/instagram-tools.js`).**
-- **Unmuted Reels no longer return muted after hide and restore on Linux (`frontend/instagram-tools.js`).**
-- **Settings stay current after full page loads on Windows and macOS (`get_settings`, `src-tauri/src/lib.rs`).**
-- **Keyboard shortcuts follow the typed letter, so `Ctrl+A` on AZERTY selects text instead of matching `Ctrl+Q` (`frontend/instagram-tools.js`, `frontend/downloader.js`).**
-- **Linux packages no longer ship world-writable files when built from a Windows drive in WSL (`electron-linux/scripts/dist.js`, `electron-linux/scripts/after-pack.js`).**
+- Following button missing from Instagram's current sidebar.
+- **Show corner download button** needed a reload after being turned on.
+- Instagram's mute button out of step with IG-Now on Reels, and ignored in non-English interfaces.
+- Earlier-unmuted Reels ignored a later mute, and on Linux came back muted after hiding.
+- Settings went stale after a full page load on Windows and macOS.
+- `Ctrl+A` on AZERTY keyboards was read as `Ctrl+Q`.
+- Simultaneous launches could open two windows.
+- Linux updates could offer the wrong package type.
+- Linux packages built in WSL contained world-writable files.
 
 ### Changed
-- **Releases start only on demand (`.github/workflows/release.yml`):** Pushing a tag no longer starts a macOS build.
+- Releases start only on demand. Pushing a tag no longer starts a macOS build.
 
 ## [2.5.7] - 2026-12-25
 

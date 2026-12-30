@@ -10,10 +10,10 @@
       "status": "current",
       "releaseUrl": "https://github.com/benedictusrey/IG-Now/releases/tag/v2.5.8",
       "highlights": [
-        "Dedicated IG-Now Audio Engine for Tauri and Electron-for-Linux (issue #16): binds real WebView2 audio directly to a single IG-Now Windows Volume Mixer entry with no separate Microsoft Edge WebView2 entry, unified Electron/JS mute sync, unmuted audio by default on fresh installs, and persisted mute preference across launches",
-        "Hardened opening of instagram.com links in IG-Now (issue #17): OS ignow:// protocol across Windows, macOS, and Linux with main-thread token-authenticated single-instance forwarding, strict open-redirect/linkshim validation parity (including m.instagram.com), wheel-isolated Tray Places Open Instagram URL... + Ctrl+L / Cmd+L dialog, and optional companion userscript",
-        "Global Ctrl+Q / Cmd+Q quit hotkey in both main and Downloader windows plus expanded How to IG-Now shortcut hints (issue #19)",
-        "Persisted Keep running in background (closeToTray) setting in Settings > General so Alt+F4, OS Close, and borderless X can quit cleanly without staying in the tray (issue #20)"
+        "Own audio engine with one Windows Volume Mixer entry and a saved level per output device (issue #16)",
+        "Instagram links open in IG-Now through ignow://, Ctrl/Cmd+L and an optional userscript (issue #17)",
+        "Ctrl/Cmd+Q quits from any page (issue #19)",
+        "Keep running in background setting (issue #20)"
       ],
       "documents": {
         "releaseNotes": "RELEASE_NOTES.md",
