@@ -820,6 +820,8 @@ pub fn launch_instagram_with_url(
     // top system bar and the bottom taskbar (also applied for the
     // autostart-hidden case so restoring shows the right geometry).
     fit_window_to_work_area(&window);
+    #[cfg(windows)]
+    quit_on_ctrl_q(&window);
     if let Some(engine) = app.try_state::<std::sync::Arc<audio::AudioEngine>>() {
         engine.attach(&window);
         engine.sync(app, saved_settings.mute_app_audio, start_minimized);
@@ -1010,6 +1012,69 @@ fn prepare_to_leave(app: &AppHandle) {
     if let Some(inst) = app.try_state::<single_instance::SingleInstance>() {
         inst.release();
     }
+}
+
+/// Ctrl+Q as Windows reports it: the key code already follows the keyboard
+/// layout, so Ctrl+A on AZERTY is not a match. AltGr arrives as Ctrl+Alt.
+#[cfg(any(windows, test))]
+fn is_quit_accelerator(key: u32, ctrl: bool, shift: bool, alt: bool) -> bool {
+    key == u32::from(b'Q') && ctrl && !shift && !alt
+}
+
+/// Quit on Ctrl+Q whatever page is open. The page's own handler only works on
+/// instagram.com, because no other site may call IG-Now's commands.
+#[cfg(windows)]
+fn quit_on_ctrl_q(window: &tauri::WebviewWindow) {
+    use webview2_com::{
+        AcceleratorKeyPressedEventHandler,
+        Microsoft::Web::WebView2::Win32::{
+            COREWEBVIEW2_KEY_EVENT_KIND_KEY_DOWN, COREWEBVIEW2_PHYSICAL_KEY_STATUS,
+        },
+    };
+    use windows::Win32::UI::Input::KeyboardAndMouse::{
+        GetKeyState, VIRTUAL_KEY, VK_CONTROL, VK_MENU, VK_SHIFT,
+    };
+    fn held(key: VIRTUAL_KEY) -> bool {
+        unsafe { GetKeyState(i32::from(key.0)) < 0 }
+    }
+    let app = window.app_handle().clone();
+    let _ = window.with_webview(move |view| {
+        let handler = AcceleratorKeyPressedEventHandler::create(Box::new(move |_, args| {
+            let Some(args) = args else {
+                return Ok(());
+            };
+            let mut kind = Default::default();
+            let mut key = 0;
+            let mut status = COREWEBVIEW2_PHYSICAL_KEY_STATUS::default();
+            unsafe {
+                args.KeyEventKind(&mut kind)?;
+                args.VirtualKey(&mut key)?;
+                args.PhysicalKeyStatus(&mut status)?;
+            }
+            if kind != COREWEBVIEW2_KEY_EVENT_KIND_KEY_DOWN
+                || !is_quit_accelerator(key, held(VK_CONTROL), held(VK_SHIFT), held(VK_MENU))
+            {
+                return Ok(());
+            }
+            unsafe { args.SetHandled(true)? };
+            if !status.WasKeyDown.as_bool() {
+                // Leave WebView2's callback before tearing the window down.
+                let app = app.clone();
+                std::thread::spawn(move || {
+                    let handle = app.clone();
+                    let _ = app.run_on_main_thread(move || quit_application_cleanly(&handle));
+                });
+            }
+            Ok(())
+        }));
+        let mut token = 0;
+        if let Err(error) = unsafe {
+            view.controller()
+                .add_AcceleratorKeyPressed(&handler, &mut token)
+        } {
+            eprintln!("[IG-Now] Ctrl+Q works on Instagram pages only: {error}");
+        }
+    });
 }
 
 pub(crate) fn quit_application_cleanly(app: &AppHandle) {
@@ -3468,5 +3533,18 @@ mod download_tests {
         let tray = include_str!("tray.rs");
         assert!(tray.contains(r#""quit" => crate::quit_application_cleanly(app)"#));
         assert!(!tray.contains("app.exit(0)"));
+    }
+
+    #[test]
+    fn quit_accelerator_is_ctrl_q_only() {
+        use super::is_quit_accelerator;
+        assert!(is_quit_accelerator(0x51, true, false, false));
+        assert!(
+            !is_quit_accelerator(0x41, true, false, false),
+            "AZERTY Ctrl+A"
+        );
+        assert!(!is_quit_accelerator(0x51, true, true, false));
+        assert!(!is_quit_accelerator(0x51, true, false, true), "AltGr");
+        assert!(!is_quit_accelerator(0x51, false, false, false));
     }
 }

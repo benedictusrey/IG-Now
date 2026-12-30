@@ -608,11 +608,7 @@ function buildTrayMenu() {
     { type: "separator" },
     {
       label: "Quit IG-Now",
-      click: () => {
-        isQuitting = true;
-        backend.shutdown();
-        app.exit(0);
-      },
+      click: () => quitCleanly(),
     },
   ];
   return Menu.buildFromTemplate(template);
@@ -846,6 +842,13 @@ async function createInstagramWindow(startMinimized = false, initialUrl = null) 
     }
   };
   instagramWin.webContents.on("dom-ready", applySavedZoom);
+
+  // Works on every page; the in-page handler only runs on instagram.com.
+  instagramWin.webContents.on("before-input-event", (event, input) => {
+    if (!backend.isQuitShortcut(input)) return;
+    event.preventDefault();
+    quitCleanly();
+  });
 
   instagramWin.webContents.on("did-finish-load", () => {
     if (instagramWin && !instagramWin.isDestroyed()) {
@@ -1269,6 +1272,13 @@ async function downloadPostSelectionCmd({ post, itemIndex, formatId, mode, custo
   );
 }
 
+function quitCleanly() {
+  isQuitting = true;
+  syncElectronAudio({ hidden: true });
+  backend.shutdown();
+  app.exit(0);
+}
+
 async function handleIpcCommand(event, command, rawArgs = {}) {
   const frameUrl = event.senderFrame?.url || "";
   const fromIg =
@@ -1496,10 +1506,7 @@ async function handleIpcCommand(event, command, rawArgs = {}) {
       app.exit(0);
       return null;
     case "quit_app":
-      isQuitting = true;
-      syncElectronAudio({ hidden: true });
-      backend.shutdown();
-      app.exit(0);
+      quitCleanly();
       return null;
     case "get_audio_status": {
       const muted = Boolean(

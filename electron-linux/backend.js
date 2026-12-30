@@ -476,7 +476,18 @@ function getLinuxStartupSwitches(platform = process.platform, argv = process.arg
   return switches;
 }
 
+/** Ctrl+Q by the letter typed; by key position only on layouts without a Latin Q. */
+function isQuitShortcut(input) {
+  if (input?.type !== "keyDown" || input.isAutoRepeat) return false;
+  if (!input.control || input.alt || input.shift || input.meta) return false;
+  const key = String(input.key || "").toLowerCase();
+  if (key === "q") return true;
+  const noLatinKey = !key || key === "unidentified" || (key.length === 1 && key > "\u024f");
+  return noLatinKey && input.code === "KeyQ";
+}
+
 module.exports = {
+  isQuitShortcut,
   DEFAULT_UA,
   RustBackendClient,
   rpc,

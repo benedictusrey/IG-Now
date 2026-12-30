@@ -691,3 +691,13 @@ test("release packaging goes through the mode-safe scripts", () => {
   assert.equal(pkg.build.afterPack, "scripts/after-pack.js");
   assert.match(pkg.scripts.dist, /scripts\/dist\.js/);
 });
+
+test("isQuitShortcut follows the typed letter and ignores repeats", () => {
+  const key = (o) => ({ type: "keyDown", control: true, alt: false, shift: false, meta: false, isAutoRepeat: false, ...o });
+  assert.equal(backend.isQuitShortcut(key({ key: "q", code: "KeyA" })), true);
+  assert.equal(backend.isQuitShortcut(key({ key: "a", code: "KeyQ" })), false);
+  assert.equal(backend.isQuitShortcut(key({ key: "\u0439", code: "KeyQ" })), true);
+  assert.equal(backend.isQuitShortcut(key({ key: "q", code: "KeyQ", alt: true })), false);
+  assert.equal(backend.isQuitShortcut(key({ key: "q", code: "KeyQ", isAutoRepeat: true })), false);
+  assert.equal(backend.isQuitShortcut(key({ key: "q", code: "KeyQ", type: "keyUp" })), false);
+});
