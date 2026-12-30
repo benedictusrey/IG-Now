@@ -1,7 +1,7 @@
 //! IG-Now's audio engine: one place decides whether IG-Now is silent.
 //!
 //!   web_view_muted      = manual_mute || window_hidden
-//!   Windows mixer muted = manual_mute, or whatever the user set in the mixer
+//!   Windows mixer level = the user's own for each device (`levels.rs`), muted by manual_mute
 //!
 //! On Windows, `ICoreWebView2_8::SetIsMuted` silences WebView2 directly before
 //! touching the Windows Volume Mixer, `IsDocumentPlayingAudioChanged` wakes the
@@ -78,6 +78,19 @@ struct Shared {
     #[cfg_attr(not(any(windows, test)), allow(dead_code))]
     playing: bool,
     generation: u64,
+    /// The user moved a level in the Windows mixer.
+    mixer_changed: bool,
+    leaving: bool,
+    worker_running: bool,
+}
+
+/// What the mixer worker should do next.
+#[cfg(any(windows, test))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Work {
+    Leave,
+    Pass(u64, AudioDesiredState),
+    SaveLevels,
 }
 
 /// Tracks the latest desired state and a monotonic generation counter so stale
@@ -113,11 +126,8 @@ impl AudioStateMachine {
 
     #[cfg(any(windows, test))]
     fn is_stale(&self, generation: u64) -> bool {
-        self.shared
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .generation
-            != generation
+        let shared = self.shared.lock().unwrap_or_else(|p| p.into_inner());
+        shared.leaving || shared.generation != generation
     }
 
     #[cfg(any(windows, test))]
@@ -138,14 +148,67 @@ impl AudioStateMachine {
             .playing
     }
 
-    #[cfg(windows)]
-    fn wait_for_change(&self, handled: u64) -> (u64, AudioDesiredState) {
+    #[cfg(any(windows, test))]
+    fn mixer_changed(&self) {
+        let mut shared = self.shared.lock().unwrap_or_else(|p| p.into_inner());
+        shared.mixer_changed = true;
+        self.changed.notify_all();
+    }
+
+    #[cfg(any(windows, test))]
+    fn wait_for_work(&self, handled: u64) -> Work {
         let guard = self.shared.lock().unwrap_or_else(|p| p.into_inner());
-        let shared = self
+        let mut shared = self
             .changed
-            .wait_while(guard, |shared| shared.generation == handled)
+            .wait_while(guard, |shared| {
+                !shared.leaving && !shared.mixer_changed && shared.generation == handled
+            })
             .unwrap_or_else(|p| p.into_inner());
-        (shared.generation, shared.desired)
+        if shared.leaving {
+            Work::Leave
+        } else if shared.generation != handled {
+            Work::Pass(shared.generation, shared.desired)
+        } else {
+            shared.mixer_changed = false;
+            Work::SaveLevels
+        }
+    }
+
+    /// Let a slider drag finish before saving, unless something else needs doing.
+    #[cfg(windows)]
+    fn settle(&self, handled: u64) {
+        let guard = self.shared.lock().unwrap_or_else(|p| p.into_inner());
+        drop(self.changed.wait_timeout_while(
+            guard,
+            std::time::Duration::from_millis(250),
+            |shared| !shared.leaving && shared.generation == handled,
+        ));
+    }
+
+    #[cfg(any(windows, test))]
+    fn worker_started(&self) {
+        let mut shared = self.shared.lock().unwrap_or_else(|p| p.into_inner());
+        shared.worker_running = true;
+    }
+
+    #[cfg(any(windows, test))]
+    fn worker_stopped(&self) {
+        let mut shared = self.shared.lock().unwrap_or_else(|p| p.into_inner());
+        shared.worker_running = false;
+        self.changed.notify_all();
+    }
+
+    /// Ask the worker to finish. Returns whether it did within `limit`.
+    #[cfg(any(windows, test))]
+    fn leave(&self, limit: std::time::Duration) -> bool {
+        let mut shared = self.shared.lock().unwrap_or_else(|p| p.into_inner());
+        shared.leaving = true;
+        self.changed.notify_all();
+        let (shared, _) = self
+            .changed
+            .wait_timeout_while(shared, limit, |shared| shared.worker_running)
+            .unwrap_or_else(|p| p.into_inner());
+        !shared.worker_running
     }
 }
 
@@ -220,13 +283,24 @@ impl AudioEngine {
         {
             let (engine, app) = (self.clone(), app.clone());
             self.worker.call_once(|| {
+                self.machine.worker_started();
                 let started = std::thread::Builder::new()
                     .name("ig-now-audio".into())
                     .spawn(move || engine.keep_mixer_in_step(app));
                 if let Err(error) = started {
+                    self.machine.worker_stopped();
                     eprintln!("[IG-Now][Audio] mixer worker did not start: {error}");
                 }
             });
+        }
+    }
+
+    /// Save the user's mixer levels and give Windows back the shared one. Call
+    /// after silencing the page, right before the app exits.
+    pub fn shutdown(self: &Arc<Self>) {
+        #[cfg(windows)]
+        if !self.machine.leave(std::time::Duration::from_millis(500)) {
+            eprintln!("[IG-Now][Audio] mixer worker did not finish in time");
         }
     }
 
@@ -373,16 +447,27 @@ impl AudioEngine {
 
     #[cfg(windows)]
     fn keep_mixer_in_step(self: Arc<Self>, app: AppHandle) {
-        let mut mixer = match mixer::Mixer::open(app.path().app_data_dir().ok()) {
+        let waker = self.clone();
+        let wake = Arc::new(move || waker.machine.mixer_changed());
+        let mut mixer = match mixer::Mixer::open(app.path().app_data_dir().ok(), wake) {
             Ok(mixer) => mixer,
             Err(error) => {
+                self.machine.worker_stopped();
                 eprintln!("[IG-Now][Audio] Windows mixer unavailable: {error}");
                 return;
             }
         };
         let mut handled = 0;
         loop {
-            let (generation, state) = self.machine.wait_for_change(handled);
+            let (generation, state) = match self.machine.wait_for_work(handled) {
+                Work::Pass(generation, state) => (generation, state),
+                Work::SaveLevels => {
+                    self.machine.settle(handled);
+                    mixer.save_changes();
+                    continue;
+                }
+                Work::Leave => break,
+            };
             handled = generation;
             // WebView2 opens its audio session a moment after playback starts.
             for attempt in 0..session_tries(self.machine.should_refresh(), state) {
@@ -410,6 +495,8 @@ impl AudioEngine {
                 }
             }
         }
+        mixer.restore_shared();
+        self.machine.worker_stopped();
     }
 }
 
@@ -518,5 +605,43 @@ mod tests {
         assert_eq!(session_tries(false, MANUAL), 4);
         machine.set_playing(false);
         assert!(!machine.should_refresh());
+    }
+
+    #[test]
+    fn a_mixer_change_wakes_the_worker_without_a_full_pass() {
+        let machine = AudioStateMachine::default();
+        let handled = machine.record_desired(VISIBLE);
+        machine.mixer_changed();
+        assert!(!machine.is_stale(handled), "no page work for a slider move");
+        assert_eq!(machine.wait_for_work(handled), Work::SaveLevels);
+        machine.record_desired(MANUAL);
+        assert!(matches!(
+            machine.wait_for_work(handled),
+            Work::Pass(_, MANUAL)
+        ));
+    }
+
+    #[test]
+    fn leaving_wins_over_everything_and_is_acknowledged() {
+        let machine = Arc::new(AudioStateMachine::default());
+        let handled = machine.record_desired(VISIBLE);
+        machine.worker_started();
+        let worker = {
+            let machine = machine.clone();
+            std::thread::spawn(move || {
+                assert_eq!(machine.wait_for_work(handled), Work::Leave);
+                machine.worker_stopped();
+            })
+        };
+        assert!(machine.leave(std::time::Duration::from_millis(500)));
+        worker.join().unwrap();
+    }
+
+    #[test]
+    fn leaving_without_a_worker_does_not_wait() {
+        let machine = AudioStateMachine::default();
+        let start = std::time::Instant::now();
+        assert!(machine.leave(std::time::Duration::from_millis(500)));
+        assert!(start.elapsed().as_millis() < 100);
     }
 }
