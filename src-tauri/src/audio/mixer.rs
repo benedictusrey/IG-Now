@@ -190,6 +190,12 @@ impl Mixer {
                 }
                 return Ok((id, session));
             }
+            // Windows Settings reads the icon and name once, when the session
+            // appears, so set them before anything else and the icon first.
+            if let Some(icon) = &self.icon {
+                control.SetIconPath(icon, std::ptr::null())?;
+            }
+            control.SetDisplayName(&HSTRING::from(APP_DISPLAY_NAME), std::ptr::null())?;
             let watcher: IAudioSessionEvents = Watcher {
                 device: device.clone(),
                 report: self.report.clone(),
@@ -214,10 +220,6 @@ impl Mixer {
             set_level(control, level)?;
             control.SetDuckingPreference(true)?;
             control.SetGroupingParam(&IG_NOW_AUDIO_GROUP, std::ptr::null())?;
-            control.SetDisplayName(&HSTRING::from(APP_DISPLAY_NAME), std::ptr::null())?;
-            if let Some(icon) = &self.icon {
-                control.SetIconPath(icon, std::ptr::null())?;
-            }
             Ok((id, session))
         }
     }
