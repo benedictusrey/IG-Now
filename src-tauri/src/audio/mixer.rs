@@ -693,6 +693,11 @@ mod tests {
         assert_eq!(mixer.levels.get(&stream.device).volume, 0.6);
     }
 
+    /// Windows saves the level of an open session a few seconds late.
+    fn let_windows_save() {
+        std::thread::sleep(std::time::Duration::from_secs(7));
+    }
+
     /// Another app with the same program path: this test program, started again.
     /// It prints the level it starts at, then sets each level it is told to.
     struct OtherApp {
@@ -757,15 +762,13 @@ mod tests {
     #[test]
     #[ignore = "needs an output device"]
     fn another_app_never_starts_at_ig_nows_level_after_ig_now_quits() {
-        let (mut other, _) = OtherApp::start();
-        other.set(0.8, false);
-        other.quit();
-        let stream = Stream::open();
+        let stream = Stream::inherited(0.8, false);
         let mut mixer = mixer();
         mixer.apply(&me(), false);
         stream.set(0.3, true);
         mixer.apply(&me(), true);
         mixer.restore_shared();
+        let_windows_save();
         let (other, level) = OtherApp::start();
         assert_eq!(level, "(0.8, false)");
         other.quit();
@@ -783,6 +786,7 @@ mod tests {
         assert_eq!(stream.level(), (1.0, false), "IG-Now is not moved");
         mixer.restore_shared();
         other.quit();
+        let_windows_save();
         let (other, level) = OtherApp::start();
         assert_eq!(level, "(0.2, false)");
         other.quit();

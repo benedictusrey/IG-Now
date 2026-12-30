@@ -82,7 +82,7 @@ struct Shared {
     #[cfg_attr(not(any(windows, test)), allow(dead_code))]
     mixer_changed: bool,
     /// A session or output device appeared: look until it is found.
-    #[cfg_attr(not(any(windows, test)), allow(dead_code))]
+    #[cfg_attr(not(windows), allow(dead_code))]
     sessions_changed: bool,
     #[cfg_attr(not(any(windows, test)), allow(dead_code))]
     leaving: bool,
