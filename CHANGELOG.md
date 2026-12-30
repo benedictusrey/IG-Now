@@ -16,6 +16,8 @@ All notable changes to **IG-Now** are documented here. The format follows [Keep 
 ### Fixed
 - **IG-Now's mixer level is independent of other WebView2 apps (`src-tauri/src/audio/levels.rs`, `src-tauri/src/audio/mixer.rs`):** Windows saves one level for everything played through `msedgewebview2.exe`, so IG-Now could start at TubeNow's volume or mute. IG-Now now keeps its own level per output device, saves mixer changes as they happen, follows output device changes at once, and gives the shared level back when it exits (or on the next run if it was closed by force).
 - **Instagram's mute icon on Reels matches the sound again (`frontend/instagram-tools.js`):** Instagram moved the button outside the video's container, so IG-Now no longer found it and the first click could seem to do nothing.
+- **The Following button is back in the sidebar (`frontend/instagram-tools.js`):** Instagram's sidebar no longer uses a `nav` element, so IG-Now could not find where to put it.
+- **"Show corner download button" applies at once when turned on (`frontend/instagram-tools.js`),** without a reload.
 - **The mixer icon is set before the name (`src-tauri/src/audio/mixer.rs`),** because Windows Settings reads both only once.
 - **`Ctrl+Q` works on every page in the main window (`src-tauri/src/lib.rs`, `electron-linux/main.js`),** and tray Quit and Restart use the same clean exit.
 - **`ignow://` stays with the installed app and is removed by the setup uninstaller (`src-tauri/src/deep_link.rs`, `src-tauri/windows/hooks.nsh`).**

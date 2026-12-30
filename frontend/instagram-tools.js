@@ -5171,12 +5171,22 @@
   }
 
   function findSidebarContainer() {
+    const isRail = element => {
+      const rect = element.getBoundingClientRect();
+      return rect.width >= 44 && rect.width <= 360 && rect.left <= 60 && rect.height >= 240;
+    };
     const navs = Array.from(document.querySelectorAll("nav, [role='navigation'], [data-ignow-sidebar]"));
-    for (const nav of navs) {
-      const rect = nav.getBoundingClientRect();
-      if (rect.width >= 44 && rect.width <= 360 && rect.left <= 60 && rect.height >= 240) {
-        return nav;
+    const nav = navs.find(isRail);
+    if (nav) return nav;
+    // Instagram's sidebar can be plain divs, with the footer as the only nav.
+    for (const home of document.querySelectorAll("a[href='/']")) {
+      if (home.closest("main, article, [role='dialog']")) continue;
+      let rail = null;
+      for (let el = home.parentElement; el && el !== document.body; el = el.parentElement) {
+        if (isRail(el)) rail = el;
+        else if (rail) break;
       }
+      if (rail) return rail;
     }
     return navs[0] || null;
   }
@@ -5761,6 +5771,10 @@
         document.addEventListener("readystatechange", onReadyState);
       }
       return;
+    }
+    if (state.settings.showImageDownloadButton && docEl.classList.contains("ignow-hide-image-dl")) {
+      queueImagesInNode(document.body);
+      visibilityScanHook?.();
     }
     docEl.classList.toggle("ignow-hide-image-dl", !state.settings.showImageDownloadButton);
     docEl.classList.toggle("ignow-borderless", Boolean(activeBorderless));

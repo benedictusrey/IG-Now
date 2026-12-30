@@ -3099,6 +3099,38 @@ test("View Image popup regressions: menu click beats overlapping download btn, b
   }
 });
 
+test("the Following button mounts when Instagram's sidebar is not a nav element", () => {
+  // Structure seen on instagram.com on 2026-12-30: plain divs, and the only nav is the footer.
+  const dom = new JSDOM(`<!doctype html><html><body>
+    <div id="rail"><div id="column">
+      <div><a href="/" role="link"><svg aria-label="Instagram"></svg></a></div>
+      <div id="items"><div id="home-row"><span><a href="/" role="link"><svg aria-label="Home"></svg></a></span></div>
+        <div><a href="/reels/"><svg aria-label="Reels"></svg></a></div></div>
+      <div><div role="button"><svg aria-label="Settings"></svg><span>More</span></div></div>
+    </div></div>
+    <main><article><a href="/" id="feed-link">x</a></article><nav id="footer"><a href="/about/">About</a></nav></main>
+  </body></html>`, { url: "https://www.instagram.com/", runScripts: "outside-only", pretendToBeVisual: true });
+  const doc = dom.window.document;
+  setRect(doc.getElementById("rail"), { left: 0, top: 0, width: 72, height: 1000 });
+  setRect(doc.getElementById("column"), { left: 0, top: 0, width: 72, height: 1000 });
+  setRect(doc.getElementById("items"), { left: 12, top: 72, width: 48, height: 600 });
+  setRect(doc.getElementById("footer"), { left: 990, top: 147, width: 287, height: 41 });
+  setRect(doc.body, { left: 0, top: 0, width: 1280, height: 1000 });
+  doc.querySelectorAll("#rail a").forEach(a => setRect(a, { left: 12, top: 178, width: 48, height: 56 }));
+  dom.window.__IG_SETTINGS__ = { showSidebarFollowingButton: true, autoCheckUpdates: false };
+  dom.window.__TAURI__ = { core: { invoke: async () => null } };
+  try {
+    dom.window.eval(fs.readFileSync(path.join(__dirname, "../../frontend", "instagram-tools.js"), "utf8"));
+    dom.window.__ignowTools.installSidebarBackButton();
+    const following = doc.querySelector(".ignow-sidebar-following");
+    assert(following, "Following must mount");
+    assert.equal(following.nextElementSibling, doc.getElementById("home-row"));
+    assert(following.classList.contains("ignow-sidebar-following--compact"));
+  } finally {
+    dom.window.close();
+  }
+});
+
 test("v2.5.6: Settings modal, borderless titlebar overlay, hide image download btn, sidebar Following, appearance, muteReelsByDefault, and updater UI", async () => {
   const invokes = [];
   const dom = new JSDOM("<!doctype html><html><body><nav><a href='/' aria-label='Home'>Home</a></nav><article><div role='presentation'><img src='https://scontent.cdninstagram.com/post.jpg' /></div></article></body></html>", {
@@ -3191,6 +3223,12 @@ test("v2.5.6: Settings modal, borderless titlebar overlay, hide image download b
     await new Promise(r => setTimeout(r, 20));
     assert(doc.documentElement.classList.contains("ignow-hide-image-dl"));
     assert.equal(doc.querySelector(".ignow-image-download-btn"), null);
+
+    // Turning it on again must not need a reload
+    dlToggle.checked = true;
+    dlToggle.dispatchEvent(new win.Event("change"));
+    await new Promise(r => setTimeout(r, 80));
+    assert(doc.querySelector(".ignow-image-download-btn"), "corner download button must come back at once");
 
     // Toggle sidebar Following off
     const folToggle = doc.getElementById("ignow-opt-showSidebarFollowingButton");
