@@ -1005,7 +1005,7 @@ pub fn setup_tray(app: &AppHandle) -> Result<(), Box<dyn Error>> {
                 }
             }
             "about" => show_about(app),
-            "quit" => app.exit(0),
+            "quit" => crate::quit_application_cleanly(app),
             _ => {}
         })
         .on_tray_icon_event(|tray, event| {

@@ -998,14 +998,22 @@ fn should_close_to_tray(app: &AppHandle) -> bool {
         .unwrap_or(true)
 }
 
-fn quit_application_cleanly(app: &AppHandle) {
+/// Everything that must happen before the process ends, however it ends.
+fn prepare_to_leave(app: &AppHandle) {
     if let Some(win) = app.get_webview_window(INSTAGRAM_WINDOW_LABEL) {
         let _ = win.eval("if (window.__onWindowHidden) window.__onWindowHidden();");
     }
     sync_audio_state(app, true);
+    if let Some(engine) = app.try_state::<std::sync::Arc<audio::AudioEngine>>() {
+        engine.shutdown();
+    }
     if let Some(inst) = app.try_state::<single_instance::SingleInstance>() {
         inst.release();
     }
+}
+
+pub(crate) fn quit_application_cleanly(app: &AppHandle) {
+    prepare_to_leave(app);
     app.exit(0);
 }
 
@@ -1140,9 +1148,7 @@ async fn download_update(
 
 #[tauri::command]
 fn restart_app(app: AppHandle) {
-    if let Some(inst) = app.try_state::<single_instance::SingleInstance>() {
-        inst.release();
-    }
+    prepare_to_leave(&app);
     app.restart();
 }
 
@@ -3455,5 +3461,12 @@ mod download_tests {
             second.is_some(),
             "acquisition must succeed again after guard is dropped"
         );
+    }
+
+    #[test]
+    fn tray_quit_uses_the_clean_exit() {
+        let tray = include_str!("tray.rs");
+        assert!(tray.contains(r#""quit" => crate::quit_application_cleanly(app)"#));
+        assert!(!tray.contains("app.exit(0)"));
     }
 }
