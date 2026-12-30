@@ -38,4 +38,13 @@ IG-Now now has its own audio engine, opens Instagram links, and lets you choose 
 
 Check your download against `checksums.txt`.
 
-Thanks to [@l6889l](https://github.com/l6889l) (#16, #17) and [@khewweifeng](https://github.com/khewweifeng) (#19, #20) for the reports and ideas.
+## Thank you
+
+These community members raised the issues and suggested the ideas behind v2.5.8:
+
+<a href="https://github.com/l6889l"><img alt="Issues #16, #17: @l6889l" src="https://img.shields.io/badge/issues%20%2316%20%2317-%40l6889l-e1306c?style=flat-square&logo=github"/></a> <a href="https://github.com/khewweifeng"><img alt="Issues #19, #20: @khewweifeng" src="https://img.shields.io/badge/issues%20%2319%20%2320-%40khewweifeng-4285f4?style=flat-square&logo=github"/></a>
+
+- **@l6889l** reported the Volume Mixer problem and suggested opening Instagram links in the app.
+- **@khewweifeng** suggested the quit shortcut, the longer shortcut list and the background setting.
+
+Have an idea or found a bug? [Open an issue](https://github.com/benedictusrey/IG-Now/issues/new).
