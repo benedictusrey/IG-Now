@@ -13,11 +13,14 @@ use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::sync::{
     atomic::{AtomicBool, Ordering},
-    Arc,
+    Arc, Mutex,
 };
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 const LOCK_FILE_NAME: &str = "instance.lock";
+/// Locked by the running instance. The system unlocks it after a crash.
+const GUARD_FILE_NAME: &str = "instance.guard";
+const TAKEOVER_WAIT: Duration = Duration::from_secs(3);
 const ACK_LINE: &str = "OK\n";
 const MAX_HANDOFF_BYTES: u64 = 4096;
 
@@ -43,6 +46,22 @@ pub struct SingleInstance {
     token: String,
     port: u16,
     stop: Arc<AtomicBool>,
+    guard: Mutex<Option<fs::File>>,
+}
+
+/// `Ok(None)` when another instance holds the guard.
+fn try_guard(lock_dir: &Path) -> std::io::Result<Option<fs::File>> {
+    fs::create_dir_all(lock_dir)?;
+    let file = fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(lock_dir.join(GUARD_FILE_NAME))?;
+    match file.try_lock() {
+        Ok(()) => Ok(Some(file)),
+        Err(fs::TryLockError::WouldBlock) => Ok(None),
+        Err(fs::TryLockError::Error(error)) => Err(error),
+    }
 }
 
 impl SingleInstance {
@@ -64,6 +83,8 @@ impl SingleInstance {
                 let _ = fs::remove_file(&self.lock_path);
             }
         }
+        // Closing the file unlocks it, so a restarted app can take over.
+        self.guard.lock().unwrap_or_else(|p| p.into_inner()).take();
     }
 }
 
@@ -173,6 +194,26 @@ impl SingleInstance {
         if try_handoff_to_existing(&lock_path, incoming_url) {
             return AcquireOutcome::HandedOff;
         }
+        // Of several launches at once, only the one holding the guard may become
+        // primary. The others wait for it to be ready and hand off to it.
+        let deadline = Instant::now() + TAKEOVER_WAIT;
+        let guard = loop {
+            match try_guard(lock_dir) {
+                Ok(Some(file)) => break Some(file),
+                Ok(None) => {}
+                Err(error) => {
+                    eprintln!("[IG-Now] Instance guard unavailable: {error}");
+                    break None;
+                }
+            }
+            if try_handoff_to_existing(&lock_path, incoming_url) {
+                return AcquireOutcome::HandedOff;
+            }
+            if Instant::now() >= deadline {
+                return AcquireOutcome::Failed("the running instance does not answer".into());
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        };
         let listener = match TcpListener::bind(("127.0.0.1", 0)) {
             Ok(l) => l,
             Err(err) => return AcquireOutcome::Failed(format!("bind failed: {err}")),
@@ -225,6 +266,7 @@ impl SingleInstance {
             token,
             port,
             stop,
+            guard: Mutex::new(guard),
         })
     }
 }
@@ -345,6 +387,56 @@ mod tests {
         );
         drop(next);
         drop(primary);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn simultaneous_launches_yield_one_primary() {
+        for round in 0..20 {
+            let dir = std::env::temp_dir().join(format!(
+                "ignow-instance-race-{}-{round}",
+                std::process::id()
+            ));
+            let _ = fs::remove_dir_all(&dir);
+            fs::create_dir_all(&dir).unwrap();
+            let barrier = Arc::new(std::sync::Barrier::new(8));
+            let launches: Vec<_> = (0..8)
+                .map(|_| {
+                    let (dir, barrier) = (dir.clone(), barrier.clone());
+                    std::thread::spawn(move || {
+                        barrier.wait();
+                        SingleInstance::try_acquire(&dir, None, |_| {})
+                    })
+                })
+                .collect();
+            let outcomes: Vec<_> = launches.into_iter().map(|t| t.join().unwrap()).collect();
+            let kinds: Vec<_> = outcomes.iter().map(AcquireOutcome::kind_name).collect();
+            assert_eq!(
+                kinds.iter().filter(|kind| **kind == "Primary").count(),
+                1,
+                "round {round}: {kinds:?}"
+            );
+            assert_eq!(kinds.iter().filter(|kind| **kind == "HandedOff").count(), 7);
+            drop(outcomes);
+            let _ = fs::remove_dir_all(&dir);
+        }
+    }
+
+    #[test]
+    fn a_released_instance_lets_the_restarted_app_take_over() {
+        let dir =
+            std::env::temp_dir().join(format!("ignow-instance-restart-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let first = SingleInstance::try_acquire(&dir, None, |_| {});
+        let AcquireOutcome::Primary(guard) = &first else {
+            panic!("expected Primary");
+        };
+        guard.release();
+        // The old process still holds its guard value while the new one starts.
+        let second = SingleInstance::try_acquire(&dir, None, |_| {});
+        assert_eq!(second.kind_name(), "Primary");
+        drop((first, second));
         let _ = fs::remove_dir_all(&dir);
     }
 }

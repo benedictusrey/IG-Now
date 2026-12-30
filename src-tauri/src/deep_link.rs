@@ -154,6 +154,27 @@ pub fn windows_protocol_command(exe_path: &str) -> Option<String> {
     Some(format!("\"{clean}\" \"%1\""))
 }
 
+/// The program in a registered open command: `"<program>" "%1"`.
+fn command_program(command: &str) -> Option<&str> {
+    command
+        .strip_prefix('"')?
+        .split_once('"')
+        .map(|(exe, _)| exe)
+}
+
+/// Whether this copy may own `ignow://`. A build folder never does, and a second
+/// copy does not take the links away from another one that still exists.
+fn should_register(existing_command: Option<&str>, exe: &str, existing_exe_exists: bool) -> bool {
+    let lower = exe.to_ascii_lowercase();
+    if lower.contains(r"\target\release\") || lower.contains(r"\target\debug\") {
+        return false;
+    }
+    match existing_command.and_then(command_program) {
+        Some(owner) => owner.eq_ignore_ascii_case(exe) || !existing_exe_exists,
+        None => true,
+    }
+}
+
 /// Registers `ignow://` under `HKCU\Software\Classes\ignow` (per-user, no UAC)
 /// so clicking `ignow://` links in browsers launches or forwards to IG-Now.
 #[cfg(windows)]
@@ -162,7 +183,8 @@ pub fn register_windows_url_protocol() {
     use std::os::windows::ffi::OsStrExt;
     use windows::core::PCWSTR;
     use windows::Win32::System::Registry::{
-        RegCloseKey, RegCreateKeyW, RegSetValueExW, HKEY, HKEY_CURRENT_USER, REG_SZ,
+        RegCloseKey, RegCreateKeyW, RegGetValueW, RegSetValueExW, HKEY, HKEY_CURRENT_USER, REG_SZ,
+        RRF_RT_REG_SZ,
     };
 
     let Ok(exe) = std::env::current_exe() else {
@@ -202,6 +224,37 @@ pub fn register_windows_url_protocol() {
             .unwrap_or(PCWSTR::null());
         let _ = RegSetValueExW(hkey, name_ptr, None, REG_SZ, Some(val_bytes));
         let _ = RegCloseKey(hkey);
+    }
+
+    fn registered_command() -> Option<String> {
+        let key = to_wide(r"Software\Classes\ignow\shell\open\command");
+        let mut text = [0u16; 2048];
+        let mut bytes = std::mem::size_of_val(&text) as u32;
+        let read = unsafe {
+            RegGetValueW(
+                HKEY_CURRENT_USER,
+                PCWSTR(key.as_ptr()),
+                PCWSTR::null(),
+                RRF_RT_REG_SZ,
+                None,
+                Some(text.as_mut_ptr().cast()),
+                Some(&mut bytes),
+            )
+        };
+        if read.is_err() {
+            return None;
+        }
+        let end = text.iter().position(|c| *c == 0)?;
+        Some(String::from_utf16_lossy(&text[..end]))
+    }
+
+    let existing = registered_command();
+    let owner_exists = existing
+        .as_deref()
+        .and_then(command_program)
+        .is_some_and(|owner| std::path::Path::new(owner).is_file());
+    if !should_register(existing.as_deref(), &clean_exe, owner_exists) {
+        return;
     }
 
     let icon_val = format!("{clean_exe},0");
@@ -308,5 +361,45 @@ mod tests {
         );
         assert_eq!(windows_protocol_command("C:\\Bad\"Quote\\IG-Now.exe"), None);
         assert_eq!(windows_protocol_command("C:\\Bad\nLine\\IG-Now.exe"), None);
+    }
+
+    #[test]
+    fn ignow_links_stay_with_the_installed_app() {
+        const APP: &str = r"C:\Apps\IG-Now\IG-Now.exe";
+        assert!(should_register(None, APP, false));
+        assert!(should_register(
+            Some(r#""C:\Gone\IG-Now.exe" "%1""#),
+            APP,
+            false
+        ));
+        assert!(!should_register(
+            Some(r#""C:\Other\IG-Now.exe" "%1""#),
+            APP,
+            true
+        ));
+        assert!(should_register(
+            Some(r#""c:\apps\ig-now\IG-Now.exe" "%1""#),
+            APP,
+            true
+        ));
+        assert!(!should_register(
+            None,
+            r"D:\src\target\release\IG-Now.exe",
+            false
+        ));
+        assert!(!should_register(
+            None,
+            r"D:\src\target\debug\IG-Now.exe",
+            false
+        ));
+    }
+
+    #[test]
+    fn the_registered_program_is_read_from_the_open_command() {
+        assert_eq!(
+            command_program(r#""C:\Program Files\IG-Now\IG-Now.exe" "%1""#),
+            Some(r"C:\Program Files\IG-Now\IG-Now.exe")
+        );
+        assert_eq!(command_program("garbage"), None);
     }
 }
