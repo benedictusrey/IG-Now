@@ -4,7 +4,7 @@ All notable changes to **IG-Now** are documented here. The format follows [Keep 
 
 ---
 
-## [2.5.8] - 2026-12-29
+## [2.5.8] - 2026-12-30
 
 ### Added
 - **Dedicated IG-Now Audio Engine for Tauri & Electron-for-Linux ([issue #16](https://github.com/benedictusrey/IG-Now/issues/16), `src-tauri/src/audio/`, `electron-linux/main.js`, `electron-linux/backend.js`, `frontend/instagram-tools.js`):** Replaced the legacy dummy-session Core Audio code with a WebView-first `AudioEngine` (`AudioDesiredState`, `AudioStateMachine`, `ICoreWebView2_8::add_IsDocumentPlayingAudioChanged`, `SetIsMuted`, `ICoreWebView2Environment8::GetProcessInfos`) so Windows Volume Mixer binds real WebView2 audio directly to a single `IG-Now` entry (with no separate `Microsoft Edge WebView2` session), while unifying macOS/Linux/Electron audio silencing through `syncElectronAudio` and `window.__ignowSyncAudioState`.
@@ -14,7 +14,7 @@ All notable changes to **IG-Now** are documented here. The format follows [Keep 
 - **Keep Running in Background Toggle ([issue #20](https://github.com/benedictusrey/IG-Now/issues/20), `src-tauri/src/settings.rs`, `src-tauri/src/lib.rs`, `electron-linux/main.js`, `frontend/instagram-tools.js`):** Added persisted `closeToTray` (`true` by default) in Settings -> General so users can disable background tray persistence and quit cleanly on `Alt+F4`, OS Close, or borderless `X`.
 
 ### Fixed
-- **IG-Now's mixer level is independent of other WebView2 apps (`src-tauri/src/audio/levels.rs`, `src-tauri/src/audio/mixer.rs`):** Windows saves one level for everything played through `msedgewebview2.exe`, so IG-Now could start at TubeNow's volume or mute. IG-Now now keeps its own level per output device, saves mixer changes as they happen, and restores the shared level when it exits.
+- **IG-Now's mixer level is independent of other WebView2 apps (`src-tauri/src/audio/levels.rs`, `src-tauri/src/audio/mixer.rs`):** Windows saves one level for everything played through `msedgewebview2.exe`, so IG-Now could start at TubeNow's volume or mute. IG-Now now keeps its own level per output device, saves mixer changes as they happen, follows output device changes at once, and gives the shared level back when it exits (or on the next run if it was closed by force).
 - **The mixer icon is set before the name (`src-tauri/src/audio/mixer.rs`),** because Windows Settings reads both only once.
 - **`Ctrl+Q` works on every page in the main window (`src-tauri/src/lib.rs`, `electron-linux/main.js`),** and tray Quit and Restart use the same clean exit.
 - **`ignow://` stays with the installed app and is removed by the setup uninstaller (`src-tauri/src/deep_link.rs`, `src-tauri/windows/hooks.nsh`).**

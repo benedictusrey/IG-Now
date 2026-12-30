@@ -79,8 +79,14 @@ struct Shared {
     playing: bool,
     generation: u64,
     /// The user moved a level in the Windows mixer.
+    #[cfg_attr(not(any(windows, test)), allow(dead_code))]
     mixer_changed: bool,
+    /// A session or output device appeared: look until it is found.
+    #[cfg_attr(not(any(windows, test)), allow(dead_code))]
+    sessions_changed: bool,
+    #[cfg_attr(not(any(windows, test)), allow(dead_code))]
     leaving: bool,
+    #[cfg_attr(not(any(windows, test)), allow(dead_code))]
     worker_running: bool,
 }
 
@@ -153,6 +159,20 @@ impl AudioStateMachine {
         let mut shared = self.shared.lock().unwrap_or_else(|p| p.into_inner());
         shared.mixer_changed = true;
         self.changed.notify_all();
+    }
+
+    #[cfg(windows)]
+    fn sessions_changed(&self) {
+        let mut shared = self.shared.lock().unwrap_or_else(|p| p.into_inner());
+        shared.sessions_changed = true;
+        shared.generation = shared.generation.wrapping_add(1);
+        self.changed.notify_all();
+    }
+
+    #[cfg(windows)]
+    fn take_sessions_changed(&self) -> bool {
+        let mut shared = self.shared.lock().unwrap_or_else(|p| p.into_inner());
+        std::mem::take(&mut shared.sessions_changed)
     }
 
     #[cfg(any(windows, test))]
@@ -448,8 +468,14 @@ impl AudioEngine {
     #[cfg(windows)]
     fn keep_mixer_in_step(self: Arc<Self>, app: AppHandle) {
         let waker = self.clone();
-        let wake = Arc::new(move || waker.machine.mixer_changed());
-        let mut mixer = match mixer::Mixer::open(app.path().app_data_dir().ok(), wake) {
+        let level_changed = Arc::new(move || waker.machine.mixer_changed());
+        let waker = self.clone();
+        let sessions_changed = Arc::new(move || waker.machine.sessions_changed());
+        let mut mixer = match mixer::Mixer::open(
+            app.path().app_data_dir().ok(),
+            level_changed,
+            sessions_changed,
+        ) {
             Ok(mixer) => mixer,
             Err(error) => {
                 self.machine.worker_stopped();
@@ -469,6 +495,7 @@ impl AudioEngine {
                 Work::Leave => break,
             };
             handled = generation;
+            let expect_new = self.machine.take_sessions_changed();
             // WebView2 opens its audio session a moment after playback starts.
             for attempt in 0..session_tries(self.machine.should_refresh(), state) {
                 if attempt > 0 {
@@ -482,15 +509,20 @@ impl AudioEngine {
                     break;
                 }
                 let mut processes = None;
-                let mut updated = 0;
+                let mut found = false;
                 for step in plan(state) {
                     match (step, &processes) {
                         (Step::WebView(_), _) => processes = self.confirm_web_view(&app),
-                        (Step::Mixer(muted), Some(ids)) => updated = mixer.apply(ids, muted),
+                        (Step::Mixer(muted), Some(ids)) => {
+                            let applied = mixer.apply(ids, muted);
+                            // Windows may list a new session a moment after announcing it.
+                            found = applied.new_sessions > 0
+                                || (applied.sessions > 0 && (!expect_new || attempt >= 3));
+                        }
                         (Step::Mixer(_), None) => {}
                     }
                 }
-                if updated > 0 {
+                if found {
                     break;
                 }
             }

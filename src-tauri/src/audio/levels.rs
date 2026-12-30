@@ -4,12 +4,13 @@
 //! WebView2 app plays through the same `msedgewebview2.exe`, so Windows' saved
 //! level may belong to another app. IG-Now keeps its own copy here instead.
 
-use std::collections::BTreeMap;
-use std::path::PathBuf;
+use std::collections::{BTreeMap, HashMap};
+use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
 const LEVELS_FILE: &str = "mixer-levels.json";
+const SHARED_FILE: &str = "mixer-shared.json";
 /// Written by earlier v2.5.8 builds; its job is done here now.
 const OLD_MUTE_OWNER_FILE: &str = "mixer-mute";
 
@@ -79,13 +80,13 @@ impl LevelStore {
     }
 
     /// Remember a level the user set in the mixer. While "Mute IG-Now" is on, the
-    /// mute seen there is IG-Now's own, so only the volume is taken.
+    /// mute seen there is IG-Now's own, so only the volume and an unmute are taken.
     /// Returns whether anything changed.
     pub fn observe(&mut self, device: &str, seen: Level, manual_mute: bool) -> bool {
         let saved = self.get(device);
         let next = Level {
             volume: seen.volume,
-            muted: if manual_mute { saved.muted } else { seen.muted },
+            muted: seen.muted && (saved.muted || !manual_mute),
         }
         .in_range();
         if next == saved {
@@ -99,13 +100,123 @@ impl LevelStore {
     }
 
     fn save(&self) -> Result<(), String> {
-        let Some(file) = &self.file else {
-            return Ok(());
+        write_json(self.file.as_deref(), &self.levels)
+    }
+}
+
+fn write_json(file: Option<&Path>, value: &impl Serialize) -> Result<(), String> {
+    let Some(file) = file else {
+        return Ok(());
+    };
+    let text = serde_json::to_string(value).map_err(|e| e.to_string())?;
+    let temp = crate::downloader::unique_temp_media_path_near(file, "levels", "tmp");
+    std::fs::write(&temp, text).map_err(|e| e.to_string())?;
+    crate::downloader::replace_file_atomically(&temp, file)
+}
+
+/// The level Windows has saved for all WebView2 apps on a device. IG-Now has to
+/// overwrite it while running and gives it back when it exits.
+pub struct SharedLevels {
+    file: Option<PathBuf>,
+    borrowed: BTreeMap<String, Borrowed>,
+    /// Other apps' open sessions and the level each was last seen at.
+    others: HashMap<String, Level>,
+}
+
+#[derive(Clone, Copy, PartialEq, Serialize, Deserialize)]
+struct Borrowed {
+    give_back: Level,
+    /// What IG-Now left there last, to tell its own level from another app's.
+    ours: Level,
+}
+
+/// Windows may round the volume it saves.
+fn same(a: Level, b: Level) -> bool {
+    a.muted == b.muted && (a.volume - b.volume).abs() < 0.005
+}
+
+impl SharedLevels {
+    /// Anything still in the file was not given back, because IG-Now was closed by force.
+    pub fn load(dir: Option<PathBuf>) -> Self {
+        let file = dir.map(|dir| dir.join(SHARED_FILE));
+        Self {
+            borrowed: file
+                .as_ref()
+                .and_then(|file| std::fs::read_to_string(file).ok())
+                .and_then(|text| serde_json::from_str(&text).ok())
+                .unwrap_or_default(),
+            file,
+            others: HashMap::new(),
+        }
+    }
+
+    /// A new IG-Now session started at `found`.
+    pub fn session_opened(&mut self, device: &str, found: Level) {
+        let give_back = match self.borrowed.get(device) {
+            Some(known) if same(found, known.ours) => known.give_back,
+            _ => found,
         };
-        let text = serde_json::to_string(&self.levels).map_err(|e| e.to_string())?;
-        let temp = crate::downloader::unique_temp_media_path_near(file, "levels", "tmp");
-        std::fs::write(&temp, text).map_err(|e| e.to_string())?;
-        crate::downloader::replace_file_atomically(&temp, file)
+        self.put(
+            device,
+            Borrowed {
+                give_back,
+                ours: found,
+            },
+        );
+    }
+
+    /// IG-Now's session is at `level` now, set by IG-Now or by the user.
+    pub fn wrote(&mut self, device: &str, level: Level) {
+        if let Some(known) = self.borrowed.get(device).copied() {
+            self.put(
+                device,
+                Borrowed {
+                    ours: level,
+                    ..known
+                },
+            );
+        }
+    }
+
+    /// Another app's open session is at `level`. Where it started says nothing,
+    /// because that may be IG-Now's level; a later change is that app's own.
+    pub fn other_seen(&mut self, device: &str, session: &str, level: Level) {
+        let before = self.others.insert(session.to_string(), level);
+        if before.is_some_and(|before| !same(before, level)) {
+            if let Some(known) = self.borrowed.get(device).copied() {
+                self.put(
+                    device,
+                    Borrowed {
+                        give_back: level,
+                        ..known
+                    },
+                );
+            }
+        }
+    }
+
+    pub fn to_restore(&self, device: &str) -> Option<Level> {
+        self.borrowed
+            .get(device)
+            .map(|known| known.give_back.in_range())
+    }
+
+    pub fn restored(&mut self, device: &str) {
+        if self.borrowed.remove(device).is_some() {
+            self.save();
+        }
+    }
+
+    fn put(&mut self, device: &str, next: Borrowed) {
+        if self.borrowed.insert(device.to_string(), next) != Some(next) {
+            self.save();
+        }
+    }
+
+    fn save(&self) {
+        if let Err(error) = write_json(self.file.as_deref(), &self.borrowed) {
+            eprintln!("[IG-Now][Audio] cannot save the shared mixer level: {error}");
+        }
     }
 }
 
@@ -183,5 +294,68 @@ mod tests {
         std::fs::write(dir.join("mixer-mute"), "user").unwrap();
         LevelStore::load(Some(dir.clone()));
         assert!(!dir.join("mixer-mute").exists());
+    }
+
+    #[test]
+    fn unmuting_in_the_mixer_counts_while_ig_now_is_muted() {
+        let mut store = LevelStore::load(None);
+        store.observe("spk", level(1.0, true), false);
+        store.observe("spk", level(1.0, false), true);
+        assert_eq!(store.get("spk"), level(1.0, false));
+    }
+
+    const OTHER: Level = Level {
+        volume: 0.8,
+        muted: false,
+    };
+
+    #[test]
+    fn the_first_level_found_is_given_back() {
+        let mut shared = SharedLevels::load(None);
+        shared.session_opened("spk", OTHER);
+        shared.wrote("spk", level(0.4, false));
+        assert_eq!(shared.to_restore("spk"), Some(OTHER));
+        shared.restored("spk");
+        assert_eq!(shared.to_restore("spk"), None);
+    }
+
+    #[test]
+    fn a_restarted_audio_process_does_not_pass_ig_nows_level_off_as_the_other_apps() {
+        let mut shared = SharedLevels::load(None);
+        shared.session_opened("spk", OTHER);
+        shared.wrote("spk", level(0.4, true));
+        // Windows may round the volume it saved.
+        shared.session_opened("spk", level(0.4004, true));
+        assert_eq!(shared.to_restore("spk"), Some(OTHER));
+        // Something else wrote the level since: that is the newer answer.
+        shared.session_opened("spk", level(0.6, false));
+        assert_eq!(shared.to_restore("spk"), Some(level(0.6, false)));
+    }
+
+    #[test]
+    fn a_change_in_another_open_app_is_the_level_to_give_back() {
+        let mut shared = SharedLevels::load(None);
+        shared.session_opened("spk", OTHER);
+        shared.wrote("spk", level(0.4, false));
+        shared.other_seen("spk", "tube", level(0.4, false));
+        assert_eq!(
+            shared.to_restore("spk"),
+            Some(OTHER),
+            "it only started at IG-Now's level"
+        );
+        shared.other_seen("spk", "tube", level(0.2, false));
+        assert_eq!(shared.to_restore("spk"), Some(level(0.2, false)));
+    }
+
+    #[test]
+    fn a_crash_does_not_turn_ig_nows_level_into_the_other_apps() {
+        let dir = temp_dir();
+        let mut shared = SharedLevels::load(Some(dir.clone()));
+        shared.session_opened("spk", OTHER);
+        shared.wrote("spk", level(0.4, true));
+        drop(shared);
+        let mut next = SharedLevels::load(Some(dir));
+        next.session_opened("spk", level(0.4, true));
+        assert_eq!(next.to_restore("spk"), Some(OTHER));
     }
 }

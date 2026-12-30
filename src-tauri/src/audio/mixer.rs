@@ -5,20 +5,23 @@ use std::path::{Path, PathBuf};
 use std::sync::mpsc::{channel, Receiver, Sender};
 use std::sync::Arc;
 
-use windows::core::{implement, Interface, Result, BOOL, GUID, HSTRING, PCWSTR, PWSTR};
+use windows::core::{implement, Interface, Ref, Result, BOOL, GUID, HSTRING, PCWSTR, PWSTR};
+use windows::Win32::Foundation::PROPERTYKEY;
 use windows::Win32::Foundation::RPC_E_CHANGED_MODE;
 use windows::Win32::Media::Audio::Endpoints::IAudioMeterInformation;
 use windows::Win32::Media::Audio::{
-    eRender, AudioSessionDisconnectReason, AudioSessionState, IAudioSessionControl2,
-    IAudioSessionEvents, IAudioSessionEvents_Impl, IAudioSessionManager2, IMMDevice,
-    IMMDeviceEnumerator, ISimpleAudioVolume, MMDeviceEnumerator, DEVICE_STATE_ACTIVE,
+    eRender, AudioSessionDisconnectReason, AudioSessionState, EDataFlow, ERole,
+    IAudioSessionControl, IAudioSessionControl2, IAudioSessionEvents, IAudioSessionEvents_Impl,
+    IAudioSessionManager2, IAudioSessionNotification, IAudioSessionNotification_Impl, IMMDevice,
+    IMMDeviceEnumerator, IMMNotificationClient, IMMNotificationClient_Impl, ISimpleAudioVolume,
+    MMDeviceEnumerator, DEVICE_STATE, DEVICE_STATE_ACTIVE,
 };
 use windows::Win32::System::Com::{
     CoCreateInstance, CoInitializeEx, CoTaskMemFree, CoUninitialize, CLSCTX_ALL,
     COINIT_MULTITHREADED,
 };
 
-use super::levels::{wanted, Level, LevelStore};
+use super::levels::{wanted, Level, LevelStore, SharedLevels};
 use super::AudioStatus;
 
 /// Groups every IG-Now WebView2 audio session into one Windows Volume Mixer entry.
@@ -34,11 +37,98 @@ pub struct Mixer {
     known: HashMap<String, Session>,
     manual_mute: Option<bool>,
     levels: LevelStore,
-    /// What Windows had saved for each device before IG-Now changed it.
-    shared: HashMap<String, Level>,
+    shared: SharedLevels,
     changes: Receiver<Change>,
     report: Sender<Change>,
-    wake: Arc<dyn Fn() + Send + Sync>,
+    level_changed: Signal,
+    /// Output devices that report new sessions.
+    watched: HashMap<String, WatchedDevice>,
+    device_listener: Option<IMMNotificationClient>,
+    sessions_changed: Signal,
+}
+
+/// Called from Core Audio threads, so it must return at once.
+pub type Signal = Arc<dyn Fn() + Send + Sync>;
+
+pub struct Applied {
+    pub sessions: usize,
+    pub new_sessions: usize,
+}
+
+struct WatchedDevice {
+    manager: IAudioSessionManager2,
+    listener: IAudioSessionNotification,
+}
+
+impl WatchedDevice {
+    fn new(manager: IAudioSessionManager2, opened: Signal) -> Result<Self> {
+        let listener: IAudioSessionNotification = SessionListener { opened }.into();
+        unsafe {
+            manager.RegisterSessionNotification(&listener)?;
+            // Windows sends nothing until the sessions were listed once.
+            manager.GetSessionEnumerator()?.GetCount()?;
+        }
+        Ok(Self { manager, listener })
+    }
+}
+
+impl Drop for WatchedDevice {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = self.manager.UnregisterSessionNotification(&self.listener);
+        }
+    }
+}
+
+#[implement(IAudioSessionNotification)]
+struct SessionListener {
+    opened: Signal,
+}
+
+#[allow(non_snake_case)]
+impl IAudioSessionNotification_Impl for SessionListener_Impl {
+    fn OnSessionCreated(&self, _: Ref<'_, IAudioSessionControl>) -> Result<()> {
+        (self.opened)();
+        Ok(())
+    }
+}
+
+#[implement(IMMNotificationClient)]
+struct DeviceListener {
+    changed: Signal,
+}
+
+#[allow(non_snake_case)]
+impl IMMNotificationClient_Impl for DeviceListener_Impl {
+    fn OnDeviceStateChanged(&self, _: &PCWSTR, _: DEVICE_STATE) -> Result<()> {
+        (self.changed)();
+        Ok(())
+    }
+    fn OnDefaultDeviceChanged(&self, _: EDataFlow, _: ERole, _: &PCWSTR) -> Result<()> {
+        (self.changed)();
+        Ok(())
+    }
+    fn OnDeviceAdded(&self, _: &PCWSTR) -> Result<()> {
+        Ok(())
+    }
+    fn OnDeviceRemoved(&self, _: &PCWSTR) -> Result<()> {
+        Ok(())
+    }
+    fn OnPropertyValueChanged(&self, _: &PCWSTR, _: &PROPERTYKEY) -> Result<()> {
+        Ok(())
+    }
+}
+
+impl Drop for Mixer {
+    fn drop(&mut self) {
+        if let Some(listener) = &self.device_listener {
+            unsafe {
+                let _ = self
+                    .devices
+                    .UnregisterEndpointNotificationCallback(listener);
+            }
+        }
+    }
 }
 
 type Change = (String, Level);
@@ -46,6 +136,8 @@ type Change = (String, Level);
 /// One live session of IG-Now, watched for level changes until it is dropped.
 struct Session {
     device: String,
+    /// The key under which Windows saves the level; other WebView2 apps share it.
+    saved_as: String,
     control: IAudioSessionControl2,
     watcher: IAudioSessionEvents,
 }
@@ -65,7 +157,7 @@ impl Drop for Session {
 struct Watcher {
     device: String,
     report: Sender<Change>,
-    wake: Arc<dyn Fn() + Send + Sync>,
+    wake: Signal,
 }
 
 #[allow(non_snake_case)]
@@ -104,41 +196,65 @@ impl IAudioSessionEvents_Impl for Watcher_Impl {
 
 impl Mixer {
     /// Call once, on the long-lived `"ig-now-audio"` worker thread.
-    /// `wake` is called from a Core Audio thread when the user changes a level;
-    /// `save_changes` should follow.
-    pub fn open(state_dir: Option<PathBuf>, wake: Arc<dyn Fn() + Send + Sync>) -> Result<Self> {
+    /// `level_changed` means the user moved a level and `save_changes` should
+    /// follow; `sessions_changed` means a session or device came or went and
+    /// `apply` should follow.
+    pub fn open(
+        state_dir: Option<PathBuf>,
+        level_changed: Signal,
+        sessions_changed: Signal,
+    ) -> Result<Self> {
         let (report, changes) = channel();
         unsafe {
             let hr = CoInitializeEx(None, COINIT_MULTITHREADED);
             if hr.is_err() && hr != RPC_E_CHANGED_MODE {
                 return Err(windows::core::Error::from(hr));
             }
+            let devices: IMMDeviceEnumerator =
+                CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)?;
+            let listener: IMMNotificationClient = DeviceListener {
+                changed: sessions_changed.clone(),
+            }
+            .into();
+            let device_listener = match devices.RegisterEndpointNotificationCallback(&listener) {
+                Ok(()) => Some(listener),
+                Err(error) => {
+                    eprintln!("[IG-Now][Audio] cannot watch output devices: {error}");
+                    None
+                }
+            };
             Ok(Self {
-                devices: CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)?,
+                devices,
                 icon: std::env::current_exe()
                     .ok()
                     .map(|exe| HSTRING::from(icon_location(&exe))),
                 known: HashMap::new(),
                 manual_mute: None,
-                levels: LevelStore::load(state_dir),
-                shared: HashMap::new(),
+                levels: LevelStore::load(state_dir.clone()),
+                shared: SharedLevels::load(state_dir),
                 changes,
                 report,
-                wake,
+                level_changed,
+                watched: HashMap::new(),
+                device_listener,
+                sessions_changed,
             })
         }
     }
 
     /// Set, brand and group the sessions owned by `processes` on every active
-    /// output device. Returns how many matching sessions were found.
-    pub fn apply(&mut self, processes: &[u32], manual_mute: bool) -> usize {
+    /// output device.
+    pub fn apply(&mut self, processes: &[u32], manual_mute: bool) -> Applied {
         // Changes made so far belong to the previous "Mute IG-Now" state.
         self.save_changes();
+        self.watch_devices();
         let mut present = HashMap::new();
+        let mut new_sessions = 0;
         for (device, control) in enumerate_sessions_for_pids(&self.devices, processes) {
             match self.update(device, control, manual_mute) {
-                Ok((id, session)) => {
+                Ok((id, session, is_new)) => {
                     present.insert(id, session);
+                    new_sessions += usize::from(is_new);
                 }
                 Err(error) => eprintln!("[IG-Now][Audio] cannot update a mixer entry: {error}"),
             }
@@ -146,7 +262,51 @@ impl Mixer {
         // Forget closed sessions so a reconnected headset or restarted audio process counts as new.
         self.known = present;
         self.manual_mute = Some(manual_mute);
-        self.known.len()
+        self.look_at_other_apps();
+        Applied {
+            sessions: self.known.len(),
+            new_sessions,
+        }
+    }
+
+    /// Ask every active output device to report new sessions.
+    fn watch_devices(&mut self) {
+        let mut present = HashMap::new();
+        for device in active_devices(&self.devices) {
+            let Ok(id) = (unsafe { device.GetId().and_then(|raw| take_string(raw)) }) else {
+                continue;
+            };
+            let watched = self.watched.remove(&id).or_else(|| {
+                let manager = unsafe { device.Activate(CLSCTX_ALL, None) }.ok()?;
+                WatchedDevice::new(manager, self.sessions_changed.clone()).ok()
+            });
+            if let Some(watched) = watched {
+                present.insert(id, watched);
+            }
+        }
+        self.watched = present;
+    }
+
+    /// Read, never write, the sessions that share IG-Now's saved level, so that a
+    /// level the user gave another app is not overwritten when IG-Now exits.
+    fn look_at_other_apps(&mut self) {
+        for device in active_devices(&self.devices) {
+            for (device, control) in device_sessions(&device).unwrap_or_default() {
+                let _ = self.look_at(&device, &control);
+            }
+        }
+    }
+
+    fn look_at(&mut self, device: &str, control: &IAudioSessionControl2) -> Result<()> {
+        unsafe {
+            let id = take_string(control.GetSessionInstanceIdentifier()?)?;
+            let saved_as = take_string(control.GetSessionIdentifier()?)?;
+            let shares = self.known.values().any(|own| own.saved_as == saved_as);
+            if shares && !self.known.contains_key(&id) {
+                self.shared.other_seen(device, &id, level_of(control)?);
+            }
+        }
+        Ok(())
     }
 
     /// Store the levels the user set in the mixer since the last call.
@@ -155,6 +315,7 @@ impl Mixer {
         for (device, level) in latest {
             self.levels
                 .observe(&device, level, self.manual_mute.unwrap_or(false));
+            self.shared.wrote(&device, level);
         }
     }
 
@@ -162,13 +323,17 @@ impl Mixer {
     /// the next WebView2 app to play sound will inherit it. Silence the page first.
     pub fn restore_shared(&mut self) {
         self.save_changes();
+        self.look_at_other_apps();
         for session in self.known.values() {
-            let Some(level) = self.shared.get(&session.device) else {
+            let Some(level) = self.shared.to_restore(&session.device) else {
                 continue;
             };
-            if let Err(error) = unsafe { set_level(&session.control, *level) } {
+            if let Err(error) = unsafe { set_level(&session.control, level) } {
                 eprintln!("[IG-Now][Audio] cannot restore a mixer level: {error}");
             }
+        }
+        for session in self.known.values() {
+            self.shared.restored(&session.device);
         }
     }
 
@@ -177,7 +342,7 @@ impl Mixer {
         device: String,
         control: IAudioSessionControl2,
         manual_mute: bool,
-    ) -> Result<(String, Session)> {
+    ) -> Result<(String, Session, bool)> {
         unsafe {
             let id = take_string(control.GetSessionInstanceIdentifier()?)?;
             let level = wanted(self.levels.get(&device), manual_mute);
@@ -187,8 +352,10 @@ impl Mixer {
                         .control
                         .cast::<ISimpleAudioVolume>()?
                         .SetMute(level.muted, &IG_NOW_WRITE)?;
+                    self.shared
+                        .wrote(&session.device, level_of(&session.control)?);
                 }
-                return Ok((id, session));
+                return Ok((id, session, false));
             }
             // Windows Settings reads the icon and name once, when the session
             // appears, so set them before anything else and the icon first.
@@ -199,28 +366,24 @@ impl Mixer {
             let watcher: IAudioSessionEvents = Watcher {
                 device: device.clone(),
                 report: self.report.clone(),
-                wake: self.wake.clone(),
+                wake: self.level_changed.clone(),
             }
             .into();
             control.RegisterAudioSessionNotification(&watcher)?;
             let session = Session {
                 device,
+                saved_as: take_string(control.GetSessionIdentifier()?)?,
                 control,
                 watcher,
             };
             let control = &session.control;
-            let volume = control.cast::<ISimpleAudioVolume>()?;
-            let found = Level {
-                volume: volume.GetMasterVolume()?,
-                muted: volume.GetMute()?.as_bool(),
-            };
-            let before = self.shared.get(&session.device).copied();
             self.shared
-                .insert(session.device.clone(), shared_level(before, found, level));
+                .session_opened(&session.device, level_of(control)?);
             set_level(control, level)?;
+            self.shared.wrote(&session.device, level);
             control.SetDuckingPreference(true)?;
             control.SetGroupingParam(&IG_NOW_AUDIO_GROUP, std::ptr::null())?;
-            Ok((id, session))
+            Ok((id, session, true))
         }
     }
 }
@@ -238,13 +401,12 @@ unsafe fn set_level(control: &IAudioSessionControl2, level: Level) -> Result<()>
     Ok(())
 }
 
-/// The level to give back on exit. A new session that starts at IG-Now's own
-/// level only shows what IG-Now wrote earlier, so the older answer stands.
-fn shared_level(before: Option<Level>, found: Level, ours: Level) -> Level {
-    match before {
-        Some(before) if found == ours => before,
-        _ => found,
-    }
+unsafe fn level_of(control: &IAudioSessionControl2) -> Result<Level> {
+    let volume = control.cast::<ISimpleAudioVolume>()?;
+    Ok(Level {
+        volume: volume.GetMasterVolume()?,
+        muted: volume.GetMute()?.as_bool(),
+    })
 }
 
 /// Copy a string Core Audio allocated, then free it.
@@ -321,7 +483,18 @@ fn enumerate_sessions_for_pids(
     if processes.is_empty() {
         return Vec::new();
     }
-    let list = unsafe {
+    // Skip any output device that vanishes or refuses enumeration so the rest succeed.
+    active_devices(devices)
+        .iter()
+        .flat_map(|device| device_sessions(device).unwrap_or_default())
+        .filter(|(_, session)| {
+            unsafe { session.GetProcessId() }.is_ok_and(|id| processes.contains(&id))
+        })
+        .collect()
+}
+
+fn active_devices(devices: &IMMDeviceEnumerator) -> Vec<IMMDevice> {
+    unsafe {
         devices
             .EnumAudioEndpoints(eRender, DEVICE_STATE_ACTIVE)
             .and_then(|collection| {
@@ -329,15 +502,8 @@ fn enumerate_sessions_for_pids(
                     .map(|index| collection.Item(index))
                     .collect::<Result<Vec<_>>>()
             })
-    };
-    // Skip any output device that vanishes or refuses enumeration so the rest succeed.
-    list.unwrap_or_default()
-        .iter()
-        .flat_map(|device| device_sessions(device).unwrap_or_default())
-        .filter(|(_, session)| {
-            unsafe { session.GetProcessId() }.is_ok_and(|id| processes.contains(&id))
-        })
-        .collect()
+            .unwrap_or_default()
+    }
 }
 
 fn device_sessions(device: &IMMDevice) -> Result<Vec<(String, IAudioSessionControl2)>> {
@@ -375,6 +541,12 @@ mod tests {
 
     impl Stream {
         fn inherited(volume: f32, muted: bool) -> Self {
+            let stream = Self::open();
+            stream.set(volume, muted);
+            stream
+        }
+
+        fn open() -> Self {
             unsafe {
                 let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
                 let devices: IMMDeviceEnumerator =
@@ -386,7 +558,7 @@ mod tests {
                     .Initialize(AUDCLNT_SHAREMODE_SHARED, 0, 1_000_000, 0, format, None)
                     .unwrap();
                 CoTaskMemFree(Some(format.cast()));
-                let stream = Self {
+                Self {
                     volume: client.GetService().unwrap(),
                     session: client
                         .GetService::<windows::Win32::Media::Audio::IAudioSessionControl>()
@@ -395,9 +567,7 @@ mod tests {
                         .unwrap(),
                     device: take_string(device.GetId().unwrap()).unwrap(),
                     _client: client,
-                };
-                stream.set(volume, muted);
-                stream
+                }
             }
         }
 
@@ -421,6 +591,10 @@ mod tests {
         }
     }
 
+    fn mixer() -> Mixer {
+        Mixer::open(None, Arc::new(|| {}), Arc::new(|| {})).unwrap()
+    }
+
     fn me() -> [u32; 1] {
         [std::process::id()]
     }
@@ -429,8 +603,8 @@ mod tests {
     #[ignore = "needs an output device"]
     fn a_new_session_uses_ig_nows_level_not_the_inherited_one() {
         let stream = Stream::inherited(0.3, true);
-        let mut mixer = Mixer::open(None, Arc::new(|| {})).unwrap();
-        assert!(mixer.apply(&me(), false) >= 1);
+        let mut mixer = mixer();
+        assert!(mixer.apply(&me(), false).new_sessions >= 1);
         assert_eq!(stream.level(), (1.0, false));
         let name = unsafe { take_string(stream.session.GetDisplayName().unwrap()).unwrap() };
         assert_eq!(name, "IG-Now");
@@ -440,7 +614,7 @@ mod tests {
     #[ignore = "needs an output device"]
     fn a_refresh_leaves_a_mixer_change_alone() {
         let stream = Stream::inherited(1.0, false);
-        let mut mixer = Mixer::open(None, Arc::new(|| {})).unwrap();
+        let mut mixer = mixer();
         mixer.apply(&me(), false);
         stream.set(0.4, true);
         mixer.apply(&me(), false);
@@ -464,8 +638,12 @@ mod tests {
         let stream = Stream::inherited(1.0, false);
         let woken = Arc::new(AtomicBool::new(false));
         let flag = woken.clone();
-        let mut mixer =
-            Mixer::open(None, Arc::new(move || flag.store(true, Ordering::SeqCst))).unwrap();
+        let mut mixer = Mixer::open(
+            None,
+            Arc::new(move || flag.store(true, Ordering::SeqCst)),
+            Arc::new(|| {}),
+        )
+        .unwrap();
         mixer.apply(&me(), false);
         stream.set(0.25, true);
         assert!(wait_for(|| {
@@ -485,8 +663,12 @@ mod tests {
         let stream = Stream::inherited(0.3, true);
         let woken = Arc::new(AtomicBool::new(false));
         let flag = woken.clone();
-        let mut mixer =
-            Mixer::open(None, Arc::new(move || flag.store(true, Ordering::SeqCst))).unwrap();
+        let mut mixer = Mixer::open(
+            None,
+            Arc::new(move || flag.store(true, Ordering::SeqCst)),
+            Arc::new(|| {}),
+        )
+        .unwrap();
         mixer.apply(&me(), true);
         mixer.apply(&me(), false);
         assert!(!wait_for(|| woken.load(Ordering::SeqCst)));
@@ -498,7 +680,7 @@ mod tests {
     #[ignore = "needs an output device"]
     fn exit_puts_the_shared_level_back() {
         let stream = Stream::inherited(0.3, true);
-        let mut mixer = Mixer::open(None, Arc::new(|| {})).unwrap();
+        let mut mixer = mixer();
         mixer.apply(&me(), false);
         stream.set(0.6, false);
         assert!(wait_for(|| {
@@ -511,24 +693,118 @@ mod tests {
         assert_eq!(mixer.levels.get(&stream.device).volume, 0.6);
     }
 
+    /// Another app with the same program path: this test program, started again.
+    /// It prints the level it starts at, then sets each level it is told to.
+    struct OtherApp {
+        child: std::process::Child,
+        said: std::io::Lines<std::io::BufReader<std::process::ChildStdout>>,
+    }
+
+    impl OtherApp {
+        fn start() -> (Self, String) {
+            use std::io::BufRead;
+            use std::process::Stdio;
+            let mut child = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--ignored", "--exact", "--nocapture"])
+                .arg("audio::mixer::tests::other_app_process")
+                .env("IGNOW_TEST_OTHER_APP", "1")
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .spawn()
+                .unwrap();
+            let said = std::io::BufReader::new(child.stdout.take().unwrap()).lines();
+            let mut app = Self { child, said };
+            let level = app.answer();
+            (app, level)
+        }
+
+        fn answer(&mut self) -> String {
+            self.said
+                .by_ref()
+                .map(|line| line.unwrap())
+                .find_map(|line| line.split_once("level=").map(|(_, l)| l.to_string()))
+                .unwrap()
+        }
+
+        fn set(&mut self, volume: f32, muted: bool) {
+            use std::io::Write;
+            writeln!(self.child.stdin.as_mut().unwrap(), "{volume} {muted}").unwrap();
+            self.answer();
+        }
+
+        fn quit(mut self) {
+            drop(self.child.stdin.take());
+            self.child.wait().unwrap();
+        }
+    }
+
     #[test]
-    fn a_restarted_audio_process_does_not_forget_the_other_apps_level() {
-        let other = Level {
-            volume: 0.3,
-            muted: true,
-        };
-        let ours = Level::default();
-        assert_eq!(shared_level(None, other, ours), other);
-        assert_eq!(
-            shared_level(Some(other), ours, ours),
-            other,
-            "it reads back what IG-Now wrote"
-        );
-        let newer = Level {
-            volume: 0.8,
-            muted: false,
-        };
-        assert_eq!(shared_level(Some(other), newer, ours), newer);
+    #[ignore = "helper process for the tests below"]
+    fn other_app_process() {
+        if std::env::var_os("IGNOW_TEST_OTHER_APP").is_none() {
+            return;
+        }
+        let stream = Stream::open();
+        println!("\nlevel={:?}", stream.level());
+        for line in std::io::stdin().lines() {
+            let line = line.unwrap();
+            let (volume, muted) = line.split_once(' ').unwrap();
+            stream.set(volume.parse().unwrap(), muted.parse().unwrap());
+            println!("\nlevel={:?}", stream.level());
+        }
+    }
+
+    #[test]
+    #[ignore = "needs an output device"]
+    fn another_app_never_starts_at_ig_nows_level_after_ig_now_quits() {
+        let (mut other, _) = OtherApp::start();
+        other.set(0.8, false);
+        other.quit();
+        let stream = Stream::open();
+        let mut mixer = mixer();
+        mixer.apply(&me(), false);
+        stream.set(0.3, true);
+        mixer.apply(&me(), true);
+        mixer.restore_shared();
+        let (other, level) = OtherApp::start();
+        assert_eq!(level, "(0.8, false)");
+        other.quit();
+    }
+
+    #[test]
+    #[ignore = "needs an output device"]
+    fn a_change_in_another_open_app_survives_ig_now_quitting() {
+        let stream = Stream::inherited(0.8, false);
+        let mut mixer = mixer();
+        mixer.apply(&me(), false);
+        let (mut other, _) = OtherApp::start();
+        mixer.apply(&me(), false);
+        other.set(0.2, false);
+        assert_eq!(stream.level(), (1.0, false), "IG-Now is not moved");
+        mixer.restore_shared();
+        other.quit();
+        let (other, level) = OtherApp::start();
+        assert_eq!(level, "(0.2, false)");
+        other.quit();
+    }
+
+    #[test]
+    #[ignore = "needs an output device"]
+    fn a_new_session_on_any_device_wakes_the_worker() {
+        let _stream = Stream::inherited(1.0, false);
+        let opened = Arc::new(AtomicBool::new(false));
+        let flag = opened.clone();
+        let mut mixer = Mixer::open(
+            None,
+            Arc::new(|| {}),
+            Arc::new(move || flag.store(true, Ordering::SeqCst)),
+        )
+        .unwrap();
+        mixer.apply(&me(), false);
+        opened.store(false, Ordering::SeqCst);
+        let (other, _) = OtherApp::start();
+        assert!(wait_for(|| opened.load(Ordering::SeqCst)));
+        other.quit();
     }
 
     #[test]

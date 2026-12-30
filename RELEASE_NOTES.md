@@ -1,6 +1,6 @@
 # IG-Now v2.5.8
 
-**Released 2026-12-29**, introducing the dedicated IG-Now Audio Engine across both Tauri (Windows, macOS, Linux) and Electron-for-Linux so Windows Volume Mixer routes WebView2 audio cleanly under `IG-Now` instead of `Microsoft Edge WebView2`, adding OS-level `ignow://` link handling and a `Ctrl+L` / `Cmd+L` **Open Instagram URL** dialog with authenticated single-instance handoff, adding a `Ctrl+Q` / `Cmd+Q` quit hotkey with expanded shortcut hints in **How to IG-Now**, and adding a persisted **Keep running in background** (`closeToTray`) toggle in Settings.
+**Released 2026-12-30**, introducing the dedicated IG-Now Audio Engine across both Tauri (Windows, macOS, Linux) and Electron-for-Linux so Windows Volume Mixer routes WebView2 audio cleanly under `IG-Now` instead of `Microsoft Edge WebView2`, adding OS-level `ignow://` link handling and a `Ctrl+L` / `Cmd+L` **Open Instagram URL** dialog with authenticated single-instance handoff, adding a `Ctrl+Q` / `Cmd+Q` quit hotkey with expanded shortcut hints in **How to IG-Now**, and adding a persisted **Keep running in background** (`closeToTray`) toggle in Settings.
 
 ---
 
@@ -65,3 +65,4 @@ Crafted with care by [@benedictusrey](https://github.com/benedictusrey).
 - Removing the Windows MSI leaves the `ignow://` entry in the registry. The setup `.exe` removes it.
 - Links are opened from the browser with the companion userscript. There is no packaged browser extension.
 - A WebView2 app that starts while IG-Now is running can still begin at IG-Now's mixer level, because Windows saves one level for all of them.
+- This version was not tested on macOS before release.

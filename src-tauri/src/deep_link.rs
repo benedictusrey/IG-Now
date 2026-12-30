@@ -155,6 +155,7 @@ pub fn windows_protocol_command(exe_path: &str) -> Option<String> {
 }
 
 /// The program in a registered open command: `"<program>" "%1"`.
+#[cfg(any(windows, test))]
 fn command_program(command: &str) -> Option<&str> {
     command
         .strip_prefix('"')?
@@ -164,6 +165,7 @@ fn command_program(command: &str) -> Option<&str> {
 
 /// Whether this copy may own `ignow://`. A build folder never does, and a second
 /// copy does not take the links away from another one that still exists.
+#[cfg(any(windows, test))]
 fn should_register(existing_command: Option<&str>, exe: &str, existing_exe_exists: bool) -> bool {
     let lower = exe.to_ascii_lowercase();
     if lower.contains(r"\target\release\") || lower.contains(r"\target\debug\") {

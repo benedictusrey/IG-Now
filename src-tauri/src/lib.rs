@@ -2998,6 +2998,13 @@ pub fn run() {
         .build(tauri::generate_context!())
         .expect("error while building IG-Now")
         .run(|app_handle, event| {
+            // Installers and signing out close the app without asking it to quit.
+            // Does nothing when `prepare_to_leave` already ran.
+            if matches!(event, tauri::RunEvent::Exit) {
+                if let Some(engine) = app_handle.try_state::<std::sync::Arc<audio::AudioEngine>>() {
+                    engine.shutdown();
+                }
+            }
             #[cfg(target_os = "macos")]
             match event {
                 tauri::RunEvent::Reopen {
