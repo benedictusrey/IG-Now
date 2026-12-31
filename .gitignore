@@ -19,8 +19,6 @@
 .env.*
 *.local
 *.log
-.freebuff
-.freebuff/
 
 # Private maintainer-only backup area (never commit or push this).
 /backup/
